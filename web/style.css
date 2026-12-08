@@ -853,13 +853,6 @@ body.has-bg .grain { opacity: .32; }
 .cl-body li { font-size: 12.5px; line-height: 1.75; color: var(--ink-dim); }
 #lookCard, #bgCard, #winCard, #updateCard, #changelogCard { grid-column: 1 / -1; }
 
-/* ---- 窗口控制按钮：标题栏真藏掉之后由它们顶上 ---- */
-body.noframe .wctl { display: flex; }
-body.noframe .topbar { cursor: grab; user-select: none; }
-body.noframe .topbar:active { cursor: grabbing; }
-body.noframe .topbar .searchbox, body.noframe .topbar .wctl, body.noframe .topbar .pill { cursor: default; }
-body.noframe .main { padding-top: 2px; }
-
 /* ---- 音乐律动条：独立一层，压在播放条上面，跟背景模式无关 ---- */
 .viz-wrap {
   position: fixed; left: 0; right: 0; bottom: 86px; height: var(--viz-h); z-index: 4;

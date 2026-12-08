@@ -31,22 +31,22 @@
   "update_check": true,
   "appearance": {
     "accent": 265,
-    "glass": 100,
+    "glass": 0,
     "wave": true,
     "motion": true,
-    "bg_kind": "none",
+    "bg_kind": "wallpaper",
     "bg_image": "",
     "bg_dim": 45,
     "bg_blur": 0,
     "bg_fit": "cover",
-    "we_mode": "current",
-    "we_pick": "",
+    "we_mode": "pick",
+    "we_pick": "D:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960\\3457253710\\xing_1.mp4",
     "viz_on": true,
     "viz_color": "theme",
     "viz_c1": "#ff5c8a",
     "viz_c2": "#8b5cf6",
-    "viz_h": 16,
-    "viz_gain": 120,
+    "viz_h": 44,
+    "viz_gain": 53,
     "viz_alpha": 85
   }
 }

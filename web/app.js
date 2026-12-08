@@ -1328,11 +1328,9 @@ async function loadConfig() {
     $('#healthText').textContent = `musicdl ${h.musicdl} · 已注册音源 ${h.sources} 个 · 进程 ${h.pid} · 下载目录 ${h.save_dir}`;
     $('#sideHint').textContent = h.save_dir || '';
     document.body.classList.toggle('frameless', !!h.frameless);      // 无边框时顶栏右上角出现窗口按钮
-    document.body.classList.toggle('noframe', !!h.frameless);        // 标题栏真藏掉了, 顶栏可拖动
     if ($('#winCard')) $('#winCard').classList.toggle('hidden', !h.frameless);
     applyAppearance(c.appearance || {});                             // 主题色 / 玻璃 / 背景 / 律动条
     $('#setFrameless').checked = !!h.frameless;
-    postWindowMetrics();                                             // 报视口尺寸, 后端拿它量标题栏
   } catch (err) { toast('设置读取失败: ' + err.message); }
 }
 $('#setSave').onclick = async () => {
@@ -2451,17 +2449,6 @@ function b64url(s) {
 }
 function wewebUrl(dir, rel) { return '/weweb/' + b64url(dir || '') + '/' + (rel || 'index.html'); }
 
-/* 把视口尺寸报给后端 —— 它用 outerHeight - innerHeight 量出那条标题栏多高, 再把可见区域裁掉那一条 */
-function postWindowMetrics() {
-  return post('/api/window', {
-    action: 'metrics',
-    innerW: window.innerWidth, innerH: window.innerHeight,
-    outerH: window.outerHeight, dpr: window.devicePixelRatio || 1,
-  }).catch(() => { });
-}
-window.addEventListener('resize', () => { postWindowMetrics(); setTimeout(postWindowMetrics, 350); });
-window.addEventListener('load', () => setTimeout(postWindowMetrics, 200));
-
 /* 背景层插在律动背景后面 (index.html 里没写死, 免得没背景时留个空壳) */
 const bgPic = document.createElement('div');
 bgPic.className = 'bg-pic';
@@ -2743,20 +2730,12 @@ $('#setFrameless').onchange = async e => {
   const on = e.target.checked;
   await post('/api/config', { frameless: on });
   document.body.classList.toggle('frameless', on);
-  document.body.classList.toggle('noframe', on);
-  postWindowMetrics();
-  toast(on ? '标题栏已藏掉，右上角三个按钮接管窗口操作' : '标题栏恢复系统原样');
+  toast(on ? '标题栏并进软件了（窗口两秒内变深色）' : '标题栏恢复系统配色');
 };
 $('#winState').onclick = async () => {
   try {
     const h = await api('/api/health');
-    const r = await post('/api/window', {
-      action: 'metrics', innerW: window.innerWidth, innerH: window.innerHeight,
-      outerH: window.outerHeight, dpr: window.devicePixelRatio || 1,
-    });
-    const caps = r && r.caps ? Object.values(r.caps).filter(v => v > 0) : [];
-    const chrome = window.outerHeight - window.innerHeight;
-    toast(`无边框 ${h.frameless ? '开' : '关'} · 标题栏 ${chrome}px · 已剪掉 ${caps.length ? caps.join('/') + 'px' : '还没量到'} · 进程 ${h.pid}`);
+    toast(`无边框 ${h.frameless ? '开' : '关'} · 后端 v${h.app} · 进程 ${h.pid}`);
   } catch (err) { toast('读不到: ' + err.message); }
 };
 

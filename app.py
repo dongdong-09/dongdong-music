@@ -3198,54 +3198,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 自定义背景用: 原生「打开」对话框挑文件 (exe 里没有 tkinter, 直接用 comdlg32)
                 return self._json(pick_file(kind=str(body.get('kind') or 'media')))
             if route == '/api/window':
-                # 无边框之后页面自己画顶栏: 最小化/关窗/拖动都走这里
-                act = str(body.get('action') or '')
-                if act == 'metrics':
-                    # 页面报视口尺寸 —— 用来量那条标题栏多高 (outerHeight - innerHeight)
-                    vals = {}
-                    for k in ('innerW', 'innerH', 'outerH', 'dpr'):
-                        try:
-                            vals[k] = float(body.get(k) or 0)
-                        except Exception:
-                            vals[k] = 0.0
-                    good = vals['innerW'] > 200 and vals['innerH'] > 200 and vals['outerH'] > vals['innerH']
-                    if good:
-                        # 1) 普通 Edge 窗口(带标签栏/地址栏)里也能打开这个页面, 它的"装饰高"有 80 多像素,
-                        #    照它裁会把顶栏一起吃掉 —— 只认"就是一条标题栏"的范围
-                        chrome_css = vals['outerH'] - vals['innerH']
-                        good = 4 <= chrome_css <= 72
-                    if good:
-                        wins = find_app_window()
-                        if wins:
-                            g = _geo(wins[0])
-                            if g['cw'] > 0 and g['ch'] > 0:
-                                scale = g['cw'] / vals['innerW']          # 客户区单位 / CSS 像素
-                                good = 0.4 <= scale <= 2.5
-                                if good:
-                                    # 2) 对得上才算数: 客户区高度 = (窗口高度 - 上下边框) 换算成客户区单位
-                                    frame_y = g['h'] - g['ch']
-                                    want = (vals['outerH'] - frame_y * scale) * scale
-                                    good = abs(g['ch'] - want) <= 6
-                    if good:
-                        VIEW_METRICS.update(vals)
-                    VIEW_METRICS_SEEN.update(vals)      # 不管收不收, 记一份"最后收到的"方便排查
-                    VIEW_METRICS_SEEN['accepted'] = bool(good)
-                    VIEW_METRICS_SEEN['n'] = int(VIEW_METRICS_SEEN.get('n') or 0) + 1
-                    if not good:
-                        sys.stderr.write('[窗口] 页面报的尺寸没敢用: %s\n' % vals)
-                        sys.stderr.flush()
-                    elif VIEW_METRICS_SEEN['n'] <= 2:
-                        g0 = _geo(find_app_window()[0]) if find_app_window() else None
-                        sys.stderr.write('[窗口] 页面报的尺寸收下了: %s  窗口 %s\n' % (vals, g0))
-                        sys.stderr.flush()
-                    if CONFIG.get('frameless', True):
-                        set_frameless(True)
-                    return self._json({'ok': True, 'accepted': bool(good),
-                                       'frameless': bool(CONFIG.get('frameless', True)),
-                                       'metrics': dict(VIEW_METRICS),
-                                       'seen': dict(VIEW_METRICS_SEEN),
-                                       'caps': {h: (FRAME_STATE.get(h) or {}).get('cap') for h in FRAME_STATE}})
-                return self._json(window_action(act))
+                # 页面顶栏上的窗口按钮: 最小化/关窗/拖动都走这里
+                return self._json(window_action(str(body.get('action') or '')))
             if route == '/api/tasks/clear':
                 with ST.lock:
                     for tid in [t['tid'] for t in ST.tasks.values() if t['state'] in ('done', 'failed')]:
@@ -3891,9 +3845,7 @@ def window_action(action):
             u.ReleaseCapture()
             u.SendMessageW(hwnd, 0x00A1, 2, 0)         # WM_NCLBUTTONDOWN + HTCAPTION
         elif action == 'toggle-max':
-            # 自己实现的最大化: 因为窗口被区域裁过一条, 交给系统的 SW_MAXIMIZE 会把顶栏吃掉
-            st = FRAME_STATE.get(hwnd) or {}
-            window_maximize(hwnd, restore=bool(st.get('max')) or bool(u.IsZoomed(hwnd)))
+            u.ShowWindow(hwnd, 9 if u.IsZoomed(hwnd) else 3)   # 9=SW_RESTORE 3=SW_MAXIMIZE
         elif action == 'topmost':
             u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
         else:
@@ -3904,10 +3856,7 @@ def window_action(action):
 
 
 FRAMELESS_SEEN = set()
-FRAME_STATE = {}          # hwnd -> {'cap': 那条标题栏多高, 'rect': 原始窗口矩形}
-FRAME_LOCK = threading.Lock()
-VIEW_METRICS = {'innerW': 0, 'innerH': 0, 'outerH': 0, 'dpr': 1.0}
-VIEW_METRICS_SEEN = {}          # 页面报上来的原始值(含被拒的), 排查用
+
 
 # DWM 属性号(Windows 11): 深色标题栏 / 边框色 / 标题栏底色 / 标题文字色
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -3925,172 +3874,43 @@ def _dwm_set(dwm, hwnd, attr, value):
     return dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
 
 
-def _geo(hwnd):
-    '''窗口矩形 + 客户区在屏幕上的左上角 + 客户区大小'''
-    from ctypes import wintypes
-    u = ctypes.windll.user32
-    r = wintypes.RECT()
-    u.GetWindowRect(hwnd, ctypes.byref(r))
-    pt = wintypes.POINT(0, 0)
-    u.ClientToScreen(hwnd, ctypes.byref(pt))
-    c = wintypes.RECT()
-    u.GetClientRect(hwnd, ctypes.byref(c))
-    return {'x': r.left, 'y': r.top, 'w': r.right - r.left, 'h': r.bottom - r.top,
-            'cx': pt.x, 'cy': pt.y, 'cw': c.right, 'ch': c.bottom}
-
-
-def caption_height(hwnd):
-    '''那条 Chromium 自己画的标题栏有多高 —— 返回 (窗口自己那套单位的高, 物理像素的高)
-
-    两个数都要: 移动窗口用的是进程自己那套(虚拟化过的)单位, 而 SetWindowRgn 剪的区域
-    是物理像素、不跟着虚拟化 —— 只按一个数走就会差一个缩放比(150% 下差 16px, 结果标题栏
-    还剩一条没剪掉)。
-
-    页面把 window.outerHeight - window.innerHeight 报上来(CSS 像素), 用「客户区宽 / 视口宽」
-    换成窗口单位; 再乘 dpr/scale 换算成物理像素。
-
-    ⚠ 这个差值是"窗口装饰"的总高: 普通 Edge 窗口带着标签栏+地址栏, 差值能到 80 多像素,
-    照它裁会把顶栏一起吃掉。所以只认"就是一条标题栏"的范围, 超出去一律不裁。
-    '''
-    g = _geo(hwnd)
-    inner_w = float(VIEW_METRICS.get('innerW') or 0)
-    inner_h = float(VIEW_METRICS.get('innerH') or 0)
-    outer_h = float(VIEW_METRICS.get('outerH') or 0)
-    if inner_w > 0 and inner_h > 0 and outer_h > inner_h and g['cw'] > 0 and g['ch'] > 0:
-        scale = g['cw'] / inner_w                       # 窗口单位 / CSS 像素
-        dpr = float(VIEW_METRICS.get('dpr') or 1.0) or 1.0
-        aware = (dpr / scale) if scale > 0 else 1.0     # 物理像素 / 窗口单位
-        cap = (outer_h - inner_h) * scale               # 装饰总高, 窗口单位
-        frame_y = g['h'] - g['ch']
-        cap -= frame_y * 0.5 if frame_y > 0 else 0      # 上下边框是平分在窗口外的, 只算一半
-        cap = int(round(max(0.0, min(float(g['ch']) * 0.4, cap))))
-        if 10 <= cap <= 64:                             # 量出来像"一条标题栏"就用
-            return cap, int(round(cap * aware))
-        return 0, 0
-    c = int(ctypes.windll.user32.GetSystemMetrics(4)) + 4      # SM_CYCAPTION
-    return c, c
-
-
-def _aware(g):
-    '''物理像素 / 进程那套(虚拟化过的)窗口单位 的比值
-
-    进程不是 DPI 感知的时候, GetWindowRect/GetClientRect 给的是被系统缩放过的数,
-    而 SetWindowRgn 画的区域是按物理像素算的 —— 中间差的就是这个比值。
-    页面报的 dpr 是物理/CSS, g['cw']/视口宽 是窗口单位/CSS, 一除就出来。
-    '''
-    inner_w = float(VIEW_METRICS.get('innerW') or 0)
-    dpr = float(VIEW_METRICS.get('dpr') or 1.0) or 1.0
-    if inner_w > 0 and g.get('cw'):
-        scale = g['cw'] / inner_w
-        if scale > 0:
-            return dpr / scale
-    return 1.0
-
-
-def apply_frameless(hwnd, on):
-    '''把那条标题栏真正藏掉: 窗口整体上移一格 + 用窗口区域把上面那条裁掉
-
-    为什么不直接清 WS_CAPTION: Chromium 的 --app 窗口自己会把样式改回去, 标题栏是它
-    画在客户区里的, 清样式没用。窗口区域(SetWindowRgn)它不碰, 所以把客户区顶部那条
-    从可见区域里剪掉最稳 —— 剪掉的正好是它画标题栏的那一条, 页面本身一点没少。
-    '''
-    if os.name != 'nt':
-        return False
-    u = ctypes.windll.user32
-    gdi = ctypes.windll.gdi32
-    try:
-        if on and not (VIEW_METRICS.get('innerH') and VIEW_METRICS.get('outerH')):
-            return False            # 页面还没报视口尺寸, 量不出标题栏多高, 先别动 —— 量错会把顶栏裁掉
-        if on and FRAME_STATE.get(hwnd) is None and u.IsZoomed(hwnd):
-            return False            # 系统最大化的窗口先放过, 等用户用了我们自己的最大化按钮再说
-        with FRAME_LOCK:
-            st = FRAME_STATE.get(hwnd) or {}
-            if on:
-                cap = st.get('cap') or 0
-                cap_p = st.get('cap_p') or 0
-                if not cap:
-                    cap, cap_p = caption_height(hwnd)
-                if cap <= 0 or cap_p <= 0:
-                    return False
-                if not st.get('cap'):
-                    g = _geo(hwnd)
-                    st = {'cap': cap, 'cap_p': cap_p, 'rect': (g['x'], g['y'], g['w'], g['h'])}
-                    FRAME_STATE[hwnd] = st
-                    if not u.IsZoomed(hwnd):
-                        # 向上长出去 cap, 可见的那块还是原来的位置
-                        u.SetWindowPos(hwnd, 0, g['x'], g['y'] - cap, g['w'], g['h'] + cap, 0x0004 | 0x0010)
-                g = _geo(hwnd)
-                aware = _aware(g)
-                # ⚠ 整块区域都要按物理像素算: SetWindowRgn 不吃进程那套虚拟化单位,
-                # 混着用会把窗口右半边也剪掉(150% 缩放下只留 2/3 宽)。
-                oxp, oyp = (g['cx'] - g['x']) * aware, (g['cy'] - g['y']) * aware
-                cwp, chp = int(round(g['cw'] * aware)), int(round(g['ch'] * aware))
-                u.SetWindowRgn(hwnd, gdi.CreateRectRgn(
-                    int(round(oxp)), int(round(oyp + cap_p)),
-                    int(round(oxp + cwp)), int(round(oyp + chp))), True)
-            else:
-                u.SetWindowRgn(hwnd, None, True)
-                if st.get('rect'):
-                    x, y, w, h = st['rect']
-                    u.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004 | 0x0010)
-                FRAME_STATE.pop(hwnd, None)
-        return True
-    except Exception as err:
-        log('apply_frameless failed: %r' % (err,))
-        return False
-
-
 def set_frameless(on):
-    '''对所有播放器窗口应用/取消「标题栏并进软件」
+    '''把 Edge --app 那条白标题栏并进软件: 染成跟界面同色的深色标题栏
 
-    页面报上来的视口尺寸是量标题栏高度的依据, 所以这里也顺手把 DWM 那条染深
-    (万一某一帧区域还没生效, 露出来的也是深色而不是白条)。
+    Chromium 的 --app 窗口一定会自己画一条标题栏(硬清 WS_CAPTION 只会变成一条
+    半透明假标题栏, 还会挡住页面), 所以走"染色"路线: 底色/文字/边框全部换成界面
+    的深色, 最小化/最大化/关闭仍然由系统那三个按钮负责, 顶栏空白处照旧能拖窗口。
     '''
     if os.name != 'nt':
         return 0
     try:
         dwm = ctypes.windll.dwmapi
+        u = ctypes.windll.user32
         n = 0
         for hwnd in find_app_window():
-            _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if on else 0)
-            if not on:
+            if on:
+                _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1)
+                _dwm_set(dwm, hwnd, DWMWA_CAPTION_COLOR, CAPTION_BG)
+                _dwm_set(dwm, hwnd, DWMWA_TEXT_COLOR, CAPTION_FG)
+                _dwm_set(dwm, hwnd, DWMWA_BORDER_COLOR, CAPTION_BD)
+                style = u.GetWindowLongW(hwnd, -16)
+                if not style & 0x00C00000:                      # 万一之前被清掉的 WS_CAPTION 补回来
+                    u.SetWindowLongW(hwnd, -16, style | 0x00C00000)
+                    u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 0x0002 | 0x0001)
+            else:
+                _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 0)
                 _dwm_set(dwm, hwnd, DWMWA_CAPTION_COLOR, DWM_COLOR_DEFAULT)
                 _dwm_set(dwm, hwnd, DWMWA_TEXT_COLOR, DWM_COLOR_DEFAULT)
                 _dwm_set(dwm, hwnd, DWMWA_BORDER_COLOR, DWM_COLOR_DEFAULT)
-            if apply_frameless(hwnd, on):
-                n += 1
+            n += 1
         return n
     except Exception as err:
         log('set_frameless failed: %r' % (err,))
         return 0
 
 
-def window_maximize(hwnd, restore=False):
-    '''自己实现最大化: 窗口比工作区高 cap、上边顶到工作区上面, 再用区域裁掉那 cap'''
-    u = ctypes.windll.user32
-    from ctypes import wintypes
-    g = _geo(hwnd)
-    st = FRAME_STATE.get(hwnd) or {}
-    cap = st.get('cap') or caption_height(hwnd)
-    if not st:
-        FRAME_STATE[hwnd] = {'cap': cap, 'rect': (g['x'], g['y'], g['w'], g['h'])}
-        st = FRAME_STATE[hwnd]
-    if restore:
-        if st.get('max'):
-            x, y, w, h = st.get('rect') or (g['x'], g['y'], g['w'], g['h'])
-            u.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004 | 0x0010)
-            st.pop('max', None)
-    else:
-        r = wintypes.RECT()
-        u.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0)      # SPI_GETWORKAREA
-        st['max'] = True
-        u.SetWindowPos(hwnd, 0, r.left, r.top - cap, r.right - r.left, (r.bottom - r.top) + cap, 0x0004 | 0x0010)
-    apply_frameless(hwnd, True)
-    return True
-
-
 def frameless_watch():
-    '''盯着窗口: 新开的窗口、被 Edge 自己改回去的窗口, 过两秒再收拾一次
+    '''盯着窗口: 新开的窗口、被 Edge 自己改回浅色的窗口, 过两秒再染一次
 
     守护线程, 跟着进程一起走, 不需要收尾
     '''
@@ -4167,9 +3987,7 @@ def find_app_window():
                 return True
             buf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, buf, 512)
-            # 只要标题就是软件名的那种窗口 —— 普通 Edge 窗口(带着标签栏/地址栏)标题会是
-            # "冬冬音乐 - 个人 - Microsoft Edge" 之类, 它不该被当成播放器窗口去剪纸
-            if buf.value.strip() == APP_NAME:
+            if APP_NAME in buf.value:
                 out.append(hwnd)
             return True
 

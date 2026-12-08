@@ -327,15 +327,16 @@ const weSafe = JSON.parse(await evaluate(`(async () => {
 check('网页壁纸不会读到 WE 目录外面', weSafe.outside === 403 || weSafe.outside === 404, JSON.stringify(weSafe));
 check('坏路径直接拒', weSafe.bad >= 400, JSON.stringify(weSafe));
 
-// 7. 无边框: 窗口按钮出来了 + 后端量到了标题栏高度
-check('body 进入 noframe', await evaluate("document.body.classList.contains('noframe')"));
-check('顶栏窗口按钮可见', await evaluate("getComputedStyle(document.querySelector('#winCtl')).display === 'flex'"));
+// 7. 无边框(染色方案): 顶栏自己的窗口按钮不再出现, 系统那三个按钮留着
+check('body 进入 frameless', await evaluate("document.body.classList.contains('frameless')"));
+check('没有 noframe 这个类', await evaluate("!document.body.classList.contains('noframe')"));
+check('顶栏窗口按钮保持隐藏', await evaluate("getComputedStyle(document.querySelector('#winCtl')).display === 'none'"));
 const capInfo = JSON.parse(await evaluate(`(async () => {
   const r = await post('/api/window', { action: 'metrics', innerW: window.innerWidth, innerH: window.innerHeight, outerH: window.outerHeight, dpr: devicePixelRatio });
-  const caps = (r && r.caps) || {};
-  return JSON.stringify({ ok: !!r && r.ok, caps: Object.values(caps), chrome: window.outerHeight - window.innerHeight });
+  const h = await api('/api/health');
+  return JSON.stringify({ r: r && r.ok, frameless: !!(h && h.frameless), noMetrics: !(r && r.caps !== undefined) });
 })()`));
-check('后端量到了标题栏高度并裁掉了', capInfo.ok && capInfo.caps.some(v => v > 10), JSON.stringify(capInfo));
+check('后端不再处理页面报的尺寸(染色方案不需要)', capInfo.frameless && capInfo.noMetrics, JSON.stringify(capInfo));
 
 
 console.log('\n[门面截图]');
