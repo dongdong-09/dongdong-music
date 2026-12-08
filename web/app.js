@@ -121,6 +121,7 @@ function drawSpectrum(cv, ctx, playing, hk) {
 let lastVis = 0;
 /* ---------------- 音乐律动条: 单独一层, 跟背景模式无关 ---------------- */
 const vizCv = $('#vizBar'), vizCtx = vizCv ? vizCv.getContext('2d') : null;
+const vizPeak = new Float32Array(220);      // 每一格的慢落峰值, 用来算"这一下有多响"
 function drawVizBar(ts, playing) {
   if (!vizCtx || !S.look || !S.look.viz_on) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -147,12 +148,17 @@ function drawVizBar(ts, playing) {
       const t = i / n;
       const from = Math.floor(Math.pow(t, 1.7) * 460) + 1;
       const to = Math.max(from + 1, Math.floor(Math.pow((i + 1) / n, 1.7) * 460) + 2);
-      v = bandAvg(freqData, from, to);
-      v = Math.min(1, Math.pow(v, .78) * gain * (1 + t * .3));
+      v = Math.min(1, bandAvg(freqData, from, to) * gain * (1 + t * .25));
+      // 落差: 先跟这一格自己的"慢落峰值"比一次 —— 当前比峰值弱多少就压多少,
+      // 再过一道 gamma 把中低段整体压下去, 于是一首歌里最响和最轻的能差出大半个高度
+      const pk = vizPeak[i] = Math.max(v, (vizPeak[i] || 0) * .90);
+      const rel = pk > .004 ? v / pk : 0;
+      v = Math.pow(v, 1.52) * (.20 + .80 * Math.pow(rel, 1.15));
+      if (v > .015) v = Math.max(v, .04);           // 有声音就留一小截, 别整格消失
     } else {
-      v = .05 + .05 * Math.sin(ts / 1100 + i * .32);
+      v = .03 + .09 * Math.pow((Math.sin(ts / 1100 + i * .32) + 1) / 2, 1.7);
     }
-    const bh = Math.max(2, v * h);
+    const bh = Math.max(2, Math.min(h, v * h));
     const x = i * bw;
     vizCtx.fillRect(x + bw * .18, h - bh, Math.max(1, bw * .64), bh);
   }
@@ -1347,6 +1353,7 @@ $('#openFolder').onclick = () => post('/api/reveal', {});
 $('#openConfig').onclick = () => post('/api/openconfig');
 $('#shutdownBtn').onclick = async () => { if (!confirm('关闭后台服务？窗口会断开，下次点快捷方式会重新启动。')) return; try { await post('/api/shutdown'); } catch (e) { } toast('后台服务已关闭'); };
 $('#setGlass').oninput = e => applyLook({ glass: +e.target.value });
+$('#setFrost').oninput = e => applyLook({ frost: +e.target.value });
 $('#setWave').onchange = e => applyLook({ wave: e.target.checked });
 $('#setMotion').onchange = e => applyLook({ motion: e.target.checked });
 function applyLook(o) {
@@ -1480,8 +1487,52 @@ function reportTraySong(text) {
 }
 
 /* ---------------------------------------------------------------- 快捷键 */
+/* ---- 磨砂颗粒: 每块 .glass 里塞一层颗粒(样式在 CSS 的 .glass > .frost) ----
+   动态生成的卡片(歌单、更新日志、壁纸列表)后加进来也要补上, 所以挂个 MutationObserver 兜着。 */
+function installFrost(root) {
+  (root || document).querySelectorAll('.glass').forEach(el => {
+    if (!el.querySelector(':scope > .frost')) {
+      const i = document.createElement('i');
+      i.className = 'frost';
+      el.prepend(i);
+    }
+  });
+}
+function watchFrost() {
+  installFrost();
+  let t = 0;
+  new MutationObserver(() => {
+    clearTimeout(t);
+    t = setTimeout(() => installFrost(), 120);
+  }).observe(document.body, { childList: true, subtree: true });
+}
+
+/* ---------------- 按键动效: 键盘上每按一个键, 对应控件动一下 + 中间冒一句提示 ----------------
+   控件本体加一个临时动画类(强制回流后再加, 动画才能连着放第二次); 提示元素用 CSS 动画自取自灭 */
+function keyAnim(sel, kind) {
+  const el = typeof sel === 'string' ? $(sel) : sel;
+  if (!el) return;
+  const cls = kind === 'left' ? 'key-left' : kind === 'right' ? 'key-right' : kind === 'ring' ? 'key-ring' : 'key-flash';
+  el.classList.remove('key-flash', 'key-left', 'key-right', 'key-ring');
+  void el.offsetWidth;
+  el.classList.add(cls);
+  setTimeout(() => el.classList.remove(cls), 520);
+}
+let hintEl = null;
+function keyHint(text) {
+  if (!hintEl) { hintEl = document.createElement('div'); hintEl.id = 'keyHint'; document.body.appendChild(hintEl); }
+  hintEl.textContent = text;
+  hintEl.style.animation = 'none';
+  void hintEl.offsetWidth;
+  hintEl.style.animation = '';
+}
+
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeCtx(); closeModal(false); if ($('#qDrawer').classList.contains('open')) { toggleQueue(false); return; } }
+  if (e.key === 'Escape') {
+    keyHint('Esc 关闭 / 退出');
+    closeCtx(); closeModal(false);
+    if ($('#qDrawer').classList.contains('open')) { toggleQueue(false); return; }
+  }
   if (e.key === 'Escape' && S.fs) { closeFs(); return; }
   const el = document.activeElement;
   const tag = (el && el.tagName) || '';
@@ -1491,19 +1542,44 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
     e.stopPropagation();
     if (tag === 'BUTTON' && el.blur) el.blur();
-    if (!e.repeat) togglePlay();
+    if (!e.repeat) {
+      keyAnim('#btnPlay');                    // 动画先放, 后面真去播的时候出错也不影响这一下反馈
+      try { togglePlay(); } catch (err) { /* 没歌可播也不影响按键反馈 */ }
+      keyHint(audio.paused ? '␣ 播放' : '␣ 暂停');
+    }
     return;
   }
-  if (e.key === 'MediaPlayPause') { e.preventDefault(); togglePlay(); return; }
-  if (e.key === 'MediaTrackNext') { e.preventDefault(); $('#btnNext').click(); return; }
-  if (e.key === 'MediaTrackPrevious') { e.preventDefault(); $('#btnPrev').click(); return; }
+  if (e.key === 'MediaPlayPause') { e.preventDefault(); togglePlay(); keyAnim('#btnPlay'); keyHint('⏯ 播放 / 暂停'); return; }
+  if (e.key === 'MediaTrackNext') { e.preventDefault(); $('#btnNext').click(); keyAnim('#btnNext'); keyHint('⏭ 下一首'); return; }
+  if (e.key === 'MediaTrackPrevious') { e.preventDefault(); $('#btnPrev').click(); keyAnim('#btnPrev'); keyHint('⏮ 上一首'); return; }
   if (typing) return;
-  if (e.key === 'q' || e.key === 'Q') { toggleQueue(); return; }
-  if (e.key === 'f' || e.key === 'F') { S.fs ? closeFs() : openFs(); return; }
-  if (e.key === 'ArrowRight' && audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
-  if (e.key === 'ArrowLeft') audio.currentTime = Math.max(0, audio.currentTime - 5);
-  if (e.key === 'ArrowUp') { audio.volume = Math.min(1, audio.volume + .05); vol.value = audio.volume * 100; paintRange(vol, audio.volume); }
-  if (e.key === 'ArrowDown') { audio.volume = Math.max(0, audio.volume - .05); vol.value = audio.volume * 100; paintRange(vol, audio.volume); }
+  if (e.key === '/') { e.preventDefault(); $('#kw').focus(); keyAnim('.searchbox', 'ring'); keyHint('/ 搜索框'); return; }
+  if (e.key === 'q' || e.key === 'Q') { keyAnim('#btnQueue'); keyHint('Q 播放队列'); try { toggleQueue(); } catch (err) { } return; }
+  if (e.key === 'f' || e.key === 'F') {
+    const wantFs = !S.fs;
+    keyAnim('#npCover');
+    try { wantFs ? openFs() : closeFs(); } catch (err) { }
+    keyHint(wantFs ? 'F 全屏歌词' : 'F 收起全屏歌词');
+    return;
+  }
+  if (e.key === 'ArrowRight') {
+    keyAnim('#seek', 'right');                       // 没在放歌也要动一下 —— 按键反馈不能缺
+    if (audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
+    keyHint(audio.duration ? '→ 快进 5 秒' : '→ 快进 5 秒（还没在放歌）');
+  }
+  if (e.key === 'ArrowLeft') {
+    keyAnim('#seek', 'left');
+    if (audio.duration) audio.currentTime = Math.max(0, audio.currentTime - 5);
+    keyHint(audio.duration ? '← 后退 5 秒' : '← 后退 5 秒（还没在放歌）');
+  }
+  if (e.key === 'ArrowUp') {
+    audio.volume = Math.min(1, audio.volume + .05); vol.value = audio.volume * 100; paintRange(vol, audio.volume);
+    keyAnim('#vol'); keyHint('↑ 音量 ' + Math.round(audio.volume * 100) + '%');
+  }
+  if (e.key === 'ArrowDown') {
+    audio.volume = Math.max(0, audio.volume - .05); vol.value = audio.volume * 100; paintRange(vol, audio.volume);
+    keyAnim('#vol'); keyHint('↓ 音量 ' + Math.round(audio.volume * 100) + '%');
+  }
 });
 
 /* ============================================================
@@ -2339,6 +2415,7 @@ function bootInit() {
 }
 async function init() {
   applyLook({});
+  watchFrost();                       // 每块玻璃补一层磨砂颗粒(动态加的卡片也会被兜住)
   requestAnimationFrame(visLoop);
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
   $('#audio').volume = .85;
@@ -2391,7 +2468,7 @@ window.addEventListener('hashchange', () => restoreRoute());
    v1.3.0 —— 外观自定义 · 背景（含 Wallpaper Engine）· 窗口 · 更新与日志
    ============================================================ */
 const LOOK_DEFAULT = {
-  accent: 265, glass: 100, wave: true, motion: true,
+  accent: 265, glass: 100, frost: 60, wave: true, motion: true,
   bg_kind: 'none', bg_image: '', bg_dim: 45, bg_blur: 0, bg_fit: 'cover',
   we_mode: 'current', we_pick: '',
   viz_on: true, viz_color: 'theme', viz_c1: '#ff5c8a', viz_c2: '#8b5cf6',
@@ -2492,12 +2569,13 @@ function applyLook(patch) {
   for (const [k, v] of Object.entries(accentVars(l.accent))) st.setProperty(k, v);
   const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
   st.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
-  st.setProperty('--glass-blur', (6 + g * 24).toFixed(0) + 'px');
-  installLensMap();
-  const refract = (5 + g * 21).toFixed(1);              // 玻璃越厚, 边缘折得越狠
-  st.setProperty('--lg-refract', refract + 'px');
-  const disp = document.getElementById('lgDisp');
-  if (disp) disp.setAttribute('scale', refract);
+  // 磨砂度: 越磨 → 虚化越重、饱和度越高、颗粒越明显、罩色越厚、镜面高光越淡
+  const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
+  st.setProperty('--glass-blur', (5 + g * 12 + fr * 19).toFixed(1) + 'px');
+  st.setProperty('--frost-sat', (108 + fr * 86).toFixed(0) + '%');
+  st.setProperty('--frost-grain', (0.014 + fr * 0.140).toFixed(3));
+  st.setProperty('--frost-veil', (0.010 + fr * 0.060).toFixed(3));
+  st.setProperty('--frost-glow', (0.96 - fr * 0.58).toFixed(2));
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);
@@ -2508,6 +2586,7 @@ function applyLook(patch) {
   st.setProperty('--viz-c2', vc2);
   if ($('#setAccent')) $('#setAccent').value = l.accent;
   if ($('#setGlass')) $('#setGlass').value = l.glass;
+  if ($('#setFrost')) $('#setFrost').value = (l.frost == null ? 60 : l.frost);
   if ($('#setWave')) $('#setWave').checked = !!l.wave;
   if ($('#setMotion')) $('#setMotion').checked = !!l.motion;
   if ($('#setViz')) $('#setViz').checked = !!l.viz_on;

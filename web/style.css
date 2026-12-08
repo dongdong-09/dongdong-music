@@ -20,8 +20,12 @@
   --glass-alpha: .10;
   --glass-blur: 22px;
   --glass-sat: 170%;
-  /* 液态玻璃: 折射强度(px) / 一圈高光的宽度 */
-  --lg-refract: 22px;
+  /* 磨砂玻璃: 由「玻璃强度 + 磨砂度」两个滑块折算出来 —— 虚化半径 / 饱和度 / 颗粒浓度 / 罩色 / 高光强度 */
+  --frost-sat: 158%;
+  --frost-grain: .075;
+  --frost-veil: .045;
+  --frost-glow: .72;
+  /* 一圈高光的宽度 */
   --lg-rim: 1.4px;
   /* 律动条 */
   --viz-h: 16px;
@@ -91,15 +95,16 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
 }
 @keyframes grain { 0% { transform: translate(0, 0); } 20% { transform: translate(-3%, 2%); } 40% { transform: translate(2%, -3%); } 60% { transform: translate(-2%, -2%); } 80% { transform: translate(3%, 1%); } 100% { transform: translate(0, 0); } }
 
-/* ---------------- 玻璃材质：四层做法（光学 → 罩色 → 边缘高光 → 内容） ----------------
-   折射靠 backdrop-filter 里挂一张 SVG 位移图（Chromium 特有，正好我们是 Edge）：
-   位移图是"圆角矩形镜头剖面", 中间不动、靠近边缘往内挤, 于是边缘会把背后的东西
-   弯一下 —— 这才是液态玻璃和"磨砂"的区别。内容永远在滤镜外面那一层。 */
+/* ---------------- 玻璃材质：统一磨砂玻璃（四层：光学 → 罩色 → 高光 → 颗粒） ----------------
+   做法就是"毛玻璃"：backdrop-filter 把背后的东西糊掉并提饱和，再压一层细颗粒（SVG 湍流，
+   overlay 混合）—— 颗粒浓度由「磨砂度」滑块控制，越磨越像真实的砂面玻璃。
+   内容永远在滤镜外面那一层，所以字不会被糊。 */
 .glass {
   position: relative;
-  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + .035)), rgba(255, 255, 255, calc(var(--glass-alpha) * .30)));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lgLens);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lgLens);
+  isolation: isolate;                     /* 颗粒层用 z-index:-1 压在内容下面, 得有自己的层叠上下文 */
+  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28)));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat));
   border: 1px solid var(--line);
   box-shadow:
     inset 0 0 0 var(--lg-rim) rgba(255, 255, 255, .10),
@@ -108,18 +113,22 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
     inset 0 -14px 26px -18px rgba(255, 255, 255, .16),
     0 18px 44px rgba(0, 0, 0, .38);
 }
-/* 镜面高光：一圈沿着边缘走的亮边 + 左上角那团反光 */
+/* 罩色：一团散开的柔光，磨砂越重它越淡（磨砂面本来就吃不出镜面反光） */
 .glass::before {
   content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background:
     radial-gradient(120% 100% at 8% 0%, rgba(255, 255, 255, .20) 0%, rgba(255, 255, 255, 0) 42%),
     radial-gradient(100% 120% at 100% 100%, rgba(255, 255, 255, .10) 0%, rgba(255, 255, 255, 0) 46%);
-  opacity: .9;
+  opacity: var(--frost-glow);
 }
-.glass::after {
-  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
-  background: linear-gradient(115deg, rgba(255, 255, 255, .16) 0%, rgba(255, 255, 255, 0) 38%, rgba(255, 255, 255, 0) 62%, rgba(255, 255, 255, .07) 100%);
-  mix-blend-mode: screen; opacity: .8;
+/* 颗粒层: 由 JS 给每块 .glass 塞一个 <i class="frost">（不用 ::after —— 卡片自己的 ::after
+   要留给扫光那道高光，用伪元素会被抢掉，带 ::after 的卡片就没颗粒了）。浓度 = --frost-grain。 */
+.glass > .frost {
+  position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='f'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='4' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='140' height='140' filter='url(%23f)'/></svg>");
+  background-size: 140px 140px;
+  opacity: var(--frost-grain);
+  mix-blend-mode: overlay;
 }
 .lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
@@ -852,6 +861,36 @@ body.has-bg .grain { opacity: .32; }
 .cl-body ul { margin: 5px 0 0 0; padding-left: 16px; }
 .cl-body li { font-size: 12.5px; line-height: 1.75; color: var(--ink-dim); }
 #lookCard, #bgCard, #winCard, #updateCard, #changelogCard { grid-column: 1 / -1; }
+
+/* ---- 按键动效：键盘上每按一个键，对应的那个控件都会动一下 + 屏幕中间冒一个小提示 ---- */
+@keyframes keyPop { 0% { transform: scale(1); } 34% { transform: scale(1.17); } 66% { transform: scale(.97); } 100% { transform: scale(1); } }
+@keyframes keyRing { 0% { box-shadow: 0 0 0 0 rgba(139, 92, 246, .55); } 100% { box-shadow: 0 0 0 15px rgba(139, 92, 246, 0); } }
+@keyframes keyLeft { 0% { transform: translateX(0); } 32% { transform: translateX(-8px); } 100% { transform: translateX(0); } }
+@keyframes keyRight { 0% { transform: translateX(0); } 32% { transform: translateX(8px); } 100% { transform: translateX(0); } }
+@keyframes hintPop {
+  0% { opacity: 0; transform: translate(-50%, 12px) scale(.86); }
+  16% { opacity: 1; transform: translate(-50%, 0) scale(1.05); }
+  28% { transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -16px) scale(.97); }
+}
+.key-flash { animation: keyPop .36s var(--spring); }
+.key-ring { animation: keyRing .5s var(--ease); }
+.key-left { animation: keyLeft .34s var(--spring); }
+.key-right { animation: keyRight .34s var(--spring); }
+#keyHint {
+  position: fixed; left: 50%; bottom: 152px; z-index: 62; pointer-events: none;
+  padding: 6px 14px; border-radius: 12px; font-size: 12.5px; letter-spacing: .3px; color: #fff;
+  background: rgba(20, 14, 34, .84); border: 1px solid var(--line-strong);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .45);
+  animation: hintPop 1.05s var(--ease) both;
+}
+
+/* ---- 鼠标按下去也要有反应（卡片 / 方块栏目 / 列表行 / 歌单 / 更新日志条目） ---- */
+.card:active { transform: scale(.996); }
+.topic:active, .we-card:active { transform: translateY(-1px) scale(.975); }
+.nav-item:active { transform: translateX(3px) scale(.97); }
+.pl-item:active, .cl-head:active, .row:active, .qd-item:active { transform: scale(.988); }
+.swatch:active { transform: scale(.86); }
 
 /* ---- 音乐律动条：独立一层，压在播放条上面，跟背景模式无关 ---- */
 .viz-wrap {

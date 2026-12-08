@@ -34,7 +34,7 @@
     "glass": 0,
     "wave": true,
     "motion": true,
-    "bg_kind": "wallpaper",
+    "bg_kind": "none",
     "bg_image": "",
     "bg_dim": 45,
     "bg_blur": 0,
@@ -47,6 +47,7 @@
     "viz_c2": "#8b5cf6",
     "viz_h": 44,
     "viz_gain": 53,
-    "viz_alpha": 85
+    "viz_alpha": 85,
+    "frost": 60
   }
 }

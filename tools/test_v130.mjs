@@ -207,42 +207,110 @@ await shot('v1.3.0-关于更新日志.png');
 /* ================= 并入 1.3.0 的追加项: 无边框 / 液态玻璃 / 律动条 / 背景跟主题色 / 壁纸真文件 ============ */
 console.log('\n[并入 1.3.0 的追加项]');
 
-// 1. 液态玻璃: 折射滤镜在位, 位移图真的画出来了, 而且剖面是对的(中间平、边上弯)
-check('折射滤镜 #lgLens 在位', await evaluate("!!document.querySelector('#lgLens')"));
-check('位移图是现画的 data URL', await evaluate(
-  "(() => { const m = document.getElementById('lgMap'); const h = m && (m.getAttribute('href') || ''); return !!h && h.startsWith('data:image/png') && h.length > 2000; })()"));
-check('玻璃元素真的挂了 url(#lgLens)', await evaluate(
-  "getComputedStyle(document.querySelector('#lookCard')).backdropFilter.includes('lgLens')"));
-check('折射强度是可调的', (await evaluate("+document.getElementById('lgDisp').getAttribute('scale')")) > 0);
-const lens = JSON.parse(await evaluate(`(() => {
-  const cv = document.createElement('canvas'); cv.width = cv.height = 256;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  const img = new Image();
-  return new Promise(res => {
-    img.onload = () => {
-      ctx.drawImage(img, 0, 0);
-      const g = (x, y) => ctx.getImageData(x, y, 1, 1).data;
-      const mid = g(128, 128), edge = g(128, 253), corner = g(4, 4);
-      res(JSON.stringify({ midR: mid[0], midG: mid[1], edgeR: edge[0], edgeG: edge[1], cornerR: corner[0], w: img.naturalWidth }));
-    };
-    img.onerror = () => res('{}');
-    img.src = document.getElementById('lgMap').getAttribute('href');
+// 1. 磨砂玻璃: 不再有折射滤镜, 每块玻璃都挂颗粒层
+await sleep(300);
+check('磨砂配方里已经没有折射滤镜', !(await evaluate(
+  "getComputedStyle(document.querySelector('#lookCard')).backdropFilter.includes('lgLens')")));
+const frostLayer = JSON.parse(await evaluate(`(() => {
+  const card = document.querySelector('#lookCard');
+  const f = card.querySelector('.frost');
+  const s = f ? getComputedStyle(f) : null;
+  return JSON.stringify({
+    exists: !!f, grain: s ? s.opacity : '', noise: s ? /url\\(/.test(s.backgroundImage) : false,
+    below: s ? s.zIndex : '', covers: f ? (f.getBoundingClientRect().width >= card.getBoundingClientRect().width - 2) : false,
   });
 })()`));
-check('位移图中间是平的不乱折', Math.abs(lens.midR - 128) <= 2 && Math.abs(lens.midG - 128) <= 2, JSON.stringify(lens));
-check('位移图边上真的会弯', lens.edgeR !== 128 || lens.edgeG !== 128, JSON.stringify(lens));
+check('卡片里有独立的颗粒层(不被 ::after 抢掉)', frostLayer.exists && frostLayer.noise, JSON.stringify(frostLayer));
+check('颗粒层铺满整张卡片且压在内容下面', frostLayer.covers && frostLayer.below === '-1', JSON.stringify(frostLayer));
 
 // 2. 主页每个方块栏目都换成液态玻璃
 const glassBoxes = JSON.parse(await evaluate(`(() => {
   document.querySelector('.nav-item[data-view="reco"]').click();
   const glass = [...document.querySelectorAll('.glass')];
-  const gl = glass.filter(e => /lgLens/.test(getComputedStyle(e).backdropFilter)).length;
+  const frosted = glass.filter(e => {
+    const s = getComputedStyle(e);
+    return /blur\\(/.test(s.backdropFilter) && !/lgLens/.test(s.backdropFilter);
+  }).length;
+  const grainy = glass.filter(e => !!e.querySelector('.frost')).length;
   const blocks = [...document.querySelectorAll('#view-reco .cards, #view-reco .card, .home-blocks > *, #lookCard, #bgCard')];
-  const blockGl = blocks.filter(e => /lgLens/.test(getComputedStyle(e).backdropFilter) || (e.closest('.glass') && /lgLens/.test(getComputedStyle(e.closest('.glass')).backdropFilter))).length;
-  return JSON.stringify({ tot: glass.length, gl, blocks: blocks.length, blockGl });
+  const blockFrost = blocks.filter(e => {
+    const t = e.closest('.glass') || e;
+    return /blur\\(/.test(getComputedStyle(t).backdropFilter);
+  }).length;
+  return JSON.stringify({ tot: glass.length, frosted, grainy, blocks: blocks.length, blockFrost });
 })()`));
-check('页面上所有玻璃都换成液态玻璃折射', glassBoxes.tot > 0 && glassBoxes.gl === glassBoxes.tot, JSON.stringify(glassBoxes));
-check('首页方块栏目也吃到这份材质', glassBoxes.blockGl > 0, JSON.stringify(glassBoxes));
+check('所有玻璃都是磨砂(带虚化, 不再有折射)', glassBoxes.tot > 0 && glassBoxes.frosted === glassBoxes.tot, JSON.stringify(glassBoxes));
+check('每块玻璃都带颗粒层', glassBoxes.grainy === glassBoxes.tot, JSON.stringify(glassBoxes));
+check('首页方块栏目也吃到这份材质', glassBoxes.blockFrost > 0, JSON.stringify(glassBoxes));
+
+// 2.5 磨砂度可调: 拉高拉低玻璃参数真的跟着变
+check('设置页有磨砂度滑块', await evaluate("!!document.querySelector('#setFrost')"));
+const frostBefore = await evaluate("(S.look && S.look.frost != null ? S.look.frost : 60)");
+const frostVars = JSON.parse(await evaluate(`(() => {
+  const st = document.documentElement.style, out = {};
+  applyLook({ frost: 0 });   out.low = [st.getPropertyValue('--glass-blur'), st.getPropertyValue('--frost-grain')];
+  applyLook({ frost: 100 }); out.high = [st.getPropertyValue('--glass-blur'), st.getPropertyValue('--frost-grain')];
+  return JSON.stringify(out);
+})()`));
+const blurNum = s => parseFloat(s);
+check('磨砂度拉高 → 虚化更重、颗粒更浓', blurNum(frostVars.high[0]) > blurNum(frostVars.low[0]) && blurNum(frostVars.high[1]) > blurNum(frostVars.low[1]), JSON.stringify(frostVars));
+check('磨砂度写进了设置(跟着存)', await evaluate("(async () => { applyLook({ frost: 42 }); await new Promise(r => setTimeout(r, 600)); const c = await api('/api/config'); return +((c.appearance || {}).frost) === 42; })()"));
+await evaluate(`applyLook({ frost: ${frostBefore} })`);
+
+// 2.6 律动条落差: 喂假频谱进去, 看真实绘制出来的高低差
+const vizSpread = JSON.parse(await evaluate(`(() => {
+  const cv = document.querySelector('#vizBar'), ctx = cv.getContext('2d');
+  const top = () => {                                  // 画布上最高那根柱子有多高
+    const h = cv.height, w = cv.width;
+    const d = ctx.getImageData(0, 0, w, h).data;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x += 2) if (d[(y * w + x) * 4 + 3] > 8) return h - y;
+    }
+    return 0;
+  };
+  const bins = 512;
+  analyser = { frequencyBinCount: bins };
+  freqData = new Uint8Array(bins).fill(232);           // 响亮的一下
+  for (let k = 0; k < 4; k++) drawVizBar(0, true);
+  const loud = top();
+  freqData = new Uint8Array(bins).fill(46);            // 轻的一下(峰值记忆还在)
+  drawVizBar(0, true);
+  const quiet = top();
+  freqData = new Uint8Array(bins).fill(0);             // 静音: 应该基本落回地板
+  drawVizBar(0, true);
+  const silent = top();
+  analyser = null; freqData = null;
+  return JSON.stringify({ loud, quiet, silent, h: cv.height });
+})()`));
+const vizScale = vizSpread.h / 100;
+check('律动条画得出来(喂信号后有柱子)', vizSpread.loud >= 20 * vizScale, JSON.stringify(vizSpread));
+check('响/轻落差 ≥ 3 倍', vizSpread.loud >= vizSpread.quiet * 3, JSON.stringify(vizSpread));
+check('静音时落回地板', vizSpread.silent <= vizSpread.loud * .25, JSON.stringify(vizSpread));
+
+// 2.7 每按一个键都有动画 + 屏幕中间冒提示
+const keyFx = JSON.parse(await evaluate(`(async () => {
+  const fire = key => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  const has = (sel, cls) => { const e = document.querySelector(sel); return !!(e && e.classList.contains(cls)); };
+  const hint = () => (document.querySelector('#keyHint') || {}).textContent || '';
+  const out = {};
+  fire('ArrowUp');  out.up = has('#vol', 'key-flash');  out.upHint = hint();
+  fire('ArrowLeft');  out.left = has('#seek', 'key-left');
+  fire('ArrowRight'); out.right = has('#seek', 'key-right');
+  fire('/');          out.slash = has('.searchbox', 'key-ring') && document.activeElement === document.querySelector('#kw');
+  document.querySelector('#kw').blur();
+  fire('q');          out.q = has('#btnQueue', 'key-flash');  out.qHint = hint();
+  fire('Escape');     out.esc = !!hint();                     // Escape 顺手把抽屉收回去
+  fire(' ');          out.space = has('#btnPlay', 'key-flash'); out.spaceHint = hint();
+  fire('ArrowDown');  out.down = has('#vol', 'key-flash');
+  return JSON.stringify(out);
+})()`));
+check('↑ 键: 音量控件动一下 + 冒提示', keyFx.up && /音量/.test(keyFx.upHint), JSON.stringify(keyFx));
+check('← / → 键: 进度条朝对应方向推一下', keyFx.left && keyFx.right, JSON.stringify(keyFx));
+check('/ 键: 搜索框亮一圈并聚焦进去', keyFx.slash, JSON.stringify(keyFx));
+check('Q 键: 队列按钮动一下', keyFx.q, JSON.stringify(keyFx));
+check('Esc 键: 也有提示反馈', keyFx.esc, JSON.stringify(keyFx));
+check('空格: 播放键动一下 + 冒提示', keyFx.space && keyFx.spaceHint, JSON.stringify(keyFx));
+check('↓ 键: 音量控件同样有动画', keyFx.down, JSON.stringify(keyFx));
 
 // 3. 音乐律动条: 单独一层, 任何背景模式下都画
 check('律动条容器在位', await evaluate("!!document.querySelector('#vizWrap') && !!document.querySelector('#vizBar')"));
