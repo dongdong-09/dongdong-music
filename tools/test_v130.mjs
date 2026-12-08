@@ -77,6 +77,9 @@ const check = (name, pass, extra = '') => {
   console.log(`   ${pass ? '✓' : '✗'} ${name}${extra ? '  ' + extra : ''}`);
 };
 
+// 这个脚本会改外观(主题色/背景), 跑完要把用户原来的设置放回去
+let originalLook = null;
+
 const wsUrl = await connect();
 ws = new WebSocket(wsUrl);
 await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
@@ -148,6 +151,9 @@ await evaluate("S.cur = null; S.library.length = 0;");
 console.log('\n[2] 外观自定义 + 背景');
 await click('.nav-item[data-view="settings"]');
 await sleep(800);
+originalLook = await evaluate(`(async () => {
+  try { const c = await (await fetch('/api/config')).json(); return JSON.stringify(c.appearance || c.look || {}); }
+  catch (e) { return null; } })()`);
 check('设置页有主题色滑块', await evaluate("!!document.querySelector('#setAccent')"));
 check('设置页有色板预设', (await evaluate("document.querySelectorAll('#accentSwatches .swatch').length")) >= 5);
 check('设置页有背景卡片', await evaluate("!!document.querySelector('#bgCard')"));
@@ -185,6 +191,9 @@ const clItems = await evaluate("document.querySelectorAll('#abChangelog .cl-item
 check('/api/changelog 渲染出版本条目', clItems >= 6, `${clItems} 条`);
 check('最新版本默认展开', await evaluate("!!document.querySelector('#abChangelog .cl-item.open')"));
 check('当前版本有标记', (await evaluate("document.querySelector('#abChangelog').textContent")).includes('当前版本'));
+check('日志里的加粗/代码没漏成星号', await evaluate(
+  "(() => { const it = document.querySelector('#abChangelog .cl-item.open'); if (!it) return false;" +
+  " const t = it.textContent; return it.querySelectorAll('b').length >= 2 && !/\\*\\*/.test(t) && it.querySelectorAll('code').length >= 1; })()"));
 const upd = await evaluate("(async () => { const r = await checkUpdate(false); return JSON.stringify({ state: document.querySelector('#updState').textContent, body: document.querySelector('#updBody').textContent, has: r && r.has_update, latest: r && r.latest }); })()");
 const updObj = JSON.parse(upd);
 check('关于页有「当前版本」', updObj.state.includes('当前版本'), updObj.state.slice(0, 40));
@@ -201,6 +210,11 @@ await sleep(2500);
 await shot('v1.3.0-播放条.png');
 
 console.log('\n================ 结果 ================');
+if (originalLook && originalLook !== '{}') {
+  await evaluate(`post('/api/config', { appearance: ${originalLook} })`);
+  await sleep(500);
+  console.log('   已把用户原来的外观设置放回去: ' + originalLook);
+}
 console.log(`  通过 ${ok.length} 项, 失败 ${bad.length} 项`);
 if (bad.length) { bad.forEach(b => console.log('   ✗ ' + b)); process.exitCode = 1; }
 try { child.kill(); } catch { }
