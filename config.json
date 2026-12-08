@@ -34,7 +34,7 @@
     "glass": 0,
     "wave": true,
     "motion": true,
-    "bg_kind": "none",
+    "bg_kind": "wallpaper",
     "bg_image": "",
     "bg_dim": 45,
     "bg_blur": 0,
