@@ -1148,6 +1148,13 @@ function renderLyricLines(lines) {
     t.style.transform = 'translate3d(0,0,0)';
     t.classList.remove('dragging');
     padLyricTrack(box);
+    // 整首歌词换掉时淡入, 别硬切
+    if (lines.length) {
+      t.classList.remove('swap');
+      void t.offsetWidth;
+      t.classList.add('swap');
+      setTimeout(() => t.classList.remove('swap'), 700);
+    }
   };
   put(side, '<div class="muted pad">播放歌曲后显示歌词</div>');
   put(fs, '<div class="fl inst">♪ 纯音乐 / 暂无歌词</div>');
@@ -1187,7 +1194,7 @@ $('#btnLyric').onclick = () => {
   const open = pane.classList.contains('hidden');
   pane.classList.toggle('hidden', !open);
   $('#app').style.gridTemplateColumns = open ? '244px minmax(0, 1fr) 268px' : '244px minmax(0, 1fr) auto';
-  $('#btnLyric').style.color = open ? 'var(--accent3)' : '';
+  $('#btnLyric').classList.toggle('on', open);
   // 面板刚显示时高度才有效, 重新算一次居中留白并对齐当前行
   requestAnimationFrame(() => {
     const box = $('#lyricsBody');
@@ -1201,6 +1208,8 @@ $('#lyricsClose').onclick = () => $('#btnLyric').click();
 function openFs() {
   if (!S.cur && !S.library.length) { toast('先选一首歌'); return; }
   S.fs = true;
+  $('#npCover').classList.add('on');
+  $('#npCover').title = '收起全屏歌词 (Esc)';
   $fs.classList.remove('hidden', 'closing');
   requestAnimationFrame(() => {
     fitCanvas(cvFs, ctxFs);
@@ -1214,17 +1223,18 @@ function openFs() {
 function closeFs() {
   if (!S.fs) return;
   S.fs = false;
+  $('#npCover').classList.remove('on');
+  $('#npCover').title = '点开全屏歌词';
   $fs.classList.add('closing');
   setTimeout(() => { $fs.classList.add('hidden'); $fs.classList.remove('closing'); }, 320);
 }
-$('#btnFs').onclick = openFs;
-$('#btnFs2').onclick = openFs;
-$('#fsClose').onclick = closeFs;
+$('#fsToggle').onclick = () => closeFs();
 $('#fsLyric').ondblclick = e => { if (e.target === $fs) closeFs(); };
-// 点播放条左下角的专辑图 = 开全屏歌词(全屏里再点一次图就收起)
-$('#npCover').onclick = openFs;
-$('#fsCoverBox').onclick = closeFs;
-$('#npCover').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFs(); } };
+// 全屏歌词统一走播放条左下角那张封面: 没开就开, 开着就关
+function toggleFs() { S.fs ? closeFs() : openFs(); }
+$('#npCover').onclick = toggleFs;
+$('#fsCoverBox').onclick = () => closeFs();
+$('#npCover').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleFs(); } };
 
 /* ---------------------------------------------------------------- 关于 */
 let aboutCache = null;
@@ -1279,6 +1289,10 @@ async function loadConfig() {
     const h = await api('/api/health');
     $('#healthText').textContent = `musicdl ${h.musicdl} · 已注册音源 ${h.sources} 个 · 进程 ${h.pid} · 下载目录 ${h.save_dir}`;
     $('#sideHint').textContent = h.save_dir || '';
+    document.body.classList.toggle('frameless', !!h.frameless);      // 无边框时顶栏右上角出现窗口按钮
+    if ($('#winCard')) $('#winCard').classList.toggle('hidden', !h.frameless);
+    applyAppearance(c.appearance || {});                             // 主题色 / 玻璃 / 背景
+    $('#setFrameless').checked = !!h.frameless;
   } catch (err) { toast('设置读取失败: ' + err.message); }
 }
 $('#setSave').onclick = async () => {
@@ -1431,8 +1445,20 @@ function reportTraySong(text) {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeCtx(); closeModal(false); if ($('#qDrawer').classList.contains('open')) { toggleQueue(false); return; } }
   if (e.key === 'Escape' && S.fs) { closeFs(); return; }
-  const typing = /INPUT|SELECT|TEXTAREA/.test((document.activeElement || {}).tagName);
-  if (e.key === ' ' && !typing) { e.preventDefault(); togglePlay(); return; }
+  const el = document.activeElement;
+  const tag = (el && el.tagName) || '';
+  const typing = /INPUT|SELECT|TEXTAREA/.test(tag) || !!(el && el.isContentEditable);
+  if (e.key === ' ' && !typing) {
+    // 焦点常留在刚点过的按钮上, 空格会再触发一次 click —— 于是「播放」又被自己按停
+    e.preventDefault();
+    e.stopPropagation();
+    if (tag === 'BUTTON' && el.blur) el.blur();
+    if (!e.repeat) togglePlay();
+    return;
+  }
+  if (e.key === 'MediaPlayPause') { e.preventDefault(); togglePlay(); return; }
+  if (e.key === 'MediaTrackNext') { e.preventDefault(); $('#btnNext').click(); return; }
+  if (e.key === 'MediaTrackPrevious') { e.preventDefault(); $('#btnPrev').click(); return; }
   if (typing) return;
   if (e.key === 'q' || e.key === 'Q') { toggleQueue(); return; }
   if (e.key === 'f' || e.key === 'F') { S.fs ? closeFs() : openFs(); return; }
@@ -1515,7 +1541,12 @@ async function toggleLike(song, force, btn) {
   const k = plKey(song.name, song.singer);
   const on = force == null ? !PL.liked.has(k) : !!force;
   if (on) PL.liked.add(k); else PL.liked.delete(k);
-  if (btn) { btn.classList.toggle('on', on); btn.textContent = on ? '♥' : '♡'; btn.classList.add('beat'); setTimeout(() => btn.classList.remove('beat'), 520); }
+  if (btn) {
+    btn.classList.toggle('on', on);
+    if (!btn.querySelector('svg')) btn.textContent = on ? '♥' : '♡';   // 图形按钮别被文字覆盖掉
+    btn.classList.add('beat');
+    setTimeout(() => btn.classList.remove('beat'), 520);
+  }
   repaintHearts();
   try {
     const r = await post('/api/pl/like', { song, on });
@@ -1944,6 +1975,7 @@ function toggleQueue(force) {
   const on = force == null ? !d.classList.contains('open') : !!force;
   d.classList.toggle('hidden', !on);
   d.classList.toggle('open', on);
+  $('#btnQueue').classList.toggle('on', on);
   if (on) renderQueue();
 }
 $('#btnQueue').onclick = e => { e.stopPropagation(); toggleQueue(); };
@@ -1968,6 +2000,11 @@ function renderQueue() {
   const box = $('#qList');
   if (!box) return;
   $('#qCount').textContent = `${S.queue.length} 首`;
+  const badge = $('#qBadge');
+  if (badge) {
+    badge.textContent = S.queue.length > 99 ? '99+' : String(S.queue.length);
+    badge.classList.toggle('hidden', !S.queue.length);
+  }
   $('#qEmpty').classList.toggle('hidden', S.queue.length > 0);
   box.innerHTML = '';
   const frag = document.createDocumentFragment();
@@ -2303,3 +2340,324 @@ async function watchAssets() {
 }
 
 window.addEventListener('hashchange', () => restoreRoute());
+
+/* ============================================================
+   v1.3.0 —— 外观自定义 · 背景（含 Wallpaper Engine）· 窗口 · 更新与日志
+   ============================================================ */
+const LOOK_DEFAULT = {
+  accent: 265, glass: 100, wave: true, motion: true,
+  bg_kind: 'none', bg_image: '', bg_dim: 45, bg_blur: 0, bg_fit: 'cover',
+  we_mode: 'current', we_pick: '',
+};
+const ACCENT_PRESETS = [265, 330, 200, 160, 45, 15, 0];
+S.look = Object.assign({}, LOOK_DEFAULT);
+let lookTimer = 0, weCache = null, updCache = null;
+
+/* 背景层插在律动背景后面 (index.html 里没写死, 免得没背景时留个空壳) */
+const bgPic = document.createElement('div');
+bgPic.className = 'bg-pic';
+bgPic.id = 'bgPic';
+const bgAnchor = document.querySelector('.bg');
+if (bgAnchor) bgAnchor.after(bgPic); else document.body.prepend(bgPic);
+
+function accentVars(h) {
+  h = ((+h % 360) + 360) % 360;
+  return {
+    '--accent': `hsl(${h} 72% 62%)`,
+    '--accent2': `hsl(${(h + 62) % 360} 78% 60%)`,
+    '--accent3': `hsl(${(h + 290) % 360} 76% 62%)`,
+  };
+}
+function mediaUrl(p) { return '/api/media?path=' + encodeURIComponent(p || ''); }
+function isVideoExt(p) { return /\.(mp4|webm|mov|m4v|mkv)$/i.test(p || ''); }
+
+function applyLook(patch) {
+  if (!S.look) S.look = {};
+  Object.assign(S.look, patch || {});
+  const l = S.look, st = document.documentElement.style;
+  for (const [k, v] of Object.entries(accentVars(l.accent))) st.setProperty(k, v);
+  const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
+  st.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
+  st.setProperty('--glass-blur', (6 + g * 24).toFixed(0) + 'px');
+  document.body.classList.toggle('no-wave', !l.wave);
+  document.body.classList.toggle('no-motion', !l.motion);
+  if ($('#setAccent')) $('#setAccent').value = l.accent;
+  if ($('#setGlass')) $('#setGlass').value = l.glass;
+  if ($('#setWave')) $('#setWave').checked = !!l.wave;
+  if ($('#setMotion')) $('#setMotion').checked = !!l.motion;
+  if ($('#setBgDim')) $('#setBgDim').value = l.bg_dim;
+  if ($('#setBgBlur')) $('#setBgBlur').value = l.bg_blur;
+  if ($('#setBgFit')) $('#setBgFit').value = l.bg_fit;
+  if ($('#setBgPath')) $('#setBgPath').value = l.bg_image || '';
+  document.querySelectorAll('input[name=bgkind]').forEach(r => { r.checked = r.value === l.bg_kind; });
+  document.querySelectorAll('#accentSwatches .swatch').forEach(s => s.classList.toggle('on', +s.dataset.h === ((+l.accent % 360) + 360) % 360));
+  paintBgRows();
+  applyBackground();
+  try { localStorage.setItem('musicdl-look', JSON.stringify(l)); } catch (e) { }
+  clearTimeout(lookTimer);
+  lookTimer = setTimeout(() => { post('/api/config', { appearance: S.look }).catch(() => { }); }, 450);
+}
+function applyAppearance(a) {
+  S.look = Object.assign({}, LOOK_DEFAULT, S.look || {}, a || {});
+  applyLook({});
+}
+
+/* ---------------- 背景 ---------------- */
+function pickWallpaper() {
+  if (!weCache) return null;
+  const all = [weCache.current, ...(weCache.items || [])].filter(Boolean);
+  if (S.look.we_mode === 'pick' && S.look.we_pick) {
+    return all.find(x => x.path === S.look.we_pick)
+      || { path: S.look.we_pick, kind: isVideoExt(S.look.we_pick) ? 'video' : 'image', title: '', how: '手动选的' };
+  }
+  if (S.look.we_mode === 'recent' && (weCache.items || []).length) return weCache.items[0];
+  return weCache.current || all[0] || null;
+}
+function applyBackground() {
+  const l = S.look;
+  const dim = Math.max(0, Math.min(90, +l.bg_dim || 0));
+  const blur = Math.max(0, Math.min(40, +l.bg_blur || 0));
+  document.documentElement.style.setProperty('--bg-dim', (dim / 100).toFixed(2));
+  document.documentElement.style.setProperty('--bg-blur', blur + 'px');
+  document.body.classList.toggle('bg-blur', blur > 0);
+  bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
+  let src = '', video = false, key = '';
+  if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); }
+  else if (l.bg_kind === 'wallpaper') {
+    const w = pickWallpaper();
+    if (w) { key = w.path; video = w.kind === 'video'; src = mediaUrl(key); }
+  }
+  document.body.classList.toggle('has-bg', !!key);
+  if (bgPic.dataset.key === key) return;      // 同一个文件别反复重建 (视频会从头开始)
+  bgPic.dataset.key = key;
+  bgPic.innerHTML = '';
+  if (!key) return;
+  if (video) {
+    const v = document.createElement('video');
+    v.src = src; v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
+    bgPic.appendChild(v);
+    const pr = v.play();
+    if (pr && pr.catch) pr.catch(() => { });
+  } else {
+    const im = document.createElement('img');
+    im.alt = '';
+    im.onerror = () => toast('背景读不出来：' + key);
+    im.src = src;
+    bgPic.appendChild(im);
+  }
+}
+function paintBgRows() {
+  const kind = S.look.bg_kind || 'none';
+  const ir = $('#bgImageRow'), wr = $('#bgWeRow');
+  if (ir) ir.classList.toggle('hidden', kind !== 'image');
+  if (wr) wr.classList.toggle('hidden', kind !== 'wallpaper');
+  if ($('#weList')) $('#weList').classList.toggle('hidden', kind !== 'wallpaper');
+}
+async function loadWe(force) {
+  const box = $('#weState');
+  if (weCache && !force) { paintWe(); return weCache; }
+  if (box) box.textContent = '正在读 Wallpaper Engine…';
+  try { weCache = await api('/api/wallpaper'); }
+  catch (err) { weCache = { ok: false, error: err.message }; }
+  paintWe();
+  if (S.look.bg_kind === 'wallpaper') { bgPic.dataset.key = ''; applyBackground(); }
+  return weCache;
+}
+function paintWe() {
+  const w = weCache || {}, cur = w.current;
+  const box = $('#weState');
+  if (box) {
+    box.innerHTML = w.ok
+      ? `Wallpaper Engine：<b>${esc((cur && cur.title) || '—')}</b>`
+        + `<span class="muted">（${esc((cur && cur.how) || '')}${w.engine && w.engine.running ? ' · 正在运行' : ''}）</span>`
+        + ` <span class="muted">共 ${(w.items || []).length + (cur ? 1 : 0)} 张可选</span>`
+      : `没用上：${esc(w.error || '读不到 Wallpaper Engine')}`;
+  }
+  const list = $('#weList');
+  if (!list) return;
+  const all = [cur, ...(w.items || [])].filter(Boolean);
+  const sel = S.look.we_mode === 'pick' ? S.look.we_pick : (cur && cur.path);
+  list.innerHTML = all.map(x => `
+    <div class="we-item${x.path === sel ? ' on' : ''}" data-p="${esc(x.path)}">
+      ${x.kind === 'video' ? '' : `<img src="${mediaUrl(x.path)}" alt="" loading="lazy">`}
+      <div><div class="tt">${esc(x.title || String(x.path).split(/[\\/]/).pop())}</div>
+        <div class="kk">${esc(x.how || '')} · ${x.kind === 'video' ? '视频' : '图片'}</div></div>
+    </div>`).join('') || '<p class="muted">没有可用的壁纸</p>';
+  list.querySelectorAll('.we-item').forEach(el => el.onclick = () => applyLook({ bg_kind: 'wallpaper', we_mode: 'pick', we_pick: el.dataset.p }));
+}
+function rgbHue(rgb) {
+  if (!Array.isArray(rgb) || rgb.length < 3) return null;
+  const [r, g, b] = rgb.map(v => Math.max(0, Math.min(255, +v || 0)) / 255);
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  if (d < 0.001) return null;
+  let h;
+  if (mx === r) h = ((g - b) / d + 6) % 6;
+  else if (mx === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return Math.round((h * 60 + 360) % 360);
+}
+
+/* ---------------- 设置页绑定 ---------------- */
+$('#accentSwatches').innerHTML = ACCENT_PRESETS.map(h =>
+  `<i class="swatch" data-h="${h}" title="${h}°" style="background:linear-gradient(135deg,hsl(${h} 72% 62%),hsl(${(h + 62) % 360} 78% 60%))"></i>`).join('');
+$('#accentSwatches').onclick = e => { const s = e.target.closest('.swatch'); if (s) applyLook({ accent: +s.dataset.h }); };
+$('#setAccent').oninput = e => applyLook({ accent: +e.target.value });
+$('#setBgDim').oninput = e => applyLook({ bg_dim: +e.target.value });
+$('#setBgBlur').oninput = e => applyLook({ bg_blur: +e.target.value });
+$('#setBgFit').onchange = e => applyLook({ bg_fit: e.target.value });
+document.querySelectorAll('input[name=bgkind]').forEach(r => r.onchange = () => {
+  applyLook({ bg_kind: r.value });
+  if (r.value === 'wallpaper') loadWe();
+});
+$('#setBgPath').oninput = e => { if (S.look.bg_kind === 'image') applyLook({ bg_image: e.target.value.trim() }); };
+$('#setBgPath').onchange = e => applyLook({ bg_kind: 'image', bg_image: e.target.value.trim() });
+$('#bgPick').onclick = async () => {
+  const btn = $('#bgPick');
+  btn.disabled = true; btn.textContent = '等对话框…';
+  try {
+    const r = await post('/api/pick', { kind: 'media' });
+    if (r.ok && r.path) {
+      applyLook({ bg_kind: 'image', bg_image: r.path });
+      toast('背景已换成：' + r.path.split(/[\\/]/).pop());
+    } else if (r.cancel) {
+      toast('没选文件');
+    } else {
+      toast('没打开对话框：' + (r.error || '未知原因'));
+    }
+  } catch (err) { toast('选文件失败: ' + err.message); }
+  btn.disabled = false; btn.textContent = '选文件';
+};
+$('#bgOpen').onclick = () => { if (S.look.bg_image) window.open(mediaUrl(S.look.bg_image), '_blank'); else toast('先选个文件'); };
+$('#weRefresh').onclick = async () => { await loadWe(true); toast('已重新读 Wallpaper Engine'); };
+$('#weListBtn').onclick = async () => {
+  if (!weCache || !(weCache.items || []).length) { toast('没读到可选的壁纸'); return; }
+  const list = $('#weList');
+  list.classList.toggle('hidden');
+  if (!list.classList.contains('hidden')) list.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+};
+$('#weTheme').onclick = () => {
+  const cur = weCache && (pickWallpaper() || weCache.current);
+  const h = cur ? rgbHue(cur.theme) : null;
+  if (h == null) { toast('这张壁纸没写主题色，随便挑一个吧'); return; }
+  applyLook({ accent: h });
+  toast(`主题色跟着壁纸走：色相 ${h}°`);
+};
+
+/* ---------------- 窗口（无边框）---------------- */
+async function winAct(action) {
+  try { return await post('/api/window', { action }); }
+  catch (err) { return { ok: false, error: err.message }; }
+}
+$('#winMin').onclick = () => winAct('minimize');
+$('#winMax').onclick = async () => { const r = await winAct('toggle-max'); if (r && r.ok === false) toast(r.error); };
+$('#winClose').onclick = () => winAct('close');
+function dragWindow(e) {
+  if (e.button !== 0 || !document.body.classList.contains('frameless')) return;
+  if (e.target.closest('button, input, select, a, textarea, .searchbox, .wctl')) return;
+  winAct('drag');
+}
+const topbarEl = document.querySelector('.topbar');
+if (topbarEl) topbarEl.addEventListener('mousedown', dragWindow);
+const brandEl = document.querySelector('.brand');
+if (brandEl) brandEl.addEventListener('mousedown', e => dragWindow(e));
+$('#setFrameless').onchange = async e => {
+  const on = e.target.checked;
+  await post('/api/config', { frameless: on });
+  document.body.classList.toggle('frameless', on);
+  toast(on ? '标题栏并进软件了（窗口两秒内变深色）' : '标题栏恢复系统配色');
+};
+$('#winState').onclick = async () => {
+  try {
+    const h = await api('/api/health');
+    toast(`无边框 ${h.frameless ? '开' : '关'} · 后端 v${h.app} · 进程 ${h.pid}`);
+  } catch (err) { toast('读不到: ' + err.message); }
+};
+
+/* ---------------- 更新检查 · 更新日志 ---------------- */
+function paintUpdate(r) {
+  const box = $('#updBody');
+  const cur = (r && r.current) || (aboutCache && aboutCache.version) || '—';
+  if ($('#updState')) $('#updState').textContent = `当前版本 v${cur}` + (r && r.checked ? ` · 上次检查 ${r.checked}` : '');
+  if (!box) return;
+  if (!r || r.ok === false) {
+    box.innerHTML = `<p class="muted">这次没查成：${esc((r && r.error) || '网络不通')}。离线不影响使用，下面的更新日志照样能看。</p>`;
+    return;
+  }
+  if (r.has_update) {
+    const assets = (r.assets || []).map(a =>
+      `<a class="lnk" href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.name)}（${(a.size / 1048576).toFixed(2)} MB）</a>`).join('　');
+    box.innerHTML = `
+      <div class="ver-line"><span class="tag hot">有新版本</span><b>v${esc(r.latest)}</b>
+        ${r.published ? `<span class="muted">发布于 ${esc(r.published)}</span>` : ''}
+        <span class="muted">· 本机 v${esc(cur)}</span></div>
+      ${assets ? `<div class="muted" style="margin-top:8px">下载：${assets}</div>` : ''}
+      ${r.notes ? `<div class="notes">${esc(r.notes)}</div>` : ''}`;
+  } else {
+    box.innerHTML = `<div class="ver-line"><span class="tag">已是最新</span>
+      <span class="muted">GitHub 上最新是 v${esc(r.latest || cur)}${r.stale ? '（这次没连上，用的是上次结果）' : ''}</span></div>`;
+  }
+}
+async function checkUpdate(force) {
+  const btn = $('#updCheck');
+  if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+  let r;
+  try { r = await api('/api/update/check' + (force ? '?force=1' : '')); }
+  catch (err) { r = { ok: false, error: err.message }; }
+  if (btn) { btn.disabled = false; btn.textContent = '检查更新'; }
+  updCache = r;
+  paintUpdate(r);
+  return r;
+}
+$('#updCheck').onclick = () => checkUpdate(true);
+$('#updOpen').onclick = () => window.open((updCache && updCache.html_url) || 'https://github.com/dongdong-09/dongdong-music/releases', '_blank');
+$('#setUpdateCheck').onchange = async e => {
+  await post('/api/config', { update_check: e.target.checked });
+  toast(e.target.checked ? '启动时会自动看一眼新版本' : '不再自动检查更新');
+};
+function mdInline(s) {                       // 更新日志里只用到 **加粗** 和 `代码`
+  return esc(s)
+    .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+function renderChangelog(cl) {
+  const box = $('#abChangelog');
+  if (!box) return;
+  const vs = (cl && cl.versions) || [];
+  if (!vs.length) { box.innerHTML = `<p class="muted">${esc((cl && cl.error) || '没有更新日志')}</p>`; return; }
+  box.innerHTML = vs.map((v, i) => `
+    <div class="cl-item${i === 0 ? ' open' : ''}">
+      <div class="cl-head">
+        <span class="cl-ver">v${esc(v.version)}</span>
+        <span class="cl-date">${esc(v.date || '')}</span>
+        ${v.version === (cl.current || '') ? '<span class="tag hot">当前版本</span>' : ''}
+        <svg class="arrow" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+      </div>
+      <div class="cl-body">${(v.groups || []).map(g => `
+        ${g.title ? `<div class="cl-group">${esc(g.title)}</div>` : ''}
+        <ul>${(g.items || []).map(it => `<li>${mdInline(it)}</li>`).join('')}</ul>`).join('')}
+      </div>
+    </div>`).join('');
+  box.querySelectorAll('.cl-head').forEach(h => h.onclick = () => h.parentElement.classList.toggle('open'));
+}
+async function loadChangelog() {
+  try { renderChangelog(await api('/api/changelog')); }
+  catch (err) { const b = $('#abChangelog'); if (b) b.innerHTML = `<p class="muted">读不到更新日志：${esc(err.message)}</p>`; }
+}
+const aboutNav = document.querySelector('[data-view=about]');
+if (aboutNav) aboutNav.addEventListener('click', () => { loadChangelog(); checkUpdate(false); });
+
+/* 启动: 先用本地缓存画外观(免闪), 再跟 config.json 对齐 */
+(function initLook() {
+  try { S.look = Object.assign({}, LOOK_DEFAULT, JSON.parse(localStorage.getItem('musicdl-look') || '{}')); } catch (e) { }
+  applyLook({});
+  loadWe();
+  loadChangelog();
+  setTimeout(async () => {
+    if (S.cfg && S.cfg.update_check === false) return;
+    const r = await checkUpdate(false);
+    if (r && r.has_update) {
+      toast(`有新版本 v${r.latest}，到「关于」页看更新说明`);
+      setStatus(`有新版本 v${r.latest}`, 'warn');
+    }
+  }, 4000);
+})();

@@ -1,5 +1,5 @@
 {
-  "save_dir": "下载",
+  "save_dir": "D:\\吴智祺\\软件\\冬冬音乐\\下载",
   "music_sources": [
     "NeteaseMusicClient",
     "QQMusicClient",
@@ -26,5 +26,20 @@
     "NeteaseMusicClient": 5,
     "QQMusicClient": 5
   },
-  "suspend_to_tray": true
+  "suspend_to_tray": true,
+  "frameless": true,
+  "update_check": true,
+  "appearance": {
+    "accent": 248,
+    "glass": 14,
+    "wave": true,
+    "motion": true,
+    "bg_kind": "none",
+    "bg_image": "",
+    "bg_dim": 53,
+    "bg_blur": 0,
+    "bg_fit": "cover",
+    "we_mode": "pick",
+    "we_pick": "D:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960\\3457253710\\xing_1.mp4"
+  }
 }

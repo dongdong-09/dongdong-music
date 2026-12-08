@@ -711,3 +711,118 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
 .cache-note { flex: 1 1 auto; font-size: 11.5px; color: var(--ink-mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #cacheTotal { color: var(--ink-mute); font-variant-numeric: tabular-nums; }
 .primary:disabled, .ghost:disabled { opacity: .55; cursor: not-allowed; }
+
+/* ================================================================
+   v1.3.0 —— 无边框顶栏 · 图形按钮 · 外观/背景自定义 · 更新日志
+   ================================================================ */
+
+/* ---- 封面：左下角统一的全屏歌词入口 ---- */
+.player .cover::after {
+  content: ''; position: absolute; inset: 0; border-radius: 12px; opacity: 0;
+  background: rgba(10, 8, 20, .55) center / 15px 15px no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 4H4v5'/%3E%3Cpath d='M15 20h5v-5'/%3E%3C/svg%3E");
+  transition: opacity .22s var(--ease);
+}
+.player .cover:hover::after, .player .cover.on::after { opacity: 1; }
+.player .cover.on { box-shadow: 0 8px 20px rgba(0, 0, 0, .35), 0 0 0 2px var(--accent3); }
+
+/* ---- 窗口控制：只在「顶栏并进软件」时出现
+       (exe 那条标题栏已由 app.py 染成界面同色, 最小化/关闭交给它自己的按钮,
+        这里就不重复画一套了; 需要时把下面这条 display 去掉即可) ---- */
+.wctl { display: none; align-items: center; gap: 2px; margin-left: 2px; }
+body.frameless.win-btn .wctl { display: flex; }
+.wbtn {
+  width: 34px; height: 34px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--ink-dim); cursor: pointer; transition: background .18s var(--ease), color .18s var(--ease);
+}
+.wbtn svg { width: 15px; height: 15px; stroke-width: 1.9; }
+.wbtn:hover { background: rgba(255, 255, 255, .11); color: #fff; }
+.wbtn.danger:hover { background: #e0393e; color: #fff; }
+body.frameless .topbar { cursor: grab; }
+body.frameless .topbar .searchbox, body.frameless .topbar .wctl, body.frameless .topbar .pill { cursor: default; }
+body.frameless .main { padding-top: 4px; }
+
+/* ---- 播放条图形按钮 + 队列角标 ---- */
+.icon .cnt {
+  position: absolute; top: -1px; right: -2px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: linear-gradient(120deg, var(--accent), var(--accent2)); color: #fff; font-size: 10px; font-style: normal;
+  line-height: 16px; text-align: center; box-shadow: 0 2px 8px rgba(0, 0, 0, .45);
+}
+#btnQueue.on, #btnLyric.on { color: var(--accent3); }
+#btnLike.on { color: #ff5c8a; }
+#btnLike.on svg { fill: currentColor; }
+
+/* ---- 全屏歌词左下角的收起按钮 ---- */
+.fs-toggle {
+  display: inline-flex; align-items: center; gap: 8px; padding: 9px 15px; border-radius: 12px; flex: 0 0 auto;
+  color: var(--ink-dim); font-size: 13px; cursor: pointer;
+  transition: color .2s var(--ease), background .2s var(--ease), transform .2s var(--spring);
+}
+.fs-toggle svg { width: 17px; height: 17px; }
+.fs-toggle:hover { color: #fff; background: rgba(255, 255, 255, .11); transform: translateY(-1px); }
+
+/* ---- 歌词切换衔接 ---- */
+.fs-lines .lyric-track { transition-timing-function: cubic-bezier(.22, .61, .36, 1); }
+.fl.on { transition-duration: .72s, .82s, .72s, .72s, .72s; }
+.lv { will-change: color, transform; }
+.lyric-track.swap { animation: lyrSwap .62s var(--ease-soft) both; }
+@keyframes lyrSwap {
+  from { opacity: 0; transform: translate3d(0, 16px, 0) scale(.985); filter: blur(7px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+body.no-motion .lyric-track.swap { animation: none; }
+
+/* ---- 主题色预设 ---- */
+.swatches { display: inline-flex; gap: 6px; }
+.swatch {
+  width: 22px; height: 22px; border-radius: 7px; border: 2px solid transparent; cursor: pointer;
+  transition: transform .18s var(--spring), border-color .18s var(--ease);
+}
+.swatch:hover { transform: scale(1.14); }
+.swatch.on { border-color: #fff; }
+
+/* ---- 背景层（自定义图片/视频 · Wallpaper Engine）---- */
+.bg-pic { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+.bg-pic > img, .bg-pic > video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bg-pic.fit-contain > img, .bg-pic.fit-contain > video { object-fit: contain; }
+.bg-pic.fit-tile > img { object-fit: none; width: auto; height: auto; min-width: 100%; min-height: 100%; }
+.bg-pic::after { content: ''; position: absolute; inset: 0; background: #06060c; opacity: var(--bg-dim, .45); }
+body.bg-blur .bg-pic { filter: blur(var(--bg-blur, 6px)) saturate(1.06); transform: scale(1.07); }
+body.has-bg .bg .blob { opacity: .26; }
+body.has-bg .grain { opacity: .32; }
+
+/* ---- Wallpaper Engine 列表 ---- */
+.we-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin: 4px 0 12px; }
+.we-item {
+  display: flex; gap: 9px; align-items: center; padding: 7px 9px; border-radius: 11px; cursor: pointer;
+  background: rgba(255, 255, 255, .045); border: 1px solid transparent;
+  transition: background .2s var(--ease), border-color .2s var(--ease);
+}
+.we-item:hover { background: rgba(255, 255, 255, .09); }
+.we-item.on { border-color: var(--accent3); background: rgba(139, 92, 246, .16); }
+.we-item img { width: 42px; height: 28px; border-radius: 6px; object-fit: cover; flex: 0 0 auto; }
+.we-item .tt { font-size: 12.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.we-item .kk { font-size: 10.5px; color: var(--ink-mute); }
+
+/* ---- 版本与更新 · 更新日志 ---- */
+.upd-body { margin-top: 10px; font-size: 13px; }
+.upd-body .ver-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.upd-body .notes {
+  margin-top: 9px; max-height: 240px; overflow: auto; white-space: pre-wrap; font-size: 12.5px; line-height: 1.7;
+  color: var(--ink-dim); border-left: 2px solid var(--accent); padding-left: 11px;
+}
+.tag.hot { background: linear-gradient(120deg, var(--accent), var(--accent2)); color: #fff; border-color: transparent; }
+.cl-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.cl-item { border-radius: 12px; background: rgba(255, 255, 255, .04); overflow: hidden; }
+.cl-head { display: flex; align-items: center; gap: 10px; padding: 10px 13px; cursor: pointer; }
+.cl-head:hover { background: rgba(255, 255, 255, .055); }
+.cl-ver { font-weight: 600; font-size: 13.5px; }
+.cl-date { font-size: 11.5px; color: var(--ink-mute); }
+.cl-head .arrow { margin-left: auto; width: 15px; height: 15px; color: var(--ink-mute); transition: transform .25s var(--ease); }
+.cl-item.open .cl-head .arrow { transform: rotate(90deg); }
+.cl-body { display: none; padding: 0 14px 12px 14px; }
+.cl-item.open .cl-body { display: block; }
+.cl-group { margin-top: 9px; font-size: 11.5px; color: var(--accent3); letter-spacing: .6px; }
+.cl-body ul { margin: 5px 0 0 0; padding-left: 16px; }
+.cl-body li { font-size: 12.5px; line-height: 1.75; color: var(--ink-dim); }
+#lookCard, #bgCard, #winCard, #updateCard, #changelogCard { grid-column: 1 / -1; }

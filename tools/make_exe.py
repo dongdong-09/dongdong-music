@@ -168,7 +168,7 @@ def main(argv):
         fp.write(STOP_BAT.format(exe=EXE_NAME + '.exe').replace('\n', '\r\n'))
     with open(os.path.join(exe_dir, '先看我.txt'), 'w', encoding='utf-8', newline='') as fp:
         fp.write(QUICKSTART.replace('\n', '\r\n'))
-    for extra in ('使用说明.md', 'config.json', 'LICENSE', 'LICENSE-中文说明.md'):
+    for extra in ('使用说明.md', 'config.json', 'LICENSE', 'LICENSE-中文说明.md', 'CHANGELOG.md'):
         src = os.path.join(APP_DIR, extra)
         if os.path.exists(src):
             if extra == 'config.json':

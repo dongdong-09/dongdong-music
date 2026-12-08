@@ -1,4 +1,4 @@
-// 出 README 用的界面截图: 推荐页 / 搜索结果 / 设置页
+﻿// 出 README 用的界面截图: 推荐页 / 搜索结果 / 设置页
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -90,7 +90,7 @@ fs.mkdirSync(OUT, { recursive: true });
 console.log('推荐页:');
 await evaluate("document.querySelector('.nav-item[data-view=\"reco\"]').click()");
 await sleep(3000);
-await shot(path.join(OUT, 'v1.2.0-主页.png'));
+await shot(path.join(OUT, 'v1.3.0-主页.png'));
 
 console.log('搜索结果:');
 await evaluate("document.querySelector('.nav-item[data-view=\"search\"]').click()");
@@ -106,7 +106,7 @@ for (let i = 0; i < 90; i++) {
 await sleep(2500);
 const rows = await evaluate("document.querySelectorAll('#view-search .row.track').length");
 console.log('  结果行: ' + rows);
-await shot(path.join(OUT, 'v1.2.0-搜索.png'));
+await shot(path.join(OUT, 'v1.3.0-搜索.png'));
 
 console.log('设置页:');
 await evaluate("document.querySelector('.nav-item[data-view=\"settings\"]').click()");
@@ -114,7 +114,7 @@ await sleep(2000);
 await evaluate("window.scrollTo(0, 0)");
 await send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1180, deviceScaleFactor: 2, mobile: false });
 await sleep(1200);
-await shot(path.join(OUT, 'v1.2.0-设置页.png'));
+await shot(path.join(OUT, 'v1.3.0-设置页.png'));
 await send('Emulation.clearDeviceMetricsOverride');
 
 console.log('\n完成');

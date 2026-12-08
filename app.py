@@ -382,7 +382,7 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.3.0'
 APP_AUTHOR = '大冬冬红色帝国'
 APP_BUILD = '2026-12-08'
 APP_UPSTREAM = 'https://github.com/CharlesPikachu/musicdl'
@@ -415,6 +415,21 @@ def load_config():
         'requests_overrides': {},
         'clients_threadings': {},
         'suspend_to_tray': True,          # 关窗后进程继续挂在任务栏托盘里, 不自动退出
+        'frameless': True,                # 去掉 Edge 原生标题栏, 顶栏并进软件自己画
+        'update_check': True,             # 启动后自动看一眼 GitHub 有没有新版本
+        'appearance': {                   # 外观自定义, 前端读/写这一块
+            'accent': 265,                # 主题色色相 0-360
+            'glass': 100,                 # 玻璃透明度 0-100
+            'wave': True,                 # 律动光斑
+            'motion': True,               # 界面动效
+            'bg_kind': 'none',            # none / image / wallpaper
+            'bg_image': '',               # 自定义背景图
+            'bg_dim': 45,                 # 背景压暗 0-90
+            'bg_blur': 0,                 # 背景模糊 0-40
+            'bg_fit': 'cover',            # cover / contain / tile
+            'we_mode': 'current',         # current / recent / pick
+            'we_pick': '',                # 手动挑的那张壁纸文件
+        },
     }
     bom = False
     try:
@@ -2741,7 +2756,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/health':
                 return self._json({'ok': True, 'musicdl': MUSICDL_VERSION, 'import_error': IMPORT_ERROR,
                                    'sources': len(all_sources()), 'save_dir': library_dir(),
-                                   'pid': os.getpid(), 'started': START_TIME})
+                                   'pid': os.getpid(), 'started': START_TIME,
+                                   'app': APP_VERSION, 'frameless': bool(CONFIG.get('frameless', True))})
             if route == '/api/sources':
                 return self._json({'sources': source_catalog(), 'picked': CONFIG.get('music_sources') or COMMON_SOURCES,
                                    'size': CONFIG.get('search_size_per_source', 5)})
@@ -2852,6 +2868,19 @@ class Handler(BaseHTTPRequestHandler):
                                    'playlists': pls, 'libCount': len(ST.lib_items)})
             if route == '/api/about':
                 return self._json(about_info())
+            if route == '/api/changelog':
+                return self._json(read_changelog())
+            if route == '/api/update/check':
+                return self._json(update_check(force=bool((q.get('force') or [''])[0])))
+            if route == '/api/wallpaper':
+                return self._json(we_info())
+            if route == '/api/media':
+                # 背景图/背景视频专用: 只放行图片和视频扩展名, 别的路径一律不出
+                p = unquote((q.get('path') or [''])[0] or '')
+                p = os.path.abspath(p)
+                if not os.path.isfile(p) or os.path.splitext(p)[1].lower() not in MEDIA_EXTS:
+                    return self._json({'error': '只发图片/视频文件'}, 400)
+                return self._send_file(p)
             if route == '/api/assetver':
                 return self._json({'v': asset_version(), 'app': APP_VERSION})
             if route == '/api/file':
@@ -3108,10 +3137,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True})
             if route == '/api/config':
                 for k in ('save_dir', 'source_subfolder', 'search_size_per_source', 'download_concurrency',
-                          'music_sources', 'suspend_to_tray'):
+                          'music_sources', 'suspend_to_tray', 'frameless', 'update_check'):
                     if k in body:
-                        CONFIG[k] = bool(body[k]) if k == 'suspend_to_tray' else body[k]
+                        CONFIG[k] = bool(body[k]) if k in ('suspend_to_tray', 'frameless', 'update_check') else body[k]
+                if isinstance(body.get('appearance'), dict):
+                    ap = dict(CONFIG.get('appearance') or {})
+                    ap.update(body['appearance'])
+                    CONFIG['appearance'] = ap
                 save_config(CONFIG)
+                if 'frameless' in body:
+                    FRAMELESS_SEEN.clear()
+                    set_frameless(bool(CONFIG.get('frameless')))
                 return self._json({'ok': True, 'config': CONFIG})
             if route == '/api/reveal':
                 what = body.get('what') or ''
@@ -3130,6 +3166,12 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/openconfig':
                 os.startfile(CONFIG_PATH)  # noqa: S606
                 return self._json({'ok': True, 'path': CONFIG_PATH})
+            if route == '/api/pick':
+                # 自定义背景用: 原生「打开」对话框挑文件 (exe 里没有 tkinter, 直接用 comdlg32)
+                return self._json(pick_file(kind=str(body.get('kind') or 'media')))
+            if route == '/api/window':
+                # 无边框之后页面自己画顶栏: 最小化/关窗/拖动都走这里
+                return self._json(window_action(str(body.get('action') or '')))
             if route == '/api/tasks/clear':
                 with ST.lock:
                     for tid in [t['tid'] for t in ST.tasks.values() if t['state'] in ('done', 'failed')]:
@@ -3338,6 +3380,420 @@ def _tray_image():
     except Exception as err:
         log('tray image failed:', err)
         return None
+
+
+# ================================================================
+#   更新日志 · 更新推送 · 壁纸联动 · 无边框窗口
+# ================================================================
+GH_REPO = 'dongdong-09/dongdong-music'
+CHANGELOG_PATH = os.path.join(APP_DIR, 'CHANGELOG.md')
+UPDATE_CACHE = {'at': 0.0, 'data': None, 'err': ''}
+MEDIA_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif', '.mp4', '.webm', '.mov', '.m4v', '.mkv'}
+VIDEO_EXTS = {'.mp4', '.webm', '.mov', '.m4v', '.mkv'}
+
+
+def _ver_tuple(v):
+    parts = re.findall(r'\d+', str(v or ''))
+    return tuple(int(x) for x in parts[:3]) or (0,)
+
+
+def read_changelog():
+    '''CHANGELOG.md -> {versions:[{version,date,groups:[{title,items}]}], latest, current}
+
+    格式就两行能认:
+        ## 1.3.0 · 2026-12-08
+        ### 新增
+        - 某件事
+    其余行(标题、说明、空行)一律忽略, 条目下面的续行会并到上一条里。
+    '''
+    try:
+        text = open(CHANGELOG_PATH, encoding='utf-8').read()
+    except Exception as err:
+        log('changelog read failed:', err)
+        return {'versions': [], 'latest': APP_VERSION, 'current': APP_VERSION,
+                'error': 'CHANGELOG.md 读不到', 'path': CHANGELOG_PATH}
+    versions, cur, group = [], None, None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith('## '):
+            head = line[3:].strip()
+            version, _, date = head.partition('·')
+            cur = {'version': version.strip().lstrip('vV'), 'date': date.strip(), 'groups': []}
+            versions.append(cur)
+            group = None
+        elif line.startswith('### ') and cur is not None:
+            group = {'title': line[4:].strip(), 'items': []}
+            cur['groups'].append(group)
+        elif line.startswith('- ') and cur is not None:
+            if group is None:
+                group = {'title': '', 'items': []}
+                cur['groups'].append(group)
+            group['items'].append(line[2:].strip())
+        elif cur is not None and cur['groups'] and group is not None and group['items'] \
+                and line and not line.startswith(('#', '>', '|', '```', '*')):
+            group['items'][-1] += ' ' + line
+    latest = versions[0]['version'] if versions else APP_VERSION
+    return {'versions': versions, 'latest': latest, 'current': APP_VERSION, 'path': CHANGELOG_PATH}
+
+
+def update_check(force=False):
+    '''查 GitHub 的 releases: 10 分钟内复用结果, 断网就用上次的缓存兜底'''
+    now = time.time()
+    if not force and UPDATE_CACHE['data'] is not None and now - UPDATE_CACHE['at'] < 600:
+        return UPDATE_CACHE['data']
+    info = {'current': APP_VERSION, 'repo': GH_REPO,
+            'url': f'https://github.com/{GH_REPO}/releases',
+            'checked': time.strftime('%Y-%m-%d %H:%M:%S')}
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f'https://api.github.com/repos/{GH_REPO}/releases?per_page=15',
+            headers={'User-Agent': 'dongdong-music/' + APP_VERSION, 'Accept': 'application/vnd.github+json'})
+        with urllib.request.urlopen(req, timeout=9) as resp:
+            rels = json.loads(resp.read().decode('utf-8'))
+        best = None
+        for r in (rels if isinstance(rels, list) else []):
+            if r.get('draft'):
+                continue
+            if best is None or _ver_tuple(r.get('tag_name')) > _ver_tuple(best.get('tag_name')):
+                best = r
+        if best:
+            assets = [{'name': a.get('name'), 'size': a.get('size'),
+                       'url': a.get('browser_download_url')} for a in (best.get('assets') or [])]
+            info.update({
+                'latest': str(best.get('tag_name') or '').lstrip('vV'),
+                'name': best.get('name') or '',
+                'notes': best.get('body') or '',
+                'html_url': best.get('html_url') or info['url'],
+                'published': str(best.get('published_at') or '')[:10],
+                'prerelease': bool(best.get('prerelease')),
+                'assets': assets,
+            })
+        else:
+            info.update({'latest': APP_VERSION, 'name': '', 'notes': '', 'html_url': info['url'],
+                         'published': '', 'assets': []})
+        info['has_update'] = _ver_tuple(info.get('latest')) > _ver_tuple(APP_VERSION)
+        info['ok'] = True
+        UPDATE_CACHE.update({'at': now, 'data': info, 'err': ''})
+    except Exception as err:
+        log('update check failed: %r' % (err,))
+        info['ok'] = False
+        info['error'] = '%s' % (err,)
+        if UPDATE_CACHE['data']:
+            info = dict(UPDATE_CACHE['data'])
+            info['stale'] = True
+            info['error'] = '这次没连上（%s），下面是上次的结果' % (err,)
+    return info
+
+
+# ---------------------------------------------------------------- Wallpaper Engine
+def we_config_path():
+    '''Wallpaper Engine 的 config.json: 注册表 installPath + Steam 库兜底'''
+    cands = []
+    if os.name == 'nt':
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\WallpaperEngine') as k:
+                for nm in ('installPath', 'installpath', 'InstallPath'):
+                    try:
+                        v, _ = winreg.QueryValueEx(k, nm)
+                    except OSError:
+                        continue
+                    if v:
+                        cands.append(os.path.join(os.path.dirname(str(v).replace('/', os.sep)), 'config.json'))
+                    break
+        except Exception:
+            pass
+        for hive, key, val in ((0x80000001, r'Software\Valve\Steam', 'SteamPath'),
+                               (0x80000002, r'SOFTWARE\WOW6432Node\Valve\Steam', 'InstallPath')):
+            try:
+                import winreg
+                with winreg.OpenKey(hive, key) as k:
+                    steam = str(winreg.QueryValueEx(k, val)[0]).replace('/', os.sep)
+                cands.append(os.path.join(steam, 'steamapps', 'common', 'wallpaper_engine', 'config.json'))
+            except Exception:
+                pass
+    for d in ('C', 'D', 'E', 'F'):
+        for sub in (r'Program Files (x86)\Steam', r'Program Files\Steam', 'Steam', 'SteamLibrary'):
+            cands.append(f'{d}:\\{sub}\\steamapps\\common\\wallpaper_engine\\config.json')
+    for p in cands:
+        if p and os.path.isfile(p):
+            return p
+    return ''
+
+
+def _we_one(path):
+    '''把 WE 的 file 字段解析成能直接当背景用的东西
+
+    视频/图片壁纸直接用原文件; 场景(scene.pkg)/网页壁纸用它的 preview
+    '''
+    if not path:
+        return None
+    p = str(path).replace('/', os.sep)
+    d = os.path.dirname(p)
+    ext = os.path.splitext(p)[1].lower()
+    title, prev, theme = '', '', None
+    pj = os.path.join(d, 'project.json')
+    if os.path.isfile(pj):
+        try:
+            j = json.load(open(pj, encoding='utf-8-sig'))
+            title = str(j.get('title') or '')
+            prev = str(j.get('preview') or '')
+            col = str((((j.get('general') or {}).get('properties') or {}).get('schemecolor') or {}).get('value') or '')
+            nums = [float(x) for x in col.split()[:3]]
+            if len(nums) == 3:
+                theme = [int(max(0.0, min(1.0, x)) * 255) for x in nums]
+            ptype = str(j.get('type') or '')
+        except Exception:
+            ptype = ''
+    else:
+        ptype = ''
+    if ext in MEDIA_EXTS and os.path.isfile(p):
+        return {'path': p, 'kind': 'video' if ext in VIDEO_EXTS else 'image',
+                'title': title or os.path.splitext(os.path.basename(p))[0],
+                'how': '原文件', 'type': ptype, 'theme': theme, 'id': os.path.basename(d)}
+    prev_path = os.path.join(d, prev) if prev else ''
+    if not (prev_path and os.path.isfile(prev_path)) and os.path.isdir(d):
+        for f in sorted(os.listdir(d)):
+            if f.lower().startswith('preview') and os.path.splitext(f)[1].lower() in MEDIA_EXTS:
+                prev_path = os.path.join(d, f)
+                break
+    if prev_path and os.path.isfile(prev_path):
+        return {'path': prev_path,
+                'kind': 'video' if os.path.splitext(prev_path)[1].lower() in VIDEO_EXTS else 'image',
+                'title': title or os.path.basename(d), 'how': '场景预览图', 'type': ptype,
+                'theme': theme, 'id': os.path.basename(d)}
+    return None
+
+
+def we_info():
+    '''Wallpaper Engine: 当前壁纸 + 最近用过的, 都解析成能当背景的媒体'''
+    out = {'ok': False, 'engine': None, 'current': None, 'items': [], 'error': ''}
+    cfg_path = we_config_path()
+    if not cfg_path:
+        out['error'] = '没找到 Wallpaper Engine（没装，或者 config.json 不在常见位置）'
+        return out
+    try:
+        raw = json.load(open(cfg_path, encoding='utf-8-sig'))
+    except Exception as err:
+        out['error'] = '读不了 Wallpaper Engine 配置: %s' % (err,)
+        return out
+    gen = {}
+    for k, v in raw.items():
+        if k.startswith('?') or not isinstance(v, dict):
+            continue
+        g = v.get('general') or {}
+        if g.get('wallpaperconfig') or g.get('wallpaperconfigrecent'):
+            gen = g
+            break
+    if not gen:
+        out['error'] = '配置里没有当前壁纸的记录（Wallpaper Engine 没运行过？）'
+        out['engine'] = {'config': cfg_path, 'dir': os.path.dirname(cfg_path)}
+        return out
+    engine = {'config': cfg_path, 'dir': os.path.dirname(cfg_path),
+              'running': any('wallpaper' in (p or '').lower() for p in _proc_names())}
+    out['engine'] = engine
+    seen = set()
+
+    def collect(conf, fallback_title=''):
+        files = ((conf or {}).get('selectedwallpapers') or {})
+        for mon, d in sorted(files.items()):
+            one = _we_one((d or {}).get('file'))
+            if one:
+                if fallback_title and not one.get('title'):
+                    one['title'] = fallback_title
+                one['monitor'] = mon
+                return one
+        return None
+
+    cur = collect(gen.get('wallpaperconfig'))
+    if cur:
+        out['current'] = cur
+        seen.add(os.path.normcase(cur['path']))
+    for r in (gen.get('wallpaperconfigrecent') or []):
+        one = collect(r.get('config'), str(r.get('title') or ''))
+        if not one:
+            continue
+        key = os.path.normcase(one['path'])
+        if key in seen:
+            continue
+        seen.add(key)
+        one['title'] = str(r.get('title') or one.get('title') or '')
+        out['items'].append(one)
+    out['ok'] = True
+    return out
+
+
+def _proc_names():
+    '''当前进程名列表（判断 Wallpaper Engine 在不在跑）'''
+    if os.name != 'nt':
+        return []
+    out = []
+    try:
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        arr = (ctypes.c_ulong * 2048)()
+        need = ctypes.c_ulong()
+        if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(need)):
+            return []
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(1024)
+        for i in range(need.value // ctypes.sizeof(ctypes.c_ulong)):
+            h = k32.OpenProcess(0x1000, False, arr[i])       # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                continue
+            size.value = 1024
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                out.append(os.path.basename(buf.value))
+            k32.CloseHandle(h)
+    except Exception as err:
+        log('proc list failed: %r' % (err,))
+    return out
+
+
+# ---------------------------------------------------------------- 窗口操作
+def window_action(action):
+    '''最小化 / 关窗 / 唤回 / 拖动 / 置顶 —— 给播放器窗口发原生消息'''
+    if os.name != 'nt':
+        return {'ok': False, 'error': '只有 Windows 有这套'}
+    wins = find_app_window()
+    if not wins:
+        return {'ok': False, 'error': '没找到播放器窗口'}
+    hwnd = wins[0]
+    u = ctypes.windll.user32
+    try:
+        if action == 'minimize':
+            u.ShowWindow(hwnd, 6)                      # SW_MINIMIZE
+        elif action == 'close':
+            u.PostMessageW(hwnd, 0x0010, 0, 0)         # WM_CLOSE -> 缩进托盘
+        elif action == 'restore':
+            u.ShowWindow(hwnd, 9)                      # SW_RESTORE
+            u.SetForegroundWindow(hwnd)
+        elif action == 'drag':
+            u.ReleaseCapture()
+            u.SendMessageW(hwnd, 0x00A1, 2, 0)         # WM_NCLBUTTONDOWN + HTCAPTION
+        elif action == 'toggle-max':
+            u.ShowWindow(hwnd, 9 if u.IsZoomed(hwnd) else 3)   # 9=SW_RESTORE 3=SW_MAXIMIZE
+        elif action == 'topmost':
+            u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
+        else:
+            return {'ok': False, 'error': '不认识的动作: %s' % (action,)}
+    except Exception as err:
+        return {'ok': False, 'error': str(err)}
+    return {'ok': True, 'action': action, 'hwnd': hwnd}
+
+
+FRAMELESS_SEEN = set()
+
+
+# DWM 属性号(Windows 11): 深色标题栏 / 边框色 / 标题栏底色 / 标题文字色
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_BORDER_COLOR = 34
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
+CAPTION_BG = 0x001C1012          # COLORREF = 0x00BBGGRR, 跟界面顶栏一个色系
+CAPTION_FG = 0x00F2EAEA
+CAPTION_BD = 0x002A1C1E
+DWM_COLOR_DEFAULT = 0xFFFFFFFF
+
+
+def _dwm_set(dwm, hwnd, attr, value):
+    v = ctypes.c_int(value)
+    return dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+
+
+def set_frameless(on):
+    '''把 Edge --app 那条白标题栏并进软件: 染成跟界面同色的深色标题栏
+
+    Chromium 的 --app 窗口一定会自己画一条标题栏(硬清 WS_CAPTION 只会变成一条
+    半透明假标题栏, 还会挡住页面), 所以走"染色"路线: 底色/文字/边框全部换成界面
+    的深色, 最小化/最大化/关闭仍然由系统那三个按钮负责, 顶栏空白处照旧能拖窗口。
+    '''
+    if os.name != 'nt':
+        return 0
+    try:
+        dwm = ctypes.windll.dwmapi
+        u = ctypes.windll.user32
+        n = 0
+        for hwnd in find_app_window():
+            if on:
+                _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1)
+                _dwm_set(dwm, hwnd, DWMWA_CAPTION_COLOR, CAPTION_BG)
+                _dwm_set(dwm, hwnd, DWMWA_TEXT_COLOR, CAPTION_FG)
+                _dwm_set(dwm, hwnd, DWMWA_BORDER_COLOR, CAPTION_BD)
+                style = u.GetWindowLongW(hwnd, -16)
+                if not style & 0x00C00000:                      # 万一之前被清掉的 WS_CAPTION 补回来
+                    u.SetWindowLongW(hwnd, -16, style | 0x00C00000)
+                    u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 0x0002 | 0x0001)
+            else:
+                _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 0)
+                _dwm_set(dwm, hwnd, DWMWA_CAPTION_COLOR, DWM_COLOR_DEFAULT)
+                _dwm_set(dwm, hwnd, DWMWA_TEXT_COLOR, DWM_COLOR_DEFAULT)
+                _dwm_set(dwm, hwnd, DWMWA_BORDER_COLOR, DWM_COLOR_DEFAULT)
+            n += 1
+        return n
+    except Exception as err:
+        log('set_frameless failed: %r' % (err,))
+        return 0
+
+
+def frameless_watch():
+    '''盯着窗口: 新开的窗口、被 Edge 自己改回浅色的窗口, 过两秒再染一次
+
+    守护线程, 跟着进程一起走, 不需要收尾
+    '''
+    while True:
+        try:
+            if CONFIG.get('frameless', True):
+                n = set_frameless(True)
+                if n and n not in FRAMELESS_SEEN:
+                    FRAMELESS_SEEN.add(n)
+                    log('窗口标题栏已并入软件: %s 个窗口' % (n,))
+        except Exception as err:
+            log('frameless_watch: %r' % (err,))
+        time.sleep(2.0)
+
+
+def pick_file(kind='media'):
+    '''弹 Windows 原生「打开」对话框, 返回选中的路径 (用户取消就 cancel)'''
+    if os.name != 'nt':
+        return {'ok': False, 'error': '只有 Windows 有原生对话框'}
+    try:
+        from ctypes import wintypes
+        filt = {
+            'media': '图片和视频\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.avif;*.mp4;*.webm;*.mov;*.m4v\0'
+                     '只要图片\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.avif\0'
+                     '只要视频\0*.mp4;*.webm;*.mov;*.m4v\0所有文件\0*.*\0',
+        }.get(kind, '所有文件\0*.*\0')
+
+        class OPENFILENAMEW(ctypes.Structure):
+            _fields_ = [
+                ('lStructSize', wintypes.DWORD), ('hwndOwner', wintypes.HWND),
+                ('hInstance', wintypes.HINSTANCE), ('lpstrFilter', wintypes.LPCWSTR),
+                ('lpstrCustomFilter', wintypes.LPWSTR), ('nMaxCustFilter', wintypes.DWORD),
+                ('nFilterIndex', wintypes.DWORD), ('lpstrFile', wintypes.LPWSTR),
+                ('nMaxFile', wintypes.DWORD), ('lpstrFileTitle', wintypes.LPWSTR),
+                ('nMaxFileTitle', wintypes.DWORD), ('lpstrInitialDir', wintypes.LPCWSTR),
+                ('lpstrTitle', wintypes.LPCWSTR), ('Flags', wintypes.DWORD),
+                ('nFileOffset', wintypes.WORD), ('nFileExtension', wintypes.WORD),
+                ('lpstrDefExt', wintypes.LPCWSTR), ('lCustData', wintypes.LPARAM),
+                ('lpfnHook', ctypes.c_void_p), ('lpTemplateName', wintypes.LPCWSTR)]
+
+        buf = ctypes.create_unicode_buffer(32768)
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.hwndOwner = (find_app_window() or [0])[0]
+        ofn.lpstrFilter = filt
+        ofn.lpstrFile = buf
+        ofn.nMaxFile = len(buf)
+        ofn.lpstrTitle = '挑一张图片或视频当背景'
+        ofn.Flags = 0x00080000 | 0x00001000 | 0x00000008      # EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST
+        if not ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+            return {'ok': False, 'cancel': True}
+        return {'ok': True, 'path': buf.value}
+    except Exception as err:
+        log('pick_file failed: %r' % (err,))
+        return {'ok': False, 'error': str(err)}
 
 
 def find_app_window():
@@ -3620,6 +4076,8 @@ def main():
     if '--no-tray' not in sys.argv:
         tray_start(port)
     threading.Thread(target=_idle_watchdog, daemon=True).start()
+    if CONFIG.get('frameless', True):
+        threading.Thread(target=frameless_watch, daemon=True).start()
     if '--no-window' not in sys.argv:
         open_window(port)
     try:
