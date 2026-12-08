@@ -29,6 +29,7 @@ TMP = os.environ.get('TEMP') or os.environ.get('TMP') or '/tmp'
 INCLUDE_FILES = [
     'app.py', 'config.json', 'icon.ico', '使用说明.md',
     'requirements.txt', '首次运行.bat', '分享说明.md',
+    'LICENSE', 'LICENSE-中文说明.md',
     '启动 冬冬音乐.bat', '停止 冬冬音乐.bat', '自检.bat', '冬冬音乐 命令行版.bat',
 ]
 INCLUDE_DIRS = ['web', 'tools', 'legacy']
