@@ -239,10 +239,27 @@
             <label class="field"><input id="setWave" type="checkbox" checked> 背景随音乐律动</label>
             <label class="field"><input id="setMotion" type="checkbox" checked> 界面过渡动画</label>
           </div>
+          <div class="muted" style="margin:2px 0 6px">音乐律动条是单独一层，不管用哪种背景（默认 / 自定义 / Wallpaper Engine）都能显示，颜色也能自己调。</div>
+          <div class="row">
+            <label class="field"><input id="setViz" type="checkbox"> 显示律动条</label>
+            <label class="field">颜色
+              <select id="setVizColor" class="num">
+                <option value="theme">跟主题色</option>
+                <option value="wall">跟壁纸取色</option>
+                <option value="custom">自己调</option>
+              </select>
+            </label>
+            <label class="field">两端色 <input id="setVizC1" type="color" value="#ff5c8a" class="pick"> <input id="setVizC2" type="color" value="#8b5cf6" class="pick"></label>
+          </div>
+          <div class="row">
+            <label class="field">高度 <input id="setVizH" type="range" min="4" max="44" value="16" class="num wide"></label>
+            <label class="field">灵敏度 <input id="setVizGain" type="range" min="40" max="260" value="120" class="num wide"></label>
+            <label class="field">不透明度 <input id="setVizAlpha" type="range" min="15" max="100" value="85" class="num wide"></label>
+          </div>
         </div>
         <div class="card glass" id="bgCard">
           <h3>背景</h3>
-          <p class="muted">可以用自己的图片/视频当背景，也可以直接跟着 Wallpaper Engine 的当前壁纸走（视频壁纸会真的动起来）。</p>
+          <p class="muted">可以用自己的图片/视频当背景，也可以直接跟着 Wallpaper Engine 的当前壁纸走：视频壁纸播原文件，网页壁纸整页搬进来，动图预览也照播；只有纯场景壁纸（scene.pkg）得靠 Wallpaper Engine 的引擎才真会动，这里会给它加一点缓慢推移。</p>
           <div class="row">
             <label class="field"><input type="radio" name="bgkind" value="none"> 默认律动背景</label>
             <label class="field"><input type="radio" name="bgkind" value="image"> 自定义图片 / 视频</label>
@@ -274,9 +291,9 @@
         </div>
         <div class="card glass" id="winCard">
           <h3>窗口</h3>
-          <p class="muted">Edge 自带的那条白标题栏可以并进软件：底色 / 文字 / 边框都换成界面同色系的深色，看起来就是一体；标题栏那片空白也能直接拖着走窗口（最小化、最大化、关闭还是系统那三个按钮）。</p>
+          <p class="muted">Edge 自带的那条标题栏已经真正藏掉了（不是染色，是把窗口顶部那一条从可见区域里剪掉，页面一点没少），最小化 / 最大化 / 关闭改由右上角这三个按钮负责，顶栏空白处按住就能拖窗口 —— 整块看起来就是一个完整的软件。</p>
           <div class="row">
-            <label class="field"><input id="setFrameless" type="checkbox" checked> 标题栏并进软件</label>
+            <label class="field"><input id="setFrameless" type="checkbox" checked> 标题栏彻底藏掉</label>
             <button class="ghost" id="winState">读一下窗口状态</button>
           </div>
         </div>
@@ -473,6 +490,9 @@
   <div class="empty hidden" id="qEmpty">队列是空的。列表里点首歌，或右键「加入播放列表」。</div>
 </aside>
 
+<!-- 音乐律动条：单独一层，跟背景模式无关（关掉时由 body.no-viz 收起来） -->
+<div class="viz-wrap" id="vizWrap" aria-hidden="true"><canvas id="vizBar"></canvas></div>
+
 <!-- 右键菜单 -->
 <div class="ctxmenu hidden" id="ctxMenu"></div>
 
@@ -487,6 +507,14 @@
     </div>
   </div>
 </div>
+
+<!-- 液态玻璃的折射滤镜：位移图由 app.js 现画一张（圆角矩形的折射剖面）塞进 feImage -->
+<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <filter id="lgLens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB" filterUnits="objectBoundingBox" primitiveUnits="userSpaceOnUse">
+    <feImage id="lgMap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="lgm"/>
+    <feDisplacementMap id="lgDisp" in="SourceGraphic" in2="lgm" scale="22" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
 
 <script src="/web/app.js"></script>
 </body>

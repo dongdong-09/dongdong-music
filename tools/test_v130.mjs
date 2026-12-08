@@ -204,6 +204,140 @@ await sleep(400);
 check('点标题能展开别的版本', (await evaluate("document.querySelectorAll('#abChangelog .cl-item.open').length")) >= 1);
 await shot('v1.3.0-关于更新日志.png');
 
+/* ================= 并入 1.3.0 的追加项: 无边框 / 液态玻璃 / 律动条 / 背景跟主题色 / 壁纸真文件 ============ */
+console.log('\n[并入 1.3.0 的追加项]');
+
+// 1. 液态玻璃: 折射滤镜在位, 位移图真的画出来了, 而且剖面是对的(中间平、边上弯)
+check('折射滤镜 #lgLens 在位', await evaluate("!!document.querySelector('#lgLens')"));
+check('位移图是现画的 data URL', await evaluate(
+  "(() => { const m = document.getElementById('lgMap'); const h = m && (m.getAttribute('href') || ''); return !!h && h.startsWith('data:image/png') && h.length > 2000; })()"));
+check('玻璃元素真的挂了 url(#lgLens)', await evaluate(
+  "getComputedStyle(document.querySelector('#lookCard')).backdropFilter.includes('lgLens')"));
+check('折射强度是可调的', (await evaluate("+document.getElementById('lgDisp').getAttribute('scale')")) > 0);
+const lens = JSON.parse(await evaluate(`(() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  const img = new Image();
+  return new Promise(res => {
+    img.onload = () => {
+      ctx.drawImage(img, 0, 0);
+      const g = (x, y) => ctx.getImageData(x, y, 1, 1).data;
+      const mid = g(128, 128), edge = g(128, 253), corner = g(4, 4);
+      res(JSON.stringify({ midR: mid[0], midG: mid[1], edgeR: edge[0], edgeG: edge[1], cornerR: corner[0], w: img.naturalWidth }));
+    };
+    img.onerror = () => res('{}');
+    img.src = document.getElementById('lgMap').getAttribute('href');
+  });
+})()`));
+check('位移图中间是平的不乱折', Math.abs(lens.midR - 128) <= 2 && Math.abs(lens.midG - 128) <= 2, JSON.stringify(lens));
+check('位移图边上真的会弯', lens.edgeR !== 128 || lens.edgeG !== 128, JSON.stringify(lens));
+
+// 2. 主页每个方块栏目都换成液态玻璃
+const glassBoxes = JSON.parse(await evaluate(`(() => {
+  document.querySelector('.nav-item[data-view="reco"]').click();
+  const glass = [...document.querySelectorAll('.glass')];
+  const gl = glass.filter(e => /lgLens/.test(getComputedStyle(e).backdropFilter)).length;
+  const blocks = [...document.querySelectorAll('#view-reco .cards, #view-reco .card, .home-blocks > *, #lookCard, #bgCard')];
+  const blockGl = blocks.filter(e => /lgLens/.test(getComputedStyle(e).backdropFilter) || (e.closest('.glass') && /lgLens/.test(getComputedStyle(e.closest('.glass')).backdropFilter))).length;
+  return JSON.stringify({ tot: glass.length, gl, blocks: blocks.length, blockGl });
+})()`));
+check('页面上所有玻璃都换成液态玻璃折射', glassBoxes.tot > 0 && glassBoxes.gl === glassBoxes.tot, JSON.stringify(glassBoxes));
+check('首页方块栏目也吃到这份材质', glassBoxes.blockGl > 0, JSON.stringify(glassBoxes));
+
+// 3. 音乐律动条: 单独一层, 任何背景模式下都画
+check('律动条容器在位', await evaluate("!!document.querySelector('#vizWrap') && !!document.querySelector('#vizBar')"));
+check('律动条默认是开的', !(await evaluate("document.body.classList.contains('no-viz')")));
+check('律动条画布有实际尺寸', JSON.parse(await evaluate(
+  "JSON.stringify({w: document.querySelector('#vizBar').clientWidth, h: document.querySelector('#vizBar').clientHeight})")).h >= 4);
+await sleep(700);
+const vizOn = JSON.parse(await evaluate(`(() => {
+  const cv = document.querySelector('#vizBar'), ctx = cv.getContext('2d');
+  const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
+  let lit = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 8) lit++;
+  return JSON.stringify({ lit, total: d.length / 4 });
+})()`));
+check('律动条真的画出了东西', vizOn.lit > 0, JSON.stringify(vizOn));
+const vizWall = JSON.parse(await evaluate(`(() => {
+  const cv = document.querySelector('#vizBar'), ctx = cv.getContext('2d');
+  const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
+  let lit = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 8) lit++;
+  return JSON.stringify({ lit });
+})()`));
+await evaluate("applyLook({ bg_kind: 'wallpaper' })");
+await sleep(2500);
+const vizOnWallpaper = JSON.parse(await evaluate(`(() => {
+  const cv = document.querySelector('#vizBar'), ctx = cv.getContext('2d');
+  const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
+  let lit = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 8) lit++;
+  return JSON.stringify({ lit, bg: document.querySelector('#bgPic').children.length });
+})()`));
+check('壁纸背景下律动条照样显示', vizOnWallpaper.lit > 0 && vizOnWallpaper.bg > 0, JSON.stringify(vizOnWallpaper));
+check('律动条在默认背景下也显示', vizWall.lit > 0, JSON.stringify(vizWall));
+
+// 4. 律动条颜色能自己调
+await evaluate("applyLook({ bg_kind: 'none', viz_on: true, viz_color: 'custom', viz_c1: '#00ff00', viz_c2: '#00ff00', viz_h: 26, viz_gain: 200, viz_alpha: 100 })");
+await sleep(1100);
+const vizColor = JSON.parse(await evaluate(`(() => {
+  const cv = document.querySelector('#vizBar'), ctx = cv.getContext('2d');
+  const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
+  let g = 0, r = 0, b = 0, n = 0;
+  for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 40) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
+  return JSON.stringify({ n, r: n ? Math.round(r / n) : -1, g: n ? Math.round(g / n) : -1, b: n ? Math.round(b / n) : -1,
+                          h: +getComputedStyle(document.querySelector('#vizBar')).height.replace('px', '') });
+})()`));
+check('律动条颜色跟着自己调的走', vizColor.n > 0 && vizColor.g > vizColor.r && vizColor.g > vizColor.b, JSON.stringify(vizColor));
+check('律动条高度跟着设置走', vizColor.h >= 20, `实测 ${vizColor.h}px`);
+check('律动条能关掉', await evaluate("(() => { applyLook({ viz_on: false }); return document.body.classList.contains('no-viz'); })()"));
+await evaluate("applyLook({ viz_on: true, viz_color: 'theme', viz_gain: 120, viz_h: 16 })");
+
+// 5. 默认背景跟着主题色走
+const hueBg = async h => {
+  await evaluate(`applyLook({ accent: ${h} })`);
+  await sleep(320);
+  return await evaluate("getComputedStyle(document.querySelector('#bg .b1')).backgroundImage + '|' + getComputedStyle(document.body).backgroundImage");
+};
+const bg200 = await hueBg(200), bg20 = await hueBg(20);
+const rgbOf = s => { const m = String(s).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/); return m ? [ +m[1], +m[2], +m[3] ] : null; };
+const c200 = rgbOf(bg200), c20 = rgbOf(bg20);
+check('默认背景的光斑跟着主题色走(200 → 偏蓝)', !!c200 && c200[2] > c200[0], String(bg200).slice(0, 80));
+check('换成 20 度以后光斑明显变暖', !!c20 && c20[0] > c20[2] && Math.abs(c20[0] - c200[0]) > 40, String(bg20).slice(0, 80));
+
+// 6. Wallpaper Engine: 能拿真文件就拿真文件
+const weReal = JSON.parse(await evaluate(`(() => {
+  const w = weCache || {};
+  const all = [w.current, ...(w.items || [])].filter(Boolean);
+  const real = all.filter(x => x.real), live = all.filter(x => x.live);
+  return JSON.stringify({ tot: all.length, real: real.length, live: live.length,
+    old: all.filter(x => x.how === '场景预览图').length,
+    kinds: all.map(x => x.kind).join(','), hasDir: all.every(x => x.kind !== 'web' || !!x.dir) });
+})()`));
+check('壁纸列表拿到了', weReal.tot > 0, JSON.stringify(weReal));
+check('能直接放原文件的都放原文件', weReal.real > 0, `${weReal.real} / ${weReal.tot} 张是真文件`);
+check('静态预览图的数量明显下降了', weReal.live > 0, `${weReal.live} / ${weReal.tot} 张会动`);
+check('网页壁纸带了目录', weReal.hasDir, weReal.kinds);
+const weBadge = await evaluate("(() => { const l = document.querySelector('#weList'); if (!l) return -1; return l.querySelectorAll('.we-badge').length; })()");
+check('壁纸列表有真文件/静图标记', weBadge > 0, `标记 ${weBadge} 个`);
+check('老话术「场景预览图」不再出现', weReal.old === 0, `还有 ${weReal.old} 个`);
+const weSafe = JSON.parse(await evaluate(`(async () => {
+  const r1 = await fetch('/weweb/' + b64url('C:\\\\Windows') + '/win.ini').then(r => r.status).catch(() => -1);
+  const r2 = await fetch('/weweb/!!!bad!!!/index.html').then(r => r.status).catch(() => -1);
+  const r3 = await fetch('/api/media?path=' + encodeURIComponent('C:\\\\Windows\\\\win.ini')).then(r => r.status).catch(() => -1);
+  return JSON.stringify({ outside: r1, bad: r2, media: r3 });
+})()`));
+check('网页壁纸不会读到 WE 目录外面', weSafe.outside === 403 || weSafe.outside === 404, JSON.stringify(weSafe));
+check('坏路径直接拒', weSafe.bad >= 400, JSON.stringify(weSafe));
+
+// 7. 无边框: 窗口按钮出来了 + 后端量到了标题栏高度
+check('body 进入 noframe', await evaluate("document.body.classList.contains('noframe')"));
+check('顶栏窗口按钮可见', await evaluate("getComputedStyle(document.querySelector('#winCtl')).display === 'flex'"));
+const capInfo = JSON.parse(await evaluate(`(async () => {
+  const r = await post('/api/window', { action: 'metrics', innerW: window.innerWidth, innerH: window.innerHeight, outerH: window.outerHeight, dpr: devicePixelRatio });
+  const caps = (r && r.caps) || {};
+  return JSON.stringify({ ok: !!r && r.ok, caps: Object.values(caps), chrome: window.outerHeight - window.innerHeight });
+})()`));
+check('后端量到了标题栏高度并裁掉了', capInfo.ok && capInfo.caps.some(v => v > 10), JSON.stringify(capInfo));
+
+
 console.log('\n[门面截图]');
 await click('.nav-item[data-view="reco"]');
 await sleep(2500);

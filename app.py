@@ -429,6 +429,13 @@ def load_config():
             'bg_fit': 'cover',            # cover / contain / tile
             'we_mode': 'current',         # current / recent / pick
             'we_pick': '',                # 手动挑的那张壁纸文件
+            'viz_on': True,               # 音乐律动条: 单独一层, 任何背景模式下都能显示
+            'viz_color': 'theme',         # theme(跟主题色) / wall(跟壁纸取色) / custom(自己调)
+            'viz_c1': '#ff5c8a',          # 自己调时的左端色
+            'viz_c2': '#8b5cf6',          # 自己调时的右端色
+            'viz_h': 16,                  # 律动条高度 px
+            'viz_gain': 120,              # 灵敏度 40-260
+            'viz_alpha': 85,              # 不透明度 15-100
         },
     }
     bom = False
@@ -2881,6 +2888,27 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(p) or os.path.splitext(p)[1].lower() not in MEDIA_EXTS:
                     return self._json({'error': '只发图片/视频文件'}, 400)
                 return self._send_file(p)
+            if route.startswith('/weweb/'):
+                # 网页壁纸: 把壁纸文件夹整份搬进来 (相对路径要能对上, 所以走路径而不是查询串),
+                # 只放行 Wallpaper Engine 目录下的、扩展名白名单内的文件
+                import base64 as _b64
+                try:
+                    rest = route[len('/weweb/'):]
+                    token, _, rel = rest.partition('/')
+                    root = _b64.urlsafe_b64decode(token + '=' * (-len(token) % 4)).decode('utf-8', 'replace')
+                except Exception:
+                    return self._json({'error': '网页壁纸路径读不出来'}, 400)
+                root = os.path.abspath(root)
+                if not we_dir_allowed(root):
+                    return self._json({'error': '这个目录不在 Wallpaper Engine 下'}, 403)
+                p = os.path.abspath(os.path.join(root, unquote(rel).replace('/', os.sep)))
+                if p != root and not p.startswith(root + os.sep):
+                    return self._json({'error': '越界了'}, 403)
+                if os.path.isdir(p):
+                    p = os.path.join(p, 'index.html')
+                if not os.path.isfile(p) or os.path.splitext(p)[1].lower() not in WEB_SAFE_EXTS:
+                    return self._json({'error': '这个文件不给'}, 404)
+                return self._send_file(p)
             if route == '/api/assetver':
                 return self._json({'v': asset_version(), 'app': APP_VERSION})
             if route == '/api/file':
@@ -3171,7 +3199,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(pick_file(kind=str(body.get('kind') or 'media')))
             if route == '/api/window':
                 # 无边框之后页面自己画顶栏: 最小化/关窗/拖动都走这里
-                return self._json(window_action(str(body.get('action') or '')))
+                act = str(body.get('action') or '')
+                if act == 'metrics':
+                    # 页面报视口尺寸 —— 用来量那条标题栏多高 (outerHeight - innerHeight)
+                    # 只认"真的在播放器窗口里"的那份数据: 无头浏览器/别的地方打开的页面尺寸对不上,
+                    # 报上来的 chrome 高度会把窗口裁错, 所以先拿窗口自己的长宽比校一下
+                    vals = {}
+                    for k in ('innerW', 'innerH', 'outerH', 'dpr'):
+                        try:
+                            vals[k] = float(body.get(k) or 0)
+                        except Exception:
+                            vals[k] = 0.0
+                    good = vals['innerW'] > 200 and vals['innerH'] > 200 and vals['outerH'] > vals['innerH']
+                    if good:
+                        wins = find_app_window()
+                        if wins:
+                            g = _geo(wins[0])
+                            if g['cw'] > 0 and g['ch'] > 0:
+                                want = vals['innerW'] / vals['innerH']
+                                real = g['cw'] / g['ch']
+                                good = abs(want - real) / real < 0.02      # 长宽比差得多 = 不是这个窗口
+                    if good:
+                        VIEW_METRICS.update(vals)
+                    if CONFIG.get('frameless', True):
+                        set_frameless(True)
+                    return self._json({'ok': True, 'accepted': bool(good),
+                                       'frameless': bool(CONFIG.get('frameless', True)),
+                                       'metrics': dict(VIEW_METRICS),
+                                       'caps': {h: (FRAME_STATE.get(h) or {}).get('cap') for h in FRAME_STATE}})
+                return self._json(window_action(act))
             if route == '/api/tasks/clear':
                 with ST.lock:
                     for tid in [t['tid'] for t in ST.tasks.values() if t['state'] in ('done', 'failed')]:
@@ -3522,17 +3578,128 @@ def we_config_path():
     return ''
 
 
+WEB_EXTS = ('.html', '.htm')
+IMG_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.avif', '.bmp')
+VIDEO_T = tuple(VIDEO_EXTS)
+# 网页壁纸要能取到它自己那堆资源, 所以给整目录开口子时只放这些类型
+WEB_SAFE_EXTS = IMG_EXTS + VIDEO_T + ('.gif', '.html', '.htm', '.js', '.mjs', '.css', '.json',
+                                      '.mp3', '.ogg', '.wav', '.m4a', '.ttf', '.woff', '.woff2',
+                                      '.glb', '.gltf', '.bin', '.svg', '.txt', '.xml')
+SCAN_EXTS = VIDEO_T + IMG_EXTS + WEB_EXTS + ('.gif',)
+
+
+def we_roots():
+    '''Wallpaper Engine 那几个允许读的目录: 安装目录 + 创意工坊壁纸目录'''
+    out = []
+    cfg = we_config_path()
+    if cfg:
+        d = os.path.dirname(cfg)
+        out.append(d)
+        out.append(os.path.normpath(os.path.join(d, '..', '..', 'workshop')))
+    return [x for x in out if x and os.path.isdir(x)]
+
+
+def we_dir_allowed(path):
+    '''网页壁纸只允许读 Wallpaper Engine 目录下的东西'''
+    p = os.path.normcase(os.path.abspath(path))
+    for r in we_roots():
+        r = os.path.normcase(os.path.abspath(r))
+        if p == r or p.startswith(r + os.sep):
+            return True
+    return False
+
+
+def gif_frames(path):
+    '''数 GIF 有几帧(不引 Pillow, 直接扫图像描述符): 动图才说明预览真会动'''
+    try:
+        data = open(path, 'rb').read(4 * 1024 * 1024)
+    except Exception:
+        return 0
+    if len(data) < 14 or not data[:3] == b'GIF':
+        return 0
+    flags = data[10]
+    i = 13
+    if flags & 0x80:
+        i += 3 * (2 ** ((flags & 7) + 1))
+    n = 0
+    while i < len(data) - 1:
+        b = data[i]
+        if b == 0x2C:                                   # 图像描述符
+            n += 1
+            i += 10
+            lf = data[i - 1] if i - 1 < len(data) else 0
+            if lf & 0x80:
+                i += 3 * (2 ** ((lf & 7) + 1))
+            i += 1                                      # LZW 最小码长
+            while i < len(data) and data[i]:
+                i += data[i] + 1
+            i += 1
+        elif b == 0x21:                                 # 扩展块
+            i += 2
+            while i < len(data) and data[i]:
+                i += data[i] + 1
+            i += 1
+        elif b == 0x3B:                                 # 结束
+            break
+        else:
+            i += 1
+    return n
+
+
+def _scan_dir(d, depth=3, cap=4000):
+    '''目录里找真材实料(视频/图/网页), 跳过 preview.* 和缩略图, 返回按"越像背景越靠前"排的列表'''
+    hits = []
+    n = 0
+    for root, dirs, files in os.walk(d):
+        if n > cap:
+            break
+        if root[len(d):].count(os.sep) >= depth:
+            dirs[:] = []
+        dirs[:] = [x for x in dirs if not x.startswith('.')]
+        for f in sorted(files):
+            n += 1
+            low = f.lower()
+            ext = os.path.splitext(low)[1]
+            if low.startswith('preview') or low.startswith('thumb'):
+                continue
+            if ext not in SCAN_EXTS:
+                continue
+            p = os.path.join(root, f)
+            try:
+                if os.path.getsize(p) < 2048:
+                    continue
+            except Exception:
+                continue
+            hits.append(p)
+    def rank(p):
+        e = os.path.splitext(p)[1].lower()
+        r = 0
+        if e in VIDEO_EXTS:
+            r = 0
+        elif e in IMG_EXTS:
+            r = 1
+        elif e == '.gif':
+            r = 2
+        else:
+            r = 3
+        return (r, len(p))
+    return sorted(hits, key=rank)
+
+
 def _we_one(path):
     '''把 WE 的 file 字段解析成能直接当背景用的东西
 
-    视频/图片壁纸直接用原文件; 场景(scene.pkg)/网页壁纸用它的 preview
+    顺序: 视频/图片原文件 → 网页壁纸(文件夹里真有 index.html, 整页搬进来) →
+          文件夹里翻出来的视频 → 图片 → 最后才退回 preview 预览图。
+    场景壁纸(scene.pkg)本身不是文件, 只有 WE 自己的引擎能放, 这种情况给预览图并标 live=False,
+    前端会说明白"这张得在 Wallpaper Engine 里才真会动"。
     '''
     if not path:
         return None
     p = str(path).replace('/', os.sep)
     d = os.path.dirname(p)
     ext = os.path.splitext(p)[1].lower()
-    title, prev, theme = '', '', None
+    title, prev, theme, ptype = '', '', None, ''
     pj = os.path.join(d, 'project.json')
     if os.path.isfile(pj):
         try:
@@ -3546,12 +3713,41 @@ def _we_one(path):
             ptype = str(j.get('type') or '')
         except Exception:
             ptype = ''
-    else:
-        ptype = ''
+    base = {'title': title or os.path.basename(d), 'type': ptype, 'theme': theme,
+            'id': os.path.basename(d), 'dir': d}
+
+    def out(path_, kind, how, live=True, real=True):
+        one = dict(base)
+        one.update({'path': path_, 'kind': kind, 'how': how, 'live': live, 'real': real})
+        return one
+
+    # 1. 原文件本身就是能播的媒体
     if ext in MEDIA_EXTS and os.path.isfile(p):
-        return {'path': p, 'kind': 'video' if ext in VIDEO_EXTS else 'image',
-                'title': title or os.path.splitext(os.path.basename(p))[0],
-                'how': '原文件', 'type': ptype, 'theme': theme, 'id': os.path.basename(d)}
+        return out(p, 'video' if ext in VIDEO_EXTS else 'image', '原文件')
+
+    # 2. 网页壁纸: 真有 index.html 就把整页搬进来 (WE 里大量壁纸是这种)
+    if os.path.isdir(d):
+        for name in ('index.html', 'index.htm'):
+            if os.path.isfile(os.path.join(d, name)):
+                return out(os.path.join(d, name), 'web', '网页壁纸')
+        if ptype.lower() == 'web':
+            for f in sorted(os.listdir(d)):
+                if os.path.splitext(f)[1].lower() in WEB_EXTS:
+                    return out(os.path.join(d, f), 'web', '网页壁纸')
+
+    # 3. 文件夹里翻真材实料 (很多"场景"其实带着一段真视频)
+    if os.path.isdir(d):
+        hits = _scan_dir(d)
+        for f in hits:
+            e = os.path.splitext(f)[1].lower()
+            if e in VIDEO_EXTS:
+                return out(f, 'video', '文件夹里的视频')
+        for f in hits:
+            e = os.path.splitext(f)[1].lower()
+            if e in IMG_EXTS:
+                return out(f, 'image', '文件夹里的图片')
+
+    # 4. 退回预览图 (GIF 是动图的话, 至少真会动)
     prev_path = os.path.join(d, prev) if prev else ''
     if not (prev_path and os.path.isfile(prev_path)) and os.path.isdir(d):
         for f in sorted(os.listdir(d)):
@@ -3559,10 +3755,14 @@ def _we_one(path):
                 prev_path = os.path.join(d, f)
                 break
     if prev_path and os.path.isfile(prev_path):
-        return {'path': prev_path,
-                'kind': 'video' if os.path.splitext(prev_path)[1].lower() in VIDEO_EXTS else 'image',
-                'title': title or os.path.basename(d), 'how': '场景预览图', 'type': ptype,
-                'theme': theme, 'id': os.path.basename(d)}
+        e = os.path.splitext(prev_path)[1].lower()
+        live = False
+        if e == '.gif':
+            live = gif_frames(prev_path) > 1
+        elif e in VIDEO_EXTS:
+            live = True
+        return out(prev_path, 'video' if e in VIDEO_EXTS else 'image',
+                   '动图预览' if live else '静态预览图', live=live, real=False)
     return None
 
 
@@ -3673,7 +3873,9 @@ def window_action(action):
             u.ReleaseCapture()
             u.SendMessageW(hwnd, 0x00A1, 2, 0)         # WM_NCLBUTTONDOWN + HTCAPTION
         elif action == 'toggle-max':
-            u.ShowWindow(hwnd, 9 if u.IsZoomed(hwnd) else 3)   # 9=SW_RESTORE 3=SW_MAXIMIZE
+            # 自己实现的最大化: 因为窗口被区域裁过一条, 交给系统的 SW_MAXIMIZE 会把顶栏吃掉
+            st = FRAME_STATE.get(hwnd) or {}
+            window_maximize(hwnd, restore=bool(st.get('max')) or bool(u.IsZoomed(hwnd)))
         elif action == 'topmost':
             u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
         else:
@@ -3684,7 +3886,9 @@ def window_action(action):
 
 
 FRAMELESS_SEEN = set()
-
+FRAME_STATE = {}          # hwnd -> {'cap': 那条标题栏多高, 'rect': 原始窗口矩形}
+FRAME_LOCK = threading.Lock()
+VIEW_METRICS = {'innerW': 0, 'innerH': 0, 'outerH': 0, 'dpr': 1.0}
 
 # DWM 属性号(Windows 11): 深色标题栏 / 边框色 / 标题栏底色 / 标题文字色
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -3702,43 +3906,141 @@ def _dwm_set(dwm, hwnd, attr, value):
     return dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
 
 
-def set_frameless(on):
-    '''把 Edge --app 那条白标题栏并进软件: 染成跟界面同色的深色标题栏
+def _geo(hwnd):
+    '''窗口矩形 + 客户区在屏幕上的左上角 + 客户区大小'''
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    r = wintypes.RECT()
+    u.GetWindowRect(hwnd, ctypes.byref(r))
+    pt = wintypes.POINT(0, 0)
+    u.ClientToScreen(hwnd, ctypes.byref(pt))
+    c = wintypes.RECT()
+    u.GetClientRect(hwnd, ctypes.byref(c))
+    return {'x': r.left, 'y': r.top, 'w': r.right - r.left, 'h': r.bottom - r.top,
+            'cx': pt.x, 'cy': pt.y, 'cw': c.right, 'ch': c.bottom}
 
-    Chromium 的 --app 窗口一定会自己画一条标题栏(硬清 WS_CAPTION 只会变成一条
-    半透明假标题栏, 还会挡住页面), 所以走"染色"路线: 底色/文字/边框全部换成界面
-    的深色, 最小化/最大化/关闭仍然由系统那三个按钮负责, 顶栏空白处照旧能拖窗口。
+
+def caption_height(hwnd):
+    '''那条 Chromium 自己画的标题栏有多高
+
+    页面把 window.outerHeight - window.innerHeight 报上来(单位是 CSS 像素),
+    再用「客户区宽 / 视口宽」换成窗口自己那套单位 —— 这样不管进程 DPI 感知不感知都对得上。
+    页面还没报数时按 SM_CYCAPTION 估一个, 反正下一秒页面就报上来了。
+    '''
+    g = _geo(hwnd)
+    inner_w = float(VIEW_METRICS.get('innerW') or 0)
+    inner_h = float(VIEW_METRICS.get('innerH') or 0)
+    outer_h = float(VIEW_METRICS.get('outerH') or 0)
+    if inner_w > 0 and inner_h > 0 and outer_h > inner_h and g['cw'] > 0:
+        scale = g['cw'] / inner_w                       # 客户区单位 / CSS 像素
+        cap = (outer_h - inner_h) * scale
+        # outer 那个高度里还含上下两条边 (Chromium 的 --app 窗口约 8px), 减掉
+        frame_y = g['h'] - g['ch']
+        cap -= frame_y * 0.5 if frame_y > 0 else 0
+        return int(round(max(0.0, min(float(g['ch']) * 0.4, cap))))
+    u = ctypes.windll.user32
+    try:
+        return int(u.GetSystemMetrics(4)) + 4          # SM_CYCAPTION
+    except Exception:
+        return 32
+
+
+def apply_frameless(hwnd, on):
+    '''把那条标题栏真正藏掉: 窗口整体上移一格 + 用窗口区域把上面那条裁掉
+
+    为什么不直接清 WS_CAPTION: Chromium 的 --app 窗口自己会把样式改回去, 标题栏是它
+    画在客户区里的, 清样式没用。窗口区域(SetWindowRgn)它不碰, 所以把客户区顶部那条
+    从可见区域里剪掉最稳 —— 剪掉的正好是它画标题栏的那一条, 页面本身一点没少。
+    '''
+    if os.name != 'nt':
+        return False
+    u = ctypes.windll.user32
+    gdi = ctypes.windll.gdi32
+    try:
+        if on and not (VIEW_METRICS.get('innerH') and VIEW_METRICS.get('outerH')):
+            return False            # 页面还没报视口尺寸, 量不出标题栏多高, 先别动 —— 量错会把顶栏裁掉
+        if on and FRAME_STATE.get(hwnd) is None and u.IsZoomed(hwnd):
+            return False            # 系统最大化的窗口先放过, 等用户用了我们自己的最大化按钮再说
+        with FRAME_LOCK:
+            st = FRAME_STATE.get(hwnd) or {}
+            if on:
+                cap = st.get('cap') or caption_height(hwnd)
+                if cap <= 0:
+                    return False
+                if not st.get('cap'):
+                    g = _geo(hwnd)
+                    st = {'cap': cap, 'rect': (g['x'], g['y'], g['w'], g['h'])}
+                    FRAME_STATE[hwnd] = st
+                    if not u.IsZoomed(hwnd):
+                        # 向上长出去 cap, 可见的那块还是原来的位置
+                        u.SetWindowPos(hwnd, 0, g['x'], g['y'] - cap, g['w'], g['h'] + cap, 0x0004 | 0x0010)
+                g = _geo(hwnd)
+                ox, oy = g['cx'] - g['x'], g['cy'] - g['y']
+                rgn = gdi.CreateRectRgn(ox, oy + st['cap'], ox + g['cw'], oy + g['ch'])
+                u.SetWindowRgn(hwnd, rgn, True)         # 区域交给窗口自己管, 不用删
+            else:
+                u.SetWindowRgn(hwnd, None, True)
+                if st.get('rect'):
+                    x, y, w, h = st['rect']
+                    u.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004 | 0x0010)
+                FRAME_STATE.pop(hwnd, None)
+        return True
+    except Exception as err:
+        log('apply_frameless failed: %r' % (err,))
+        return False
+
+
+def set_frameless(on):
+    '''对所有播放器窗口应用/取消「标题栏并进软件」
+
+    页面报上来的视口尺寸是量标题栏高度的依据, 所以这里也顺手把 DWM 那条染深
+    (万一某一帧区域还没生效, 露出来的也是深色而不是白条)。
     '''
     if os.name != 'nt':
         return 0
     try:
         dwm = ctypes.windll.dwmapi
-        u = ctypes.windll.user32
         n = 0
         for hwnd in find_app_window():
-            if on:
-                _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1)
-                _dwm_set(dwm, hwnd, DWMWA_CAPTION_COLOR, CAPTION_BG)
-                _dwm_set(dwm, hwnd, DWMWA_TEXT_COLOR, CAPTION_FG)
-                _dwm_set(dwm, hwnd, DWMWA_BORDER_COLOR, CAPTION_BD)
-                style = u.GetWindowLongW(hwnd, -16)
-                if not style & 0x00C00000:                      # 万一之前被清掉的 WS_CAPTION 补回来
-                    u.SetWindowLongW(hwnd, -16, style | 0x00C00000)
-                    u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 0x0002 | 0x0001)
-            else:
-                _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 0)
+            _dwm_set(dwm, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if on else 0)
+            if not on:
                 _dwm_set(dwm, hwnd, DWMWA_CAPTION_COLOR, DWM_COLOR_DEFAULT)
                 _dwm_set(dwm, hwnd, DWMWA_TEXT_COLOR, DWM_COLOR_DEFAULT)
                 _dwm_set(dwm, hwnd, DWMWA_BORDER_COLOR, DWM_COLOR_DEFAULT)
-            n += 1
+            if apply_frameless(hwnd, on):
+                n += 1
         return n
     except Exception as err:
         log('set_frameless failed: %r' % (err,))
         return 0
 
 
+def window_maximize(hwnd, restore=False):
+    '''自己实现最大化: 窗口比工作区高 cap、上边顶到工作区上面, 再用区域裁掉那 cap'''
+    u = ctypes.windll.user32
+    from ctypes import wintypes
+    g = _geo(hwnd)
+    st = FRAME_STATE.get(hwnd) or {}
+    cap = st.get('cap') or caption_height(hwnd)
+    if not st:
+        FRAME_STATE[hwnd] = {'cap': cap, 'rect': (g['x'], g['y'], g['w'], g['h'])}
+        st = FRAME_STATE[hwnd]
+    if restore:
+        if st.get('max'):
+            x, y, w, h = st.get('rect') or (g['x'], g['y'], g['w'], g['h'])
+            u.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004 | 0x0010)
+            st.pop('max', None)
+    else:
+        r = wintypes.RECT()
+        u.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0)      # SPI_GETWORKAREA
+        st['max'] = True
+        u.SetWindowPos(hwnd, 0, r.left, r.top - cap, r.right - r.left, (r.bottom - r.top) + cap, 0x0004 | 0x0010)
+    apply_frameless(hwnd, True)
+    return True
+
+
 def frameless_watch():
-    '''盯着窗口: 新开的窗口、被 Edge 自己改回浅色的窗口, 过两秒再染一次
+    '''盯着窗口: 新开的窗口、被 Edge 自己改回去的窗口, 过两秒再收拾一次
 
     守护线程, 跟着进程一起走, 不需要收尾
     '''

@@ -119,6 +119,44 @@ function drawSpectrum(cv, ctx, playing, hk) {
   }
 }
 let lastVis = 0;
+/* ---------------- 音乐律动条: 单独一层, 跟背景模式无关 ---------------- */
+const vizCv = $('#vizBar'), vizCtx = vizCv ? vizCv.getContext('2d') : null;
+function drawVizBar(ts, playing) {
+  if (!vizCtx || !S.look || !S.look.viz_on) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = vizCv.clientWidth || window.innerWidth;
+  const h = vizCv.clientHeight || 16;
+  if (!w) return;
+  if (vizCv.width !== Math.round(w * dpr) || vizCv.height !== Math.round(h * dpr)) {
+    vizCv.width = Math.round(w * dpr);
+    vizCv.height = Math.round(h * dpr);
+  }
+  vizCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  vizCtx.clearRect(0, 0, w, h);
+  const n = Math.max(28, Math.min(180, Math.round(w / 9)));
+  const gain = Math.max(0.4, Math.min(2.6, (+S.look.viz_gain || 120) / 100));
+  const [c1, c2] = vizColors();
+  const grad = vizCtx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, c1);
+  grad.addColorStop(1, c2);
+  vizCtx.fillStyle = grad;
+  const bw = w / n;
+  for (let i = 0; i < n; i++) {
+    let v;
+    if (analyser && playing && freqData) {
+      const t = i / n;
+      const from = Math.floor(Math.pow(t, 1.7) * 460) + 1;
+      const to = Math.max(from + 1, Math.floor(Math.pow((i + 1) / n, 1.7) * 460) + 2);
+      v = bandAvg(freqData, from, to);
+      v = Math.min(1, Math.pow(v, .78) * gain * (1 + t * .3));
+    } else {
+      v = .05 + .05 * Math.sin(ts / 1100 + i * .32);
+    }
+    const bh = Math.max(2, v * h);
+    const x = i * bw;
+    vizCtx.fillRect(x + bw * .18, h - bh, Math.max(1, bw * .64), bh);
+  }
+}
 function visLoop(ts) {
   requestAnimationFrame(visLoop);
   const playing = !audio.paused && !audio.ended && audio.currentTime > 0;
@@ -141,7 +179,7 @@ function visLoop(ts) {
   st.setProperty('--mid', V.mid.toFixed(3));
   st.setProperty('--high', V.high.toFixed(3));
   st.setProperty('--rms', V.rms.toFixed(3));
-  st.setProperty('--hue', (268 + V.high * 60).toFixed(0));
+  drawVizBar(ts, playing);
   if (!document.body.classList.contains('no-wave')) {
     drawSpectrum(cvMain, ctxMain, playing, .46);
     if (S.fs) drawSpectrum(cvFs, ctxFs, playing, .58);
@@ -1290,9 +1328,11 @@ async function loadConfig() {
     $('#healthText').textContent = `musicdl ${h.musicdl} · 已注册音源 ${h.sources} 个 · 进程 ${h.pid} · 下载目录 ${h.save_dir}`;
     $('#sideHint').textContent = h.save_dir || '';
     document.body.classList.toggle('frameless', !!h.frameless);      // 无边框时顶栏右上角出现窗口按钮
+    document.body.classList.toggle('noframe', !!h.frameless);        // 标题栏真藏掉了, 顶栏可拖动
     if ($('#winCard')) $('#winCard').classList.toggle('hidden', !h.frameless);
-    applyAppearance(c.appearance || {});                             // 主题色 / 玻璃 / 背景
+    applyAppearance(c.appearance || {});                             // 主题色 / 玻璃 / 背景 / 律动条
     $('#setFrameless').checked = !!h.frameless;
+    postWindowMetrics();                                             // 报视口尺寸, 后端拿它量标题栏
   } catch (err) { toast('设置读取失败: ' + err.message); }
 }
 $('#setSave').onclick = async () => {
@@ -2292,7 +2332,14 @@ if (dlBox) dlBox.addEventListener('contextmenu', e => {
 });
 
 /* ---------------------------------------------------------------- 启动 */
-(async function init() {
+/* 注意: 这里必须等整个脚本解析完再跑 ——
+   applyLook() 会一路走到 applyBackground(), 而背景那几张 const (bgPic / bgLayer 之类)
+   在文件后面才声明, 直接同步调用会踩到 TDZ: "Cannot access 'bgPic' before initialization",
+   整个 init 就断在半路(律动循环、窗口尺寸上报全都不执行了)。 */
+function bootInit() {
+  setTimeout(() => { init().catch(err => console.error('启动失败', err)); }, 0);
+}
+async function init() {
   applyLook({});
   requestAnimationFrame(visLoop);
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
@@ -2314,7 +2361,8 @@ if (dlBox) dlBox.addEventListener('contextmenu', e => {
   updateLibCount();
   S.inited = true;
   if (!location.hash) $('#kw').focus();
-})();
+}
+bootInit();
 /* 前端资源改动自检: 后端 asset_version 变了(改了 app.js/style.css/index.html)就自动刷新一次,
    省得每次都让用户手动 F5。播放中不打断: 先记下来, 等这次放完/暂停时再刷 */
 let assetV = '';
@@ -2348,10 +2396,71 @@ const LOOK_DEFAULT = {
   accent: 265, glass: 100, wave: true, motion: true,
   bg_kind: 'none', bg_image: '', bg_dim: 45, bg_blur: 0, bg_fit: 'cover',
   we_mode: 'current', we_pick: '',
+  viz_on: true, viz_color: 'theme', viz_c1: '#ff5c8a', viz_c2: '#8b5cf6',
+  viz_h: 16, viz_gain: 120, viz_alpha: 85,
 };
 const ACCENT_PRESETS = [265, 330, 200, 160, 45, 15, 0];
 S.look = Object.assign({}, LOOK_DEFAULT);
 let lookTimer = 0, weCache = null, updCache = null;
+
+/* ---------------- 液态玻璃：现画一张"圆角矩形镜头"的位移图 ----------------
+   feDisplacementMap 靠 R/G 两个通道当偏移量: 128 = 不动。中间放平(不糊),
+   越靠近边缘往里挤得越狠 —— 背景在边缘被掰弯, 这才是液态玻璃和磨砂的区别。 */
+function buildLensMap(size = 256) {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = size;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  const radius = size * 0.17;
+  const band = size * 0.22;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const qx = Math.abs(x - size / 2) - (size / 2 - radius);
+      const qy = Math.abs(y - size / 2) - (size / 2 - radius);
+      const sd = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - radius;   // 圆角矩形 SDF, <0 在里面
+      const t = Math.min(1, Math.max(0, -sd / band));                     // 0=贴着边 1=带子深处
+      const k = Math.pow(1 - t, 2.1);                                      // 边缘最强, 往里迅速衰减
+      let nx = (x - size / 2) / (size / 2), ny = (y - size / 2) / (size / 2);
+      const len = Math.hypot(nx, ny) || 1;
+      const o = k * 127;
+      const i4 = (y * size + x) * 4;
+      d[i4] = 128 + (nx / len) * o;       // R: x 方向往外的偏移
+      d[i4 + 1] = 128 + (ny / len) * o;   // G: y 方向
+      d[i4 + 2] = 128;
+      d[i4 + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv.toDataURL('image/png');
+}
+function installLensMap() {
+  const map = document.getElementById('lgMap');
+  if (!map || map.dataset.ready) return;
+  try {
+    const url = buildLensMap();
+    map.setAttribute('href', url);
+    map.setAttribute('xlink:href', url);
+    map.dataset.ready = '1';
+  } catch (err) { console.warn('液态玻璃位移图没画出来', err); }
+}
+
+/* 网页壁纸: 整目录搬进来, 相对路径才对得上 */
+function b64url(s) {
+  return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function wewebUrl(dir, rel) { return '/weweb/' + b64url(dir || '') + '/' + (rel || 'index.html'); }
+
+/* 把视口尺寸报给后端 —— 它用 outerHeight - innerHeight 量出那条标题栏多高, 再把可见区域裁掉那一条 */
+function postWindowMetrics() {
+  return post('/api/window', {
+    action: 'metrics',
+    innerW: window.innerWidth, innerH: window.innerHeight,
+    outerH: window.outerHeight, dpr: window.devicePixelRatio || 1,
+  }).catch(() => { });
+}
+window.addEventListener('resize', () => { postWindowMetrics(); setTimeout(postWindowMetrics, 350); });
+window.addEventListener('load', () => setTimeout(postWindowMetrics, 200));
 
 /* 背景层插在律动背景后面 (index.html 里没写死, 免得没背景时留个空壳) */
 const bgPic = document.createElement('div');
@@ -2363,6 +2472,7 @@ if (bgAnchor) bgAnchor.after(bgPic); else document.body.prepend(bgPic);
 function accentVars(h) {
   h = ((+h % 360) + 360) % 360;
   return {
+    '--hue': h,                                   // 默认背景那几团光也跟着走
     '--accent': `hsl(${h} 72% 62%)`,
     '--accent2': `hsl(${(h + 62) % 360} 78% 60%)`,
     '--accent3': `hsl(${(h + 290) % 360} 76% 62%)`,
@@ -2370,6 +2480,23 @@ function accentVars(h) {
 }
 function mediaUrl(p) { return '/api/media?path=' + encodeURIComponent(p || ''); }
 function isVideoExt(p) { return /\.(mp4|webm|mov|m4v|mkv)$/i.test(p || ''); }
+
+/* 律动条颜色: 跟主题色 / 跟壁纸取色 / 自己调 */
+function vizColors() {
+  const l = S.look || {};
+  if (l.viz_color === 'custom') return [l.viz_c1 || '#ff5c8a', l.viz_c2 || '#8b5cf6'];
+  if (l.viz_color === 'wall') {
+    const w = (weCache && (pickWallpaper() || weCache.current)) || null;
+    const t = w && Array.isArray(w.theme) ? w.theme : null;
+    if (t) {
+      const h = rgbHue(t);
+      if (h != null) return [`hsl(${h} 88% 66%)`, `hsl(${(h + 48) % 360} 82% 62%)`];
+    }
+  }
+  const st = getComputedStyle(document.documentElement);
+  return [st.getPropertyValue('--accent2').trim() || '#ff5c8a',
+          st.getPropertyValue('--accent').trim() || '#8b5cf6'];
+}
 
 function applyLook(patch) {
   if (!S.look) S.look = {};
@@ -2379,12 +2506,30 @@ function applyLook(patch) {
   const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
   st.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
   st.setProperty('--glass-blur', (6 + g * 24).toFixed(0) + 'px');
+  installLensMap();
+  const refract = (5 + g * 21).toFixed(1);              // 玻璃越厚, 边缘折得越狠
+  st.setProperty('--lg-refract', refract + 'px');
+  const disp = document.getElementById('lgDisp');
+  if (disp) disp.setAttribute('scale', refract);
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
+  document.body.classList.toggle('no-viz', !l.viz_on);
+  st.setProperty('--viz-h', Math.max(4, Math.min(44, +l.viz_h || 16)) + 'px');
+  st.setProperty('--viz-alpha', (Math.max(15, Math.min(100, +l.viz_alpha || 85)) / 100).toFixed(2));
+  const [vc1, vc2] = vizColors();
+  st.setProperty('--viz-c1', vc1);
+  st.setProperty('--viz-c2', vc2);
   if ($('#setAccent')) $('#setAccent').value = l.accent;
   if ($('#setGlass')) $('#setGlass').value = l.glass;
   if ($('#setWave')) $('#setWave').checked = !!l.wave;
   if ($('#setMotion')) $('#setMotion').checked = !!l.motion;
+  if ($('#setViz')) $('#setViz').checked = !!l.viz_on;
+  if ($('#setVizColor')) $('#setVizColor').value = l.viz_color || 'theme';
+  if ($('#setVizC1')) $('#setVizC1').value = l.viz_c1 || '#ff5c8a';
+  if ($('#setVizC2')) $('#setVizC2').value = l.viz_c2 || '#8b5cf6';
+  if ($('#setVizH')) $('#setVizH').value = l.viz_h;
+  if ($('#setVizGain')) $('#setVizGain').value = l.viz_gain;
+  if ($('#setVizAlpha')) $('#setVizAlpha').value = l.viz_alpha;
   if ($('#setBgDim')) $('#setBgDim').value = l.bg_dim;
   if ($('#setBgBlur')) $('#setBgBlur').value = l.bg_blur;
   if ($('#setBgFit')) $('#setBgFit').value = l.bg_fit;
@@ -2421,18 +2566,33 @@ function applyBackground() {
   document.documentElement.style.setProperty('--bg-blur', blur + 'px');
   document.body.classList.toggle('bg-blur', blur > 0);
   bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
-  let src = '', video = false, key = '';
-  if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); }
+  let src = '', video = false, key = '', webDir = '', live = true, how = '';
+  if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); how = '自己的文件'; }
   else if (l.bg_kind === 'wallpaper') {
     const w = pickWallpaper();
-    if (w) { key = w.path; video = w.kind === 'video'; src = mediaUrl(key); }
+    if (w) {
+      key = w.path;
+      how = w.how || '';
+      live = w.live !== false;
+      video = w.kind === 'video';
+      if (w.kind === 'web') webDir = w.dir || '';
+      else src = mediaUrl(key);
+    }
   }
   document.body.classList.toggle('has-bg', !!key);
   if (bgPic.dataset.key === key) return;      // 同一个文件别反复重建 (视频会从头开始)
   bgPic.dataset.key = key;
   bgPic.innerHTML = '';
+  bgPic.classList.remove('drift');
   if (!key) return;
-  if (video) {
+  if (webDir) {
+    // 网页壁纸: 整页搬进来 —— 它自己会动
+    const fr = document.createElement('iframe');
+    fr.src = wewebUrl(webDir);
+    fr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
+    fr.allow = 'autoplay; fullscreen';
+    bgPic.appendChild(fr);
+  } else if (video) {
     const v = document.createElement('video');
     v.src = src; v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
     bgPic.appendChild(v);
@@ -2444,6 +2604,12 @@ function applyBackground() {
     im.onerror = () => toast('背景读不出来：' + key);
     im.src = src;
     bgPic.appendChild(im);
+    // 静态预览图(纯场景壁纸)不会动, 给它一点缓慢推移, 免得看着像张死图
+    bgPic.classList.toggle('drift', !live);
+  }
+  const tag = $('#weState');
+  if (tag && key && l.bg_kind === 'wallpaper' && !live) {
+    tag.title = '这张是纯场景壁纸，Wallpaper Engine 里才真会动；这里用它的预览图 + 缓慢推移';
   }
 }
 function paintBgRows() {
@@ -2477,11 +2643,17 @@ function paintWe() {
   if (!list) return;
   const all = [cur, ...(w.items || [])].filter(Boolean);
   const sel = S.look.we_mode === 'pick' ? S.look.we_pick : (cur && cur.path);
+  const badge = x => {
+    if (x.real) return `<span class="we-badge real">真文件</span>`;
+    if (x.live) return `<span class="we-badge">动图</span>`;
+    return `<span class="we-badge still">静态预览</span>`;
+  };
+  const kindCN = x => (x.kind === 'video' ? '视频' : x.kind === 'web' ? '网页' : '图片');
   list.innerHTML = all.map(x => `
     <div class="we-item${x.path === sel ? ' on' : ''}" data-p="${esc(x.path)}">
-      ${x.kind === 'video' ? '' : `<img src="${mediaUrl(x.path)}" alt="" loading="lazy">`}
+      ${x.kind === 'video' ? '' : `<img src="${mediaUrl(x.kind === 'web' ? (x.path || '') : x.path)}" alt="" loading="lazy">`}
       <div><div class="tt">${esc(x.title || String(x.path).split(/[\\/]/).pop())}</div>
-        <div class="kk">${esc(x.how || '')} · ${x.kind === 'video' ? '视频' : '图片'}</div></div>
+        <div class="kk">${esc(x.how || '')} · ${kindCN(x)} ${badge(x)}</div></div>
     </div>`).join('') || '<p class="muted">没有可用的壁纸</p>';
   list.querySelectorAll('.we-item').forEach(el => el.onclick = () => applyLook({ bg_kind: 'wallpaper', we_mode: 'pick', we_pick: el.dataset.p }));
 }
@@ -2502,6 +2674,13 @@ $('#accentSwatches').innerHTML = ACCENT_PRESETS.map(h =>
   `<i class="swatch" data-h="${h}" title="${h}°" style="background:linear-gradient(135deg,hsl(${h} 72% 62%),hsl(${(h + 62) % 360} 78% 60%))"></i>`).join('');
 $('#accentSwatches').onclick = e => { const s = e.target.closest('.swatch'); if (s) applyLook({ accent: +s.dataset.h }); };
 $('#setAccent').oninput = e => applyLook({ accent: +e.target.value });
+$('#setViz').onchange = e => applyLook({ viz_on: e.target.checked });
+$('#setVizColor').onchange = e => applyLook({ viz_color: e.target.value });
+$('#setVizC1').oninput = e => applyLook({ viz_color: 'custom', viz_c1: e.target.value });
+$('#setVizC2').oninput = e => applyLook({ viz_color: 'custom', viz_c2: e.target.value });
+$('#setVizH').oninput = e => applyLook({ viz_h: +e.target.value });
+$('#setVizGain').oninput = e => applyLook({ viz_gain: +e.target.value });
+$('#setVizAlpha').oninput = e => applyLook({ viz_alpha: +e.target.value });
 $('#setBgDim').oninput = e => applyLook({ bg_dim: +e.target.value });
 $('#setBgBlur').oninput = e => applyLook({ bg_blur: +e.target.value });
 $('#setBgFit').onchange = e => applyLook({ bg_fit: e.target.value });
@@ -2564,12 +2743,20 @@ $('#setFrameless').onchange = async e => {
   const on = e.target.checked;
   await post('/api/config', { frameless: on });
   document.body.classList.toggle('frameless', on);
-  toast(on ? '标题栏并进软件了（窗口两秒内变深色）' : '标题栏恢复系统配色');
+  document.body.classList.toggle('noframe', on);
+  postWindowMetrics();
+  toast(on ? '标题栏已藏掉，右上角三个按钮接管窗口操作' : '标题栏恢复系统原样');
 };
 $('#winState').onclick = async () => {
   try {
     const h = await api('/api/health');
-    toast(`无边框 ${h.frameless ? '开' : '关'} · 后端 v${h.app} · 进程 ${h.pid}`);
+    const r = await post('/api/window', {
+      action: 'metrics', innerW: window.innerWidth, innerH: window.innerHeight,
+      outerH: window.outerHeight, dpr: window.devicePixelRatio || 1,
+    });
+    const caps = r && r.caps ? Object.values(r.caps).filter(v => v > 0) : [];
+    const chrome = window.outerHeight - window.innerHeight;
+    toast(`无边框 ${h.frameless ? '开' : '关'} · 标题栏 ${chrome}px · 已剪掉 ${caps.length ? caps.join('/') + 'px' : '还没量到'} · 进程 ${h.pid}`);
   } catch (err) { toast('读不到: ' + err.message); }
 };
 

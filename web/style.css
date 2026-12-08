@@ -10,15 +10,24 @@
   --ink-mute: #6f7b93;
   --line: rgba(255, 255, 255, .10);
   --line-strong: rgba(255, 255, 255, .20);
-  --accent: #8b5cf6;
-  --accent2: #ec4899;
-  --accent3: #22d3ee;
+  --hue: 265;
+  --accent: hsl(265 72% 62%);
+  --accent2: hsl(327 78% 60%);
+  --accent3: hsl(195 76% 62%);
   --ok: #34d399;
   --warn: #fbbf24;
   --danger: #f87171;
   --glass-alpha: .10;
   --glass-blur: 22px;
   --glass-sat: 170%;
+  /* 液态玻璃: 折射强度(px) / 一圈高光的宽度 */
+  --lg-refract: 22px;
+  --lg-rim: 1.4px;
+  /* 律动条 */
+  --viz-h: 16px;
+  --viz-alpha: .85;
+  --viz-c1: #ff5c8a;
+  --viz-c2: #8b5cf6;
 
   /* 非线性缓动 */
   --ease: cubic-bezier(.16, 1, .3, 1);
@@ -37,7 +46,7 @@
 html, body { height: 100%; }
 body {
   margin: 0;
-  background: radial-gradient(120% 90% at 15% 0%, #171a2c 0%, var(--bg1) 45%, var(--bg0) 100%);
+  background: radial-gradient(120% 90% at 15% 0%, hsl(var(--hue) 26% 13%) 0%, var(--bg1) 45%, var(--bg0) 100%);
   color: var(--ink);
   font: 14px/1.55 "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
   overflow: hidden;
@@ -60,10 +69,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
   transition: transform .12s linear;
   will-change: transform;
 }
-.b1 { width: 46vw; height: 46vw; left: -8vw; top: -10vh; background: radial-gradient(circle at 30% 30%, rgba(139, 92, 246, .95), rgba(139, 92, 246, 0) 70%); animation: float1 24s var(--ease-soft) infinite; }
-.b2 { width: 40vw; height: 40vw; right: -6vw; top: -6vh; background: radial-gradient(circle at 60% 40%, rgba(236, 72, 153, .85), rgba(236, 72, 153, 0) 70%); animation: float2 28s var(--ease-soft) infinite; }
-.b3 { width: 52vw; height: 52vw; left: 18vw; bottom: -26vh; background: radial-gradient(circle at 50% 50%, rgba(34, 211, 238, .70), rgba(34, 211, 238, 0) 70%); animation: float3 32s var(--ease-soft) infinite; }
-.b4 { width: 30vw; height: 30vw; right: 12vw; bottom: -14vh; background: radial-gradient(circle at 40% 60%, rgba(52, 211, 153, .55), rgba(52, 211, 153, 0) 70%); animation: float1 26s var(--ease-soft) infinite reverse; }
+.b1 { width: 46vw; height: 46vw; left: -8vw; top: -10vh; background: radial-gradient(circle at 30% 30%, hsl(var(--hue) 84% 62% / .95), hsl(var(--hue) 84% 62% / 0) 70%); animation: float1 24s var(--ease-soft) infinite; }
+.b2 { width: 40vw; height: 40vw; right: -6vw; top: -6vh; background: radial-gradient(circle at 60% 40%, hsl(calc(var(--hue) + 62) 82% 60% / .85), hsl(calc(var(--hue) + 62) 82% 60% / 0) 70%); animation: float2 28s var(--ease-soft) infinite; }
+.b3 { width: 52vw; height: 52vw; left: 18vw; bottom: -26vh; background: radial-gradient(circle at 50% 50%, hsl(calc(var(--hue) + 290) 78% 62% / .70), hsl(calc(var(--hue) + 290) 78% 62% / 0) 70%); animation: float3 32s var(--ease-soft) infinite; }
+.b4 { width: 30vw; height: 30vw; right: 12vw; bottom: -14vh; background: radial-gradient(circle at 40% 60%, hsl(calc(var(--hue) + 150) 70% 58% / .55), hsl(calc(var(--hue) + 150) 70% 58% / 0) 70%); animation: float1 26s var(--ease-soft) infinite reverse; }
 @keyframes float1 { 0%, 100% { transform: translate3d(0, 0, 0) scale(1); } 50% { transform: translate3d(6vw, 5vh, 0) scale(1.15); } }
 @keyframes float2 { 0%, 100% { transform: translate3d(0, 0, 0) scale(1.05); } 50% { transform: translate3d(-7vw, 7vh, 0) scale(.92); } }
 @keyframes float3 { 0%, 100% { transform: translate3d(0, 0, 0) scale(1); } 50% { transform: translate3d(-5vw, -6vh, 0) scale(1.18); } }
@@ -82,20 +91,37 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
 }
 @keyframes grain { 0% { transform: translate(0, 0); } 20% { transform: translate(-3%, 2%); } 40% { transform: translate(2%, -3%); } 60% { transform: translate(-2%, -2%); } 80% { transform: translate(3%, 1%); } 100% { transform: translate(0, 0); } }
 
-/* ---------------- 玻璃材质 ---------------- */
+/* ---------------- 玻璃材质：四层做法（光学 → 罩色 → 边缘高光 → 内容） ----------------
+   折射靠 backdrop-filter 里挂一张 SVG 位移图（Chromium 特有，正好我们是 Edge）：
+   位移图是"圆角矩形镜头剖面", 中间不动、靠近边缘往内挤, 于是边缘会把背后的东西
+   弯一下 —— 这才是液态玻璃和"磨砂"的区别。内容永远在滤镜外面那一层。 */
 .glass {
   position: relative;
-  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + .04)), rgba(255, 255, 255, calc(var(--glass-alpha) * .35)));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + .035)), rgba(255, 255, 255, calc(var(--glass-alpha) * .30)));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lgLens);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lgLens);
   border: 1px solid var(--line);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16), inset 0 -1px 0 rgba(255, 255, 255, .04), 0 18px 44px rgba(0, 0, 0, .38);
+  box-shadow:
+    inset 0 0 0 var(--lg-rim) rgba(255, 255, 255, .10),
+    inset 0 1px 0 rgba(255, 255, 255, .30),
+    inset 0 -1px 0 rgba(255, 255, 255, .07),
+    inset 0 -14px 26px -18px rgba(255, 255, 255, .16),
+    0 18px 44px rgba(0, 0, 0, .38);
+}
+/* 镜面高光：一圈沿着边缘走的亮边 + 左上角那团反光 */
+.glass::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background:
+    radial-gradient(120% 100% at 8% 0%, rgba(255, 255, 255, .20) 0%, rgba(255, 255, 255, 0) 42%),
+    radial-gradient(100% 120% at 100% 100%, rgba(255, 255, 255, .10) 0%, rgba(255, 255, 255, 0) 46%);
+  opacity: .9;
 }
 .glass::after {
   content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background: linear-gradient(115deg, rgba(255, 255, 255, .16) 0%, rgba(255, 255, 255, 0) 38%, rgba(255, 255, 255, 0) 62%, rgba(255, 255, 255, .07) 100%);
   mix-blend-mode: screen; opacity: .8;
 }
+.lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
 /* ---------------- 骨架 ---------------- */
 .app { position: relative; z-index: 1; display: grid; grid-template-columns: 244px minmax(0, 1fr) auto; height: calc(100vh - 88px); padding: 12px 12px 0; gap: 12px; }
@@ -826,3 +852,45 @@ body.has-bg .grain { opacity: .32; }
 .cl-body ul { margin: 5px 0 0 0; padding-left: 16px; }
 .cl-body li { font-size: 12.5px; line-height: 1.75; color: var(--ink-dim); }
 #lookCard, #bgCard, #winCard, #updateCard, #changelogCard { grid-column: 1 / -1; }
+
+/* ---- 窗口控制按钮：标题栏真藏掉之后由它们顶上 ---- */
+body.noframe .wctl { display: flex; }
+body.noframe .topbar { cursor: grab; user-select: none; }
+body.noframe .topbar:active { cursor: grabbing; }
+body.noframe .topbar .searchbox, body.noframe .topbar .wctl, body.noframe .topbar .pill { cursor: default; }
+body.noframe .main { padding-top: 2px; }
+
+/* ---- 音乐律动条：独立一层，压在播放条上面，跟背景模式无关 ---- */
+.viz-wrap {
+  position: fixed; left: 0; right: 0; bottom: 86px; height: var(--viz-h); z-index: 4;
+  pointer-events: none; opacity: var(--viz-alpha);
+  mask-image: linear-gradient(90deg, transparent 0, #000 6%, #000 94%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 6%, #000 94%, transparent 100%);
+}
+#vizBar { width: 100%; height: 100%; display: block; }
+body.no-viz .viz-wrap { display: none; }
+body.no-motion .viz-wrap { transition: none; }
+@media (max-width: 900px) { .viz-wrap { bottom: 78px; } }
+
+/* 颜色选择器做得像样一点 */
+input.pick {
+  width: 34px; height: 24px; padding: 0; border-radius: 7px; border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, .06); cursor: pointer;
+}
+input.pick::-webkit-color-swatch-wrapper { padding: 2px; }
+input.pick::-webkit-color-swatch { border: 0; border-radius: 5px; }
+
+/* ---- 背景：网页壁纸整页搬进来 / 静态预览图慢慢推 ---- */
+.bg-pic > iframe { width: 100%; height: 100%; border: 0; display: block; background: #05060a; }
+.bg-pic.drift > img { animation: bgDrift 42s ease-in-out infinite alternate; will-change: transform; }
+@keyframes bgDrift {
+  from { transform: scale(1.08) translate3d(-1.2%, -1%, 0); }
+  to { transform: scale(1.16) translate3d(1.4%, 1.2%, 0); }
+}
+body.no-motion .bg-pic.drift > img { animation: none; }
+.we-badge {
+  font-size: 10px; line-height: 1; padding: 3px 5px; border-radius: 6px; white-space: nowrap;
+  background: rgba(255, 255, 255, .09); color: var(--ink-dim);
+}
+.we-badge.real { background: rgba(52, 211, 153, .18); color: #6ee7b7; }
+.we-badge.still { background: rgba(251, 191, 36, .16); color: #fcd34d; }
