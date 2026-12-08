@@ -205,10 +205,20 @@ PyInstaller 打的包没签名，第一次运行可能被拦，选「仍要运�
 **托盘图标找不到？**
 Windows 默认把新图标塞进 `^` 折叠区（设置页的说明里也写了）。
 
-## 声明
+## 声明与许可
 
-- **仅限非商业使用**。搜索能力依赖 [musicdl](https://pypi.org/project/musicdl/)，
-  它是 **PolyForm Noncommercial 1.0.0** 许可 —— 所以这个项目也只能免费非商业分享，不能拿去做生意、不能卖。
+本项目按 **PolyForm Noncommercial License 1.0.0** 授权：
+
+- 完整条款（英文原文，有法律效力）→ [LICENSE](LICENSE)
+- 中文导读（一句话版 + 能做什么/不能做什么）→ [LICENSE-中文说明.md](LICENSE-中文说明.md)
+
+一句话：**免费自己用、随便改、随便传；不能拿来赚钱。** 分发的时候记得让别人也能拿到这份许可条款。
+
+> Required Notice: Copyright 大冬冬红色帝国 (https://github.com/dongdong-09/dongdong-music)
+
+- **为什么只能是非商业**：搜索能力依赖 [musicdl](https://pypi.org/project/musicdl/)，
+  它本身就是 **PolyForm Noncommercial 1.0.0** 许可 —— 上游这么授权，这个项目只能跟着一致。
+  想商用得同时拿到 musicdl 作者和本项目作者的商业授权。
 - 音源都来自第三方公开接口，本程序只做本地检索、播放和下载，不存储、不分发任何音频文件。
   下载下来的内容请自己注意版权，别传播、别商用。
 - 代码是给自己用的，不保证在别人的机器上都顺；出问题看日志，或者自己改。
