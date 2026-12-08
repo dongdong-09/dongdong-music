@@ -67,7 +67,7 @@
 
 ### 方式一：exe 版（对方连 Python 都不用装）
 
-从 [Releases](../../releases) 下 `冬冬音乐-1.2.0-Windows-x64-exe版.zip`，解压，
+从 [Releases](../../releases) 下 `dongdong-music-1.2.0-windows-x64-exe.zip`，解压，
 双击 `冬冬音乐.exe`。整个文件夹是自带的运行库，删掉文件夹就是卸载。
 
 ### 方式二：源码版
