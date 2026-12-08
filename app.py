@@ -3202,8 +3202,6 @@ class Handler(BaseHTTPRequestHandler):
                 act = str(body.get('action') or '')
                 if act == 'metrics':
                     # 页面报视口尺寸 —— 用来量那条标题栏多高 (outerHeight - innerHeight)
-                    # 只认"真的在播放器窗口里"的那份数据: 无头浏览器/别的地方打开的页面尺寸对不上,
-                    # 报上来的 chrome 高度会把窗口裁错, 所以先拿窗口自己的长宽比校一下
                     vals = {}
                     for k in ('innerW', 'innerH', 'outerH', 'dpr'):
                         try:
@@ -3212,20 +3210,40 @@ class Handler(BaseHTTPRequestHandler):
                             vals[k] = 0.0
                     good = vals['innerW'] > 200 and vals['innerH'] > 200 and vals['outerH'] > vals['innerH']
                     if good:
+                        # 1) 普通 Edge 窗口(带标签栏/地址栏)里也能打开这个页面, 它的"装饰高"有 80 多像素,
+                        #    照它裁会把顶栏一起吃掉 —— 只认"就是一条标题栏"的范围
+                        chrome_css = vals['outerH'] - vals['innerH']
+                        good = 4 <= chrome_css <= 72
+                    if good:
                         wins = find_app_window()
                         if wins:
                             g = _geo(wins[0])
                             if g['cw'] > 0 and g['ch'] > 0:
-                                want = vals['innerW'] / vals['innerH']
-                                real = g['cw'] / g['ch']
-                                good = abs(want - real) / real < 0.02      # 长宽比差得多 = 不是这个窗口
+                                scale = g['cw'] / vals['innerW']          # 客户区单位 / CSS 像素
+                                good = 0.4 <= scale <= 2.5
+                                if good:
+                                    # 2) 对得上才算数: 客户区高度 = (窗口高度 - 上下边框) 换算成客户区单位
+                                    frame_y = g['h'] - g['ch']
+                                    want = (vals['outerH'] - frame_y * scale) * scale
+                                    good = abs(g['ch'] - want) <= 6
                     if good:
                         VIEW_METRICS.update(vals)
+                    VIEW_METRICS_SEEN.update(vals)      # 不管收不收, 记一份"最后收到的"方便排查
+                    VIEW_METRICS_SEEN['accepted'] = bool(good)
+                    VIEW_METRICS_SEEN['n'] = int(VIEW_METRICS_SEEN.get('n') or 0) + 1
+                    if not good:
+                        sys.stderr.write('[窗口] 页面报的尺寸没敢用: %s\n' % vals)
+                        sys.stderr.flush()
+                    elif VIEW_METRICS_SEEN['n'] <= 2:
+                        g0 = _geo(find_app_window()[0]) if find_app_window() else None
+                        sys.stderr.write('[窗口] 页面报的尺寸收下了: %s  窗口 %s\n' % (vals, g0))
+                        sys.stderr.flush()
                     if CONFIG.get('frameless', True):
                         set_frameless(True)
                     return self._json({'ok': True, 'accepted': bool(good),
                                        'frameless': bool(CONFIG.get('frameless', True)),
                                        'metrics': dict(VIEW_METRICS),
+                                       'seen': dict(VIEW_METRICS_SEEN),
                                        'caps': {h: (FRAME_STATE.get(h) or {}).get('cap') for h in FRAME_STATE}})
                 return self._json(window_action(act))
             if route == '/api/tasks/clear':
@@ -3889,6 +3907,7 @@ FRAMELESS_SEEN = set()
 FRAME_STATE = {}          # hwnd -> {'cap': 那条标题栏多高, 'rect': 原始窗口矩形}
 FRAME_LOCK = threading.Lock()
 VIEW_METRICS = {'innerW': 0, 'innerH': 0, 'outerH': 0, 'dpr': 1.0}
+VIEW_METRICS_SEEN = {}          # 页面报上来的原始值(含被拒的), 排查用
 
 # DWM 属性号(Windows 11): 深色标题栏 / 边框色 / 标题栏底色 / 标题文字色
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -3921,28 +3940,51 @@ def _geo(hwnd):
 
 
 def caption_height(hwnd):
-    '''那条 Chromium 自己画的标题栏有多高
+    '''那条 Chromium 自己画的标题栏有多高 —— 返回 (窗口自己那套单位的高, 物理像素的高)
 
-    页面把 window.outerHeight - window.innerHeight 报上来(单位是 CSS 像素),
-    再用「客户区宽 / 视口宽」换成窗口自己那套单位 —— 这样不管进程 DPI 感知不感知都对得上。
-    页面还没报数时按 SM_CYCAPTION 估一个, 反正下一秒页面就报上来了。
+    两个数都要: 移动窗口用的是进程自己那套(虚拟化过的)单位, 而 SetWindowRgn 剪的区域
+    是物理像素、不跟着虚拟化 —— 只按一个数走就会差一个缩放比(150% 下差 16px, 结果标题栏
+    还剩一条没剪掉)。
+
+    页面把 window.outerHeight - window.innerHeight 报上来(CSS 像素), 用「客户区宽 / 视口宽」
+    换成窗口单位; 再乘 dpr/scale 换算成物理像素。
+
+    ⚠ 这个差值是"窗口装饰"的总高: 普通 Edge 窗口带着标签栏+地址栏, 差值能到 80 多像素,
+    照它裁会把顶栏一起吃掉。所以只认"就是一条标题栏"的范围, 超出去一律不裁。
     '''
     g = _geo(hwnd)
     inner_w = float(VIEW_METRICS.get('innerW') or 0)
     inner_h = float(VIEW_METRICS.get('innerH') or 0)
     outer_h = float(VIEW_METRICS.get('outerH') or 0)
-    if inner_w > 0 and inner_h > 0 and outer_h > inner_h and g['cw'] > 0:
-        scale = g['cw'] / inner_w                       # 客户区单位 / CSS 像素
-        cap = (outer_h - inner_h) * scale
-        # outer 那个高度里还含上下两条边 (Chromium 的 --app 窗口约 8px), 减掉
+    if inner_w > 0 and inner_h > 0 and outer_h > inner_h and g['cw'] > 0 and g['ch'] > 0:
+        scale = g['cw'] / inner_w                       # 窗口单位 / CSS 像素
+        dpr = float(VIEW_METRICS.get('dpr') or 1.0) or 1.0
+        aware = (dpr / scale) if scale > 0 else 1.0     # 物理像素 / 窗口单位
+        cap = (outer_h - inner_h) * scale               # 装饰总高, 窗口单位
         frame_y = g['h'] - g['ch']
-        cap -= frame_y * 0.5 if frame_y > 0 else 0
-        return int(round(max(0.0, min(float(g['ch']) * 0.4, cap))))
-    u = ctypes.windll.user32
-    try:
-        return int(u.GetSystemMetrics(4)) + 4          # SM_CYCAPTION
-    except Exception:
-        return 32
+        cap -= frame_y * 0.5 if frame_y > 0 else 0      # 上下边框是平分在窗口外的, 只算一半
+        cap = int(round(max(0.0, min(float(g['ch']) * 0.4, cap))))
+        if 10 <= cap <= 64:                             # 量出来像"一条标题栏"就用
+            return cap, int(round(cap * aware))
+        return 0, 0
+    c = int(ctypes.windll.user32.GetSystemMetrics(4)) + 4      # SM_CYCAPTION
+    return c, c
+
+
+def _aware(g):
+    '''物理像素 / 进程那套(虚拟化过的)窗口单位 的比值
+
+    进程不是 DPI 感知的时候, GetWindowRect/GetClientRect 给的是被系统缩放过的数,
+    而 SetWindowRgn 画的区域是按物理像素算的 —— 中间差的就是这个比值。
+    页面报的 dpr 是物理/CSS, g['cw']/视口宽 是窗口单位/CSS, 一除就出来。
+    '''
+    inner_w = float(VIEW_METRICS.get('innerW') or 0)
+    dpr = float(VIEW_METRICS.get('dpr') or 1.0) or 1.0
+    if inner_w > 0 and g.get('cw'):
+        scale = g['cw'] / inner_w
+        if scale > 0:
+            return dpr / scale
+    return 1.0
 
 
 def apply_frameless(hwnd, on):
@@ -3964,20 +4006,28 @@ def apply_frameless(hwnd, on):
         with FRAME_LOCK:
             st = FRAME_STATE.get(hwnd) or {}
             if on:
-                cap = st.get('cap') or caption_height(hwnd)
-                if cap <= 0:
+                cap = st.get('cap') or 0
+                cap_p = st.get('cap_p') or 0
+                if not cap:
+                    cap, cap_p = caption_height(hwnd)
+                if cap <= 0 or cap_p <= 0:
                     return False
                 if not st.get('cap'):
                     g = _geo(hwnd)
-                    st = {'cap': cap, 'rect': (g['x'], g['y'], g['w'], g['h'])}
+                    st = {'cap': cap, 'cap_p': cap_p, 'rect': (g['x'], g['y'], g['w'], g['h'])}
                     FRAME_STATE[hwnd] = st
                     if not u.IsZoomed(hwnd):
                         # 向上长出去 cap, 可见的那块还是原来的位置
                         u.SetWindowPos(hwnd, 0, g['x'], g['y'] - cap, g['w'], g['h'] + cap, 0x0004 | 0x0010)
                 g = _geo(hwnd)
-                ox, oy = g['cx'] - g['x'], g['cy'] - g['y']
-                rgn = gdi.CreateRectRgn(ox, oy + st['cap'], ox + g['cw'], oy + g['ch'])
-                u.SetWindowRgn(hwnd, rgn, True)         # 区域交给窗口自己管, 不用删
+                aware = _aware(g)
+                # ⚠ 整块区域都要按物理像素算: SetWindowRgn 不吃进程那套虚拟化单位,
+                # 混着用会把窗口右半边也剪掉(150% 缩放下只留 2/3 宽)。
+                oxp, oyp = (g['cx'] - g['x']) * aware, (g['cy'] - g['y']) * aware
+                cwp, chp = int(round(g['cw'] * aware)), int(round(g['ch'] * aware))
+                u.SetWindowRgn(hwnd, gdi.CreateRectRgn(
+                    int(round(oxp)), int(round(oyp + cap_p)),
+                    int(round(oxp + cwp)), int(round(oyp + chp))), True)
             else:
                 u.SetWindowRgn(hwnd, None, True)
                 if st.get('rect'):
@@ -4117,7 +4167,9 @@ def find_app_window():
                 return True
             buf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, buf, 512)
-            if APP_NAME in buf.value:
+            # 只要标题就是软件名的那种窗口 —— 普通 Edge 窗口(带着标签栏/地址栏)标题会是
+            # "冬冬音乐 - 个人 - Microsoft Edge" 之类, 它不该被当成播放器窗口去剪纸
+            if buf.value.strip() == APP_NAME:
                 out.append(hwnd)
             return True
 
