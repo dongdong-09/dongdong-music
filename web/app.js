@@ -2570,12 +2570,15 @@ function applyLook(patch) {
   const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
   st.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
   // 磨砂度: 越磨 → 虚化越重、饱和度越高、颗粒越明显、罩色越厚、镜面高光越淡
+  // 虚化走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
-  st.setProperty('--glass-blur', (5 + g * 12 + fr * 19).toFixed(1) + 'px');
-  st.setProperty('--frost-sat', (108 + fr * 86).toFixed(0) + '%');
-  st.setProperty('--frost-grain', (0.014 + fr * 0.140).toFixed(3));
-  st.setProperty('--frost-veil', (0.010 + fr * 0.060).toFixed(3));
-  st.setProperty('--frost-glow', (0.96 - fr * 0.58).toFixed(2));
+  const frB = Math.pow(fr, 1.3);
+  st.setProperty('--glass-blur', (1.0 + g * 10 + frB * 32).toFixed(1) + 'px');
+  st.setProperty('--frost-sat', (105 + fr * 95).toFixed(0) + '%');
+  st.setProperty('--frost-grain', (fr * 0.30).toFixed(3));
+  st.setProperty('--frost-veil', (0.008 + fr * 0.085).toFixed(3));
+  st.setProperty('--frost-glow', (0.98 - fr * 0.72).toFixed(2));
+  if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);

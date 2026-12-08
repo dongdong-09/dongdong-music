@@ -3658,6 +3658,92 @@ def _scan_dir(d, depth=3, cap=4000):
     return sorted(hits, key=rank)
 
 
+WE_CACHE = os.path.join(RUNTIME_DIR, 'wecache')
+_WE_PKG_LOCK = threading.Lock()          # 抽图只准一个线程同时干, 免得开机预热和设置页撞一起
+
+
+def we_warm_cache():
+    '''开机在后台把场景壁纸的原图先抽出来: 只干一次, 之后设置页打开就是瞬间'''
+    try:
+        time.sleep(5)                    # 先让窗口和首屏跑完, 别抢 IO
+        t0 = time.time()
+        info = we_info()
+        got = len([x for x in ([info.get('current')] + list(info.get('items') or []))
+                   if (x or {}).get('type') == 'scene' and (x or {}).get('real')])
+        log('we cache warm: %d 张场景壁纸, %.1fs' % (got, time.time() - t0))
+    except Exception as err:
+        log('we cache warm failed:', err)
+
+
+def _we_preview_path(d, prev):
+    '''找壁纸目录里的预览图: project.json 里写了的优先, 否则挑 preview*.*'''
+    p = os.path.join(d, prev) if prev else ''
+    if not (p and os.path.isfile(p)) and os.path.isdir(d):
+        for f in sorted(os.listdir(d)):
+            if f.lower().startswith('preview') and os.path.splitext(f)[1].lower() in MEDIA_EXTS:
+                p = os.path.join(d, f)
+                break
+    return p if (p and os.path.isfile(p)) else ''
+
+
+def we_pkg_shot(d, wid):
+    r'''场景壁纸(scene.pkg)的真素材: 把包里的原图抽出来落成 PNG, 结果缓存在 runtime\wecache
+
+    只解一次。抽不出来就返回 None, 调用方照旧退回预览图。
+    返回 (png路径, {'name','w','h','fmt'})
+    '''
+    if not os.path.isdir(d):
+        return None
+    png = os.path.join(WE_CACHE, wid + '.png')
+    meta = os.path.join(WE_CACHE, wid + '.json')
+    if os.path.isfile(png) and os.path.isfile(meta):
+        try:
+            return png, json.load(open(meta, encoding='utf-8'))
+        except Exception:
+            pass
+    pkg = ''
+    try:
+        for f in sorted(os.listdir(d)):
+            if f.lower().endswith('.pkg'):
+                pkg = os.path.join(d, f)
+                break
+    except Exception:
+        return None
+    if not pkg:
+        return None
+    try:
+        import we_pkg
+    except Exception:
+        return None
+    got = None
+    with _WE_PKG_LOCK:                   # 同一个包别被两个线程同时解
+        if os.path.isfile(png) and os.path.isfile(meta):
+            try:
+                return png, json.load(open(meta, encoding='utf-8'))
+            except Exception:
+                pass
+        try:
+            got = we_pkg.best_background(pkg, want_w=1920)
+        except Exception as err:
+            log('we pkg extract failed:', pkg, err)
+            return None
+    if not got or not got.get('png'):
+        return None
+    try:
+        os.makedirs(WE_CACHE, exist_ok=True)
+        with open(png, 'wb') as fh:
+            fh.write(got['png'])
+        info = {'name': got.get('name'), 'w': got.get('w'), 'h': got.get('h'),
+                'fmt': got.get('fmt'), 'pkg': os.path.basename(pkg)}
+        with open(meta, 'w', encoding='utf-8') as fh:
+            json.dump(info, fh, ensure_ascii=False)
+        log('we pkg shot:', wid, info['name'], info['w'], 'x', info['h'])
+        return png, info
+    except Exception as err:
+        log('we pkg save failed:', err)
+        return None
+
+
 def _we_one(path):
     '''把 WE 的 file 字段解析成能直接当背景用的东西
 
@@ -3719,14 +3805,24 @@ def _we_one(path):
             if e in IMG_EXTS:
                 return out(f, 'image', '文件夹里的图片')
 
+    # 3.5 场景壁纸(scene.pkg): 真素材就压在包里 —— 抽出原图当背景, 比 preview 清楚得多。
+    #     原作动不起来(只有 WE 引擎能放), 所以标 static 提示语, 另外把动图预览一起带上,
+    #     前端会把它列成第二条, 想要"会动的"就点那条。
+    if os.path.isdir(d):
+        pick = we_pkg_shot(d, base['id'])
+        if pick:
+            pw = int((pick[1] or {}).get('w') or 0)
+            ph = int((pick[1] or {}).get('h') or 0)
+            if pw >= 1280:
+                one = out(pick[0], 'image', '场景包原图 %d×%d（静态）' % (pw, ph), live=False)
+                gp = _we_preview_path(d, prev)
+                if gp and os.path.splitext(gp)[1].lower() == '.gif' and gif_frames(gp) > 1:
+                    one['gif'] = gp
+                return one
+
     # 4. 退回预览图 (GIF 是动图的话, 至少真会动)
-    prev_path = os.path.join(d, prev) if prev else ''
-    if not (prev_path and os.path.isfile(prev_path)) and os.path.isdir(d):
-        for f in sorted(os.listdir(d)):
-            if f.lower().startswith('preview') and os.path.splitext(f)[1].lower() in MEDIA_EXTS:
-                prev_path = os.path.join(d, f)
-                break
-    if prev_path and os.path.isfile(prev_path):
+    prev_path = _we_preview_path(d, prev)
+    if prev_path:
         e = os.path.splitext(prev_path)[1].lower()
         live = False
         if e == '.gif':
@@ -3778,10 +3874,23 @@ def we_info():
                 return one
         return None
 
+    def add_alts(one):
+        '''场景壁纸抽出原图后还带着动图预览: 再单独列一条, 想要会动的就点那条'''
+        gp = one.pop('gif', '')
+        if not gp or not os.path.isfile(gp) or os.path.normcase(gp) in seen:
+            return
+        seen.add(os.path.normcase(gp))
+        alt = dict(one)
+        alt.update({'path': gp, 'kind': 'image', 'live': True, 'real': False,
+                    'how': '动图预览（原作是场景壁纸）'})
+        alt['title'] = (one.get('title') or '') + ' · 动图预览'
+        out['items'].append(alt)
+
     cur = collect(gen.get('wallpaperconfig'))
     if cur:
         out['current'] = cur
         seen.add(os.path.normcase(cur['path']))
+        add_alts(cur)
     for r in (gen.get('wallpaperconfigrecent') or []):
         one = collect(r.get('config'), str(r.get('title') or ''))
         if not one:
@@ -3792,6 +3901,7 @@ def we_info():
         seen.add(key)
         one['title'] = str(r.get('title') or one.get('title') or '')
         out['items'].append(one)
+        add_alts(one)
     out['ok'] = True
     return out
 
@@ -4248,6 +4358,7 @@ def main():
     if '--no-tray' not in sys.argv:
         tray_start(port)
     threading.Thread(target=_idle_watchdog, daemon=True).start()
+    threading.Thread(target=we_warm_cache, daemon=True).start()
     if CONFIG.get('frameless', True):
         threading.Thread(target=frameless_watch, daemon=True).start()
     if '--no-window' not in sys.argv:

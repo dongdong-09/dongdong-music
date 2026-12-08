@@ -243,19 +243,74 @@ check('所有玻璃都是磨砂(带虚化, 不再有折射)', glassBoxes.tot > 0
 check('每块玻璃都带颗粒层', glassBoxes.grainy === glassBoxes.tot, JSON.stringify(glassBoxes));
 check('首页方块栏目也吃到这份材质', glassBoxes.blockFrost > 0, JSON.stringify(glassBoxes));
 
-// 2.5 磨砂度可调: 拉高拉低玻璃参数真的跟着变
+// 2.5 磨砂度可调: 拉高拉低玻璃参数真的跟着变, 而且要变够明显(不然等于没做)
 check('设置页有磨砂度滑块', await evaluate("!!document.querySelector('#setFrost')"));
 const frostBefore = await evaluate("(S.look && S.look.frost != null ? S.look.frost : 60)");
+const glassBefore = await evaluate("(S.look && S.look.glass != null ? S.look.glass : 0)");
 const frostVars = JSON.parse(await evaluate(`(() => {
   const st = document.documentElement.style, out = {};
-  applyLook({ frost: 0 });   out.low = [st.getPropertyValue('--glass-blur'), st.getPropertyValue('--frost-grain')];
-  applyLook({ frost: 100 }); out.high = [st.getPropertyValue('--glass-blur'), st.getPropertyValue('--frost-grain')];
+  const grab = () => [st.getPropertyValue('--glass-blur'), st.getPropertyValue('--frost-grain'),
+                      st.getPropertyValue('--frost-sat'), st.getPropertyValue('--frost-veil'), st.getPropertyValue('--frost-glow')];
+  applyLook({ frost: 0, glass: 0 });   out.low = grab();   // 玻璃强度也归零, 否则量到的虚化里混着玻璃那档
+  applyLook({ frost: 100 }); out.high = grab();
   return JSON.stringify(out);
 })()`));
 const blurNum = s => parseFloat(s);
 check('磨砂度拉高 → 虚化更重、颗粒更浓', blurNum(frostVars.high[0]) > blurNum(frostVars.low[0]) && blurNum(frostVars.high[1]) > blurNum(frostVars.low[1]), JSON.stringify(frostVars));
+const blurGap = blurNum(frostVars.high[0]) - blurNum(frostVars.low[0]);
+check('磨砂度 0→100 的虚化跨度够大(≥25px)', blurGap >= 25, `跨度 ${blurGap.toFixed(1)}px`);
+check('磨砂度 100 时颗粒够浓(≥0.25)且饱和/罩色/高光都跟着走',
+  blurNum(frostVars.high[1]) >= 0.25 && blurNum(frostVars.high[2]) >= 190 && blurNum(frostVars.high[3]) >= 0.06 && blurNum(frostVars.high[4]) <= 0.35,
+  `颗粒 ${frostVars.high[1]} 饱和 ${frostVars.high[2]} 罩色 ${frostVars.high[3]} 高光 ${frostVars.high[4]}`);
+check('磨砂度 0 时是干净通透的(几乎不虚化/没颗粒)',
+  blurNum(frostVars.low[0]) <= 2.5 && blurNum(frostVars.low[1]) <= 0.001 && blurNum(frostVars.low[4]) >= 0.9,
+  `虚化 ${frostVars.low[0]} 颗粒 ${frostVars.low[1]} 高光 ${frostVars.low[4]}`);
+const frostDrag = JSON.parse(await evaluate(`(() => {
+  const el = document.querySelector('#setFrost');           // 走滑块本身这条路, 不是直接调 applyLook
+  el.value = 80; el.dispatchEvent(new Event('input', { bubbles: true }));
+  const st = document.documentElement.style;
+  return JSON.stringify({ grain: st.getPropertyValue('--frost-grain'), blur: st.getPropertyValue('--glass-blur'),
+                          readout: (document.querySelector('#frostVal') || {}).textContent, look: (S.look || {}).frost });
+})()`));
+check('直接拖滑块也能改(并且旁边的数值跟着显示)',
+  Math.abs(blurNum(frostDrag.grain) - 0.24) < 0.005 && frostDrag.readout === '80' && Number(frostDrag.look) === 80,
+  JSON.stringify(frostDrag));
 check('磨砂度写进了设置(跟着存)', await evaluate("(async () => { applyLook({ frost: 42 }); await new Promise(r => setTimeout(r, 600)); const c = await api('/api/config'); return +((c.appearance || {}).frost) === 42; })()"));
-await evaluate(`applyLook({ frost: ${frostBefore} })`);
+await evaluate(`applyLook({ frost: ${frostBefore}, glass: ${glassBefore} })`);
+
+// 2.7 场景壁纸(scene.pkg): 要能拿出来包里的原图, 而不是低清预览图
+const wePkg = JSON.parse(await evaluate(`(async () => {
+  const w = await api('/api/wallpaper');
+  const all = [w.current, ...(w.items || [])].filter(Boolean);
+  return JSON.stringify({
+    ok: !!w.ok, total: all.length,
+    scene: all.filter(x => (x.type || '') === 'scene').map(x => ({ title: x.title || '', how: x.how || '', real: !!x.real, path: x.path || '' })),
+    gif: all.filter(x => /动图预览/.test(x.how || '')).length });
+})()`));
+if (!wePkg.ok || !wePkg.scene.length) {
+  check('场景壁纸验收(本机没有 scene 壁纸, 跳过)', true, 'skipped');
+} else {
+  const pngSize = p => {                       // 直接读 PNG 头拿真实分辨率
+    try {
+      const b = fs.readFileSync(p);
+      if (b.slice(1, 4).toString() !== 'PNG') return null;
+      return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
+    } catch { return null; }
+  };
+  const rows = wePkg.scene.map(x => {
+    const dim = /场景包原图/.test(x.how) ? pngSize(x.path) : null;
+    return { ...x, dim, exists: fs.existsSync(x.path) };
+  });
+  const fromPkg = rows.filter(r => /场景包原图/.test(r.how));
+  // 包里只有竖图(例如 829x1240 的胸像)时退回复预览是对的, 所以只要求"能取的都取了"
+  const allReal = fromPkg.length >= 4 && fromPkg.every(r => r.real && r.exists && r.dim && r.dim.w >= 1280);
+  check(`场景壁纸能取到包内原图的都取了(${fromPkg.length}/${rows.length} 张, 且 ≥1280 宽)`, allReal,
+    rows.map(r => `${(r.title || '').slice(0, 14)}:${r.how}:${r.dim ? r.dim.w + 'x' + r.dim.h : 'x'}`).join(' | '));
+  const biggest = rows.reduce((a, r) => (r.dim && r.dim.w > (a || 0) ? r.dim.w : a), 0);
+  check('原图分辨率明显高于预览图(最大 ≥1920)', biggest >= 1920, `最大宽度 ${biggest}`);
+  check('场景壁纸目录里还有动图预览时, 会另列一条', wePkg.gif >= 1 || rows.length === 0, `动图预览条目 ${wePkg.gif} 条`);
+}
+
 
 // 2.6 律动条落差: 喂假频谱进去, 看真实绘制出来的高低差
 const vizSpread = JSON.parse(await evaluate(`(() => {
@@ -343,14 +398,16 @@ check('壁纸背景下律动条照样显示', vizOnWallpaper.lit > 0 && vizOnWal
 check('律动条在默认背景下也显示', vizWall.lit > 0, JSON.stringify(vizWall));
 
 // 4. 律动条颜色能自己调
-await evaluate("applyLook({ bg_kind: 'none', viz_on: true, viz_color: 'custom', viz_c1: '#00ff00', viz_c2: '#00ff00', viz_h: 26, viz_gain: 200, viz_alpha: 100 })");
-await sleep(1100);
-const vizColor = JSON.parse(await evaluate(`(() => {
+// 采样窗口要贴着设置走: 中间等太久的话, 资源热重载会把页面刷新回服务端那份配置, 量到的就不是自己调的颜色了
+const vizColor = JSON.parse(await evaluate(`(async () => {
+  applyLook({ bg_kind: 'none', viz_on: true, viz_color: 'custom', viz_c1: '#00ff00', viz_c2: '#00ff00', viz_h: 26, viz_gain: 200, viz_alpha: 100 });
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
   const cv = document.querySelector('#vizBar'), ctx = cv.getContext('2d');
   const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
   let g = 0, r = 0, b = 0, n = 0;
   for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 40) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
   return JSON.stringify({ n, r: n ? Math.round(r / n) : -1, g: n ? Math.round(g / n) : -1, b: n ? Math.round(b / n) : -1,
+                          mode: (S.look || {}).viz_color,
                           h: +getComputedStyle(document.querySelector('#vizBar')).height.replace('px', '') });
 })()`));
 check('律动条颜色跟着自己调的走', vizColor.n > 0 && vizColor.g > vizColor.r && vizColor.g > vizColor.b, JSON.stringify(vizColor));

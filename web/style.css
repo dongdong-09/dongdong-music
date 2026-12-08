@@ -122,13 +122,15 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
   opacity: var(--frost-glow);
 }
 /* 颗粒层: 由 JS 给每块 .glass 塞一个 <i class="frost">（不用 ::after —— 卡片自己的 ::after
-   要留给扫光那道高光，用伪元素会被抢掉，带 ::after 的卡片就没颗粒了）。浓度 = --frost-grain。 */
+   要留给扫光那道高光，用伪元素会被抢掉，带 ::after 的卡片就没颗粒了）。浓度 = --frost-grain。
+   不用 mix-blend-mode: 卡片底色本身近乎透明, overlay 混出来几乎看不见; 直接按 alpha 压一层中性
+   灰噪点, 在任何背景下都是清清楚楚的砂面。 */
 .glass > .frost {
   position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='f'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='4' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='140' height='140' filter='url(%23f)'/></svg>");
   background-size: 140px 140px;
+  filter: contrast(1.25) brightness(1.06);
   opacity: var(--frost-grain);
-  mix-blend-mode: overlay;
 }
 .lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 

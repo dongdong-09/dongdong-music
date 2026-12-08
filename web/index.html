@@ -236,7 +236,7 @@
           </div>
           <div class="row">
             <label class="field"><input id="setGlass" type="range" min="0" max="100" value="100" class="num wide"> 玻璃强度</label>
-            <label class="field"><input id="setFrost" type="range" min="0" max="100" value="60" class="num wide"> 磨砂度</label>
+            <label class="field"><input id="setFrost" type="range" min="0" max="100" value="60" class="num wide"> 磨砂度 <b id="frostVal" class="num">60</b></label>
             <label class="field"><input id="setWave" type="checkbox" checked> 背景随音乐律动</label>
             <label class="field"><input id="setMotion" type="checkbox" checked> 界面过渡动画</label>
           </div>
@@ -260,7 +260,7 @@
         </div>
         <div class="card glass" id="bgCard">
           <h3>背景</h3>
-          <p class="muted">可以用自己的图片/视频当背景，也可以直接跟着 Wallpaper Engine 的当前壁纸走：视频壁纸播原文件，网页壁纸整页搬进来，动图预览也照播；只有纯场景壁纸（scene.pkg）得靠 Wallpaper Engine 的引擎才真会动，这里会给它加一点缓慢推移。</p>
+          <p class="muted">可以用自己的图片/视频当背景，也可以直接跟着 Wallpaper Engine 的当前壁纸走：视频壁纸播原文件，网页壁纸整页搬进来，动图预览也照播。纯场景壁纸（scene.pkg）会把包里的原图抠出来当背景（比预览图清楚得多，分辨率写在列表里），要是它自带动图预览，列表里会再给一条「动图预览」，想要会动的点那条。</p>
           <div class="row">
             <label class="field"><input type="radio" name="bgkind" value="none"> 默认律动背景</label>
             <label class="field"><input type="radio" name="bgkind" value="image"> 自定义图片 / 视频</label>

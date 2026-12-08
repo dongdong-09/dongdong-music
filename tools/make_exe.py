@@ -137,10 +137,11 @@ def main(argv):
         '--collect-all', 'curl_cffi',        # 带 libcurl-impersonate 的二进制
         '--collect-all', 'pystray',          # 后台挂起用的任务栏托盘(pystray 后端是运行时选的, 静态分析抓不到)
         '--hidden-import', 'pystray._win32',
+        '--hidden-import', 'we_pkg',         # 场景包拆图(we_pkg.py 是在函数里 import 的)
         '--collect-submodules', 'musicdl',
         '--exclude-module', 'tkinter',       # 旧版 Tkinter 界面不打包, 省几十兆
         '--exclude-module', 'matplotlib',
-        '--exclude-module', 'numpy',
+        # numpy 不排除: 拆 scene.pkg 里 8K 的 DXT5 贴图要靠它, 纯 Python 兜底要几分钟
         '--paths', APP_DIR,
         '--distpath', DIST,
         '--workpath', WORK,
