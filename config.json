@@ -1,0 +1,30 @@
+{
+  "save_dir": "下载",
+  "music_sources": [
+    "NeteaseMusicClient",
+    "QQMusicClient",
+    "KugouMusicClient",
+    "KuwoMusicClient",
+    "MiguMusicClient",
+    "QianqianMusicClient"
+  ],
+  "search_size_per_source": 5,
+  "source_subfolder": false,
+  "download_concurrency": 3,
+  "clients_cfg": {
+    "QQMusicClient": {
+      "default_search_cookies": "",
+      "default_download_cookies": ""
+    },
+    "NeteaseMusicClient": {
+      "default_search_cookies": "",
+      "default_download_cookies": ""
+    }
+  },
+  "requests_overrides": {},
+  "clients_threadings": {
+    "NeteaseMusicClient": 5,
+    "QQMusicClient": 5
+  },
+  "suspend_to_tray": true
+}

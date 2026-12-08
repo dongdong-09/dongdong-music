@@ -1,0 +1,8 @@
+# 冬冬音乐的 Python 依赖
+# 装法:  pip install -r requirements.txt       (或者直接双击「首次运行.bat」)
+#
+# 大部分依赖由 musicdl 自己带上(requests / rich / pycryptodome / lxml / mutagen ...),
+# 这里只列程序直接用到、又不属于 musicdl 依赖链的那几个。
+musicdl==2.14.2
+Pillow>=10.0.0
+pystray>=0.19.5        # 后台挂起: 关窗后把图标留在任务栏右下角(托盘)

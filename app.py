@@ -1,0 +1,3634 @@
+# -*- coding: utf-8 -*-
+'''
+MusicDL 现代界面后端 (本地 HTTP 服务)
+    - 搜索: 多音源并发, 结果逐个返回
+    - 试听: 代理转发音频流 (带平台 headers/cookies, 支持 Range 拖动进度)
+    - 下载: 后台任务 + 实时进度 (按落盘文件大小计算)
+    - 本地库: 扫描下载目录, mutagen 读标签/时长/封面
+    - 窗口: 用 Edge/Chrome 的 --app 模式打开无地址栏窗口, 也可以在任意浏览器里访问
+
+依赖: musicdl (pip) + mutagen (随 musicdl 安装) + requests, 均为本机已有。
+'''
+from __future__ import annotations
+
+import io
+import os
+import re
+import sys
+import json
+import time
+import socket
+import shutil
+import ctypes
+import hashlib
+import random
+import threading
+import subprocess
+import traceback
+import webbrowser
+import mimetypes
+from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse, parse_qs, unquote, quote
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+def _dir_writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, '.w_test')
+        with open(probe, 'w', encoding='utf-8') as fp:
+            fp.write('1')
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+FROZEN = bool(getattr(sys, 'frozen', False))
+if FROZEN:
+    # 打包成 exe: __file__ 指向临时解包目录, 可写数据(日志/歌单/下载)要挨着 exe 放;
+    # exe 被放在只读位置(比如压缩包里直接双击)时退到 %LOCALAPPDATA%
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    if not _dir_writable(APP_DIR):
+        APP_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), '冬冬音乐')
+        os.makedirs(APP_DIR, exist_ok=True)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BUNDLE_DIR = getattr(sys, '_MEIPASS', APP_DIR)     # exe 版打进包里的静态资源
+WEB_DIR = os.path.join(APP_DIR, 'web')
+if not os.path.isdir(WEB_DIR):
+    WEB_DIR = os.path.join(BUNDLE_DIR, 'web')
+ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
+if not os.path.exists(ICON_PATH):
+    ICON_PATH = os.path.join(BUNDLE_DIR, 'icon.ico')
+RUNTIME_DIR = os.path.join(APP_DIR, 'runtime')
+CONFIG_PATH = os.path.join(APP_DIR, 'config.json')
+DEFAULT_DOWNLOAD_DIR = os.path.join(APP_DIR, '下载')
+SEARCH_CACHE_DIR = os.path.join(APP_DIR, 'cache', 'search')
+LOG_PATH = os.path.join(RUNTIME_DIR, 'app.log')
+
+
+def resolve_save_dir(raw):
+    """下载目录: 支持相对路径(跟着程序目录走), 写死了别人机器上没有的路径就回退到 程序目录\\下载"""
+    p = str(raw or '').strip() or '下载'
+    if not os.path.isabs(p):
+        return os.path.join(APP_DIR, p)
+    # 绝对路径: 目录在、或者它的父目录在(还没建)就认; 否则说明这份配置是从别的机器搬过来的
+    if os.path.isdir(p) or os.path.isdir(os.path.dirname(p)):
+        return p
+    log(f'config.json 里的下载目录在本机不存在({p}), 改用 {DEFAULT_DOWNLOAD_DIR}')
+    return DEFAULT_DOWNLOAD_DIR
+
+HOST = '127.0.0.1'
+PORT = 8765
+IDLE_SHUTDOWN_SECONDS = 1800
+
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+os.makedirs(DEFAULT_DOWNLOAD_DIR, exist_ok=True)
+
+
+# ---------------------------------------------------------------- 日志 / 输出
+class _Log:
+    MAX = 2 * 1024 * 1024          # 超过 2MB 轮转一次, 只留一份 .1
+
+    def __init__(self, path):
+        self.path = path
+        self._n = 0
+        self._rotate(init=True)
+        self.fp = open(path, 'a', encoding='utf-8', buffering=1)
+
+    def _rotate(self, init=False):
+        try:
+            if os.path.exists(self.path) and os.path.getsize(self.path) > self.MAX:
+                os.replace(self.path, self.path + '.1')      # 覆盖上一份, 磁盘占用封顶 ~4MB
+        except Exception:
+            pass
+
+    def write(self, text):
+        data = text if isinstance(text, str) else str(text)
+        try:
+            self.fp.write(data)
+        except Exception:
+            pass
+        self._n += 1
+        if self._n % 200 == 0:                                # 每 200 行看一次文件大小
+            try:
+                if self.fp.tell() > self.MAX:
+                    self.fp.close()
+                    self._rotate()
+                    self.fp = open(self.path, 'a', encoding='utf-8', buffering=1)
+            except Exception:
+                pass
+        return len(data or '')
+
+    def flush(self):
+        try:
+            self.fp.flush()
+        except Exception:
+            pass
+
+    def truncate(self):
+        '''清空日志文件(自己的句柄开着, 只能截断不能删/换名)'''
+        try:
+            self.fp.flush()
+            self.fp.close()
+            with open(self.path, 'w', encoding='utf-8'):
+                pass
+            self.fp = open(self.path, 'a', encoding='utf-8', buffering=1)
+            self._n = 0
+            return True
+        except Exception:
+            try:
+                self.fp = open(self.path, 'a', encoding='utf-8', buffering=1)
+            except Exception:
+                pass
+            return False
+
+    def isatty(self):
+        return False
+
+
+LOG = _Log(LOG_PATH)
+if sys.stdout is None:
+    sys.stdout = LOG
+if sys.stderr is None:
+    sys.stderr = LOG
+
+
+def log(*args):
+    line = ' '.join(str(a) for a in args)
+    LOG.write(f'[{time.strftime("%H:%M:%S")}] {line}\n')
+
+
+# ---------------------------------------------------------------- 图片代理
+IMG_MAX = 640                        # 列表/播放条/全屏封面都够用的最长边
+IMG_CACHE_BYTES = 48 * 1024 * 1024   # 图片内存缓存预算, 超了按插入顺序淘汰
+
+
+def _shrink_image(data, ctype):
+    '''封面缩到 640px 再发(动辄 3MB 的原图 → 几十 KB), 列表滚动和内存都省;
+    没装 Pillow / 缩不动 / 本来就是小图, 就原样返回, 不影响功能'''
+    try:
+        import io as _io
+        from PIL import Image
+        im = Image.open(_io.BytesIO(data))
+        if max(im.size) <= IMG_MAX:
+            return data, ctype
+        im.thumbnail((IMG_MAX, IMG_MAX), Image.LANCZOS)
+        buf = _io.BytesIO()
+        if im.mode in ('RGBA', 'LA', 'P'):
+            im.convert('RGBA').save(buf, 'PNG', optimize=True)
+            return buf.getvalue(), 'image/png'
+        im.convert('RGB').save(buf, 'JPEG', quality=84, optimize=True, progressive=True)
+        return buf.getvalue(), 'image/jpeg'
+    except Exception:
+        return data, ctype
+
+
+def _img_put(key, data, ctype):
+    with ST.lock:
+        old = ST.img_cache.pop(key, None)
+        if old:
+            ST.img_bytes -= old[2]
+        ST.img_cache[key] = (data, ctype, len(data))
+        ST.img_bytes += len(data)
+        while ST.img_bytes > IMG_CACHE_BYTES and len(ST.img_cache) > 1:
+            k0 = next(iter(ST.img_cache))
+            ST.img_bytes -= ST.img_cache.pop(k0)[2]
+
+
+# 封面落盘缓存: 内存缓存一重启就没了, 落到 runtime/imgcache 后下次开列表直接读盘
+IMG_DISK_DIR = os.path.join(RUNTIME_DIR, 'imgcache')
+IMG_DISK_MAX = 120 * 1024 * 1024     # 目录上限 120MB, 超了按最旧的删
+_disk_state = {'scanned': False, 'bytes': 0}
+
+
+def _img_ext(ctype):
+    c = (ctype or '').lower()
+    if 'png' in c:
+        return '.png'
+    if 'webp' in c:
+        return '.webp'
+    if 'gif' in c:
+        return '.gif'
+    return '.jpg'
+
+
+def _img_path(key):
+    h = hashlib.sha1(key.encode('utf-8', 'ignore')).hexdigest()
+    return os.path.join(IMG_DISK_DIR, h[:2], h[2:])
+
+
+def _disk_get(key):
+    p = _img_path(key)
+    try:
+        st = os.stat(p)
+        ctype = 'image/png' if p.endswith('.png') else 'image/webp' if p.endswith('.webp') else 'image/jpeg'
+        with open(p, 'rb') as f:
+            return f.read(), ctype
+    except Exception:
+        for ext in ('.jpg', '.png', '.webp', '.gif'):
+            try:
+                with open(p + ext, 'rb') as f:
+                    data = f.read()
+                ctype = {'.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif'}.get(ext, 'image/jpeg')
+                return data, ctype
+            except Exception:
+                continue
+    return None
+
+
+def _disk_put(key, data, ctype):
+    try:
+        os.makedirs(IMG_DISK_DIR, exist_ok=True)
+        p = _img_path(key) + _img_ext(ctype)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'wb') as f:
+            f.write(data)
+        _disk_state['bytes'] += len(data)
+        _prune_img_disk()
+    except Exception:
+        pass
+
+
+def _prune_img_disk():
+    '''超过上限就按 mtime 从最旧的删起(每 64 次写入才扫一次目录, 不拖慢请求)'''
+    _disk_state['scanned'] = True
+    _prune_img_disk.n += 1
+    if _prune_img_disk.n % 64:
+        return
+    try:
+        files = []
+        total = 0
+        for root, _dirs, names in os.walk(IMG_DISK_DIR):
+            for n in names:
+                fp = os.path.join(root, n)
+                try:
+                    st = os.stat(fp)
+                except Exception:
+                    continue
+                files.append((st.st_mtime, st.st_size, fp))
+                total += st.st_size
+        _disk_state['bytes'] = total
+        if total <= IMG_DISK_MAX:
+            return
+        files.sort()
+        for _mt, size, fp in files:
+            if total <= IMG_DISK_MAX * 0.8:
+                break
+            with suppress(Exception):
+                os.remove(fp)
+                total -= size
+        _disk_state['bytes'] = total
+    except Exception:
+        pass
+
+
+_prune_img_disk.n = 0
+
+
+def img_cached(key, fetch):
+    '''统一取图: 内存 → 磁盘 → 网络(顺带写回内存和磁盘)'''
+    with ST.lock:
+        hit = ST.img_cache.get(key)
+    if hit:
+        return hit[0], hit[1]
+    disk = _disk_get(key)
+    if disk:
+        _img_put(key, disk[0], disk[1])
+        return disk
+    got = fetch()
+    if not got:
+        return None
+    data, ctype = got
+    _img_put(key, data, ctype)
+    _disk_put(key, data, ctype)
+    return data, ctype
+
+
+# ---------------------------------------------------------------- 音乐库依赖
+LOSSLESS_EXTS = {'flac', 'wav', 'alac', 'ape', 'wv', 'tta', 'dsf', 'dff'}
+AUDIO_EXTS = {'.mp3', '.flac', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.wma', '.ape', '.wv', '.tta', '.dsf', '.dff', '.mp4', '.webm'}
+MIME_BY_EXT = {'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav', 'm4a': 'audio/mp4', 'aac': 'audio/aac',
+               'ogg': 'audio/ogg', 'oga': 'audio/ogg', 'opus': 'audio/opus', 'wma': 'audio/x-ms-wma', 'ape': 'audio/x-ape',
+               'wv': 'audio/x-wavpack', 'tta': 'audio/x-tta', 'dsf': 'audio/dsf', 'dff': 'audio/dff', 'mp4': 'audio/mp4', 'webm': 'audio/webm'}
+
+SOURCE_LABELS = {
+    'NeteaseMusicClient': '网易云音乐', 'QQMusicClient': 'QQ音乐', 'KugouMusicClient': '酷狗音乐',
+    'KuwoMusicClient': '酷我音乐', 'MiguMusicClient': '咪咕音乐', 'QianqianMusicClient': '千千音乐',
+    'BilibiliMusicClient': 'B站音频', 'SodaMusicClient': '汽水音乐', 'MyFreeMP3MusicClient': 'MyFreeMP3',
+    'GequbaoMusicClient': '歌曲宝', 'YinyuedaoMusicClient': '音乐岛', 'BuguyyMusicClient': '布谷音乐',
+    'GDStudioMusicClient': 'GD音乐台', 'JBSouMusicClient': '煎饼搜', 'TuneHubMusicClient': 'TuneHub',
+    'XiaoBaiMusicClient': '小白音乐', 'MP3JuiceMusicClient': 'MP3Juice', 'MituMusicClient': '米兔音乐',
+    'FiveSongMusicClient': '五曲', 'MGMGMP3MusicClient': 'MGMP3', 'LeedodoMusicClient': 'Leedodo',
+    'XimalayaMusicClient': '喜马拉雅', 'LizhiMusicClient': '荔枝FM', 'QingtingMusicClient': '蜻蜓FM',
+    'LRTSMusicClient': '懒人听书', 'ITunesMusicClient': '苹果播客', 'AppleMusicClient': 'Apple Music',
+    'SpotifyMusicClient': 'Spotify', 'YouTubeMusicClient': 'YouTube Music', 'SoundCloudMusicClient': 'SoundCloud',
+    'DeezerMusicClient': 'Deezer', 'QobuzMusicClient': 'Qobuz', 'TIDALMusicClient': 'TIDAL',
+    'JamendoMusicClient': 'Jamendo', 'AudiusMusicClient': 'Audius', 'CCMixterMusicClient': 'ccMixter',
+}
+COMMON_SOURCES = ['NeteaseMusicClient', 'QQMusicClient', 'KugouMusicClient', 'KuwoMusicClient', 'MiguMusicClient', 'QianqianMusicClient']
+AGGREGATE_SOURCES = ['GDStudioMusicClient', 'JBSouMusicClient', 'TuneHubMusicClient', 'XiaoBaiMusicClient', 'MyFreeMP3MusicClient', 'MP3JuiceMusicClient', 'MituMusicClient', 'FiveSongMusicClient']
+RADIO_SOURCES = ['XimalayaMusicClient', 'LizhiMusicClient', 'QingtingMusicClient', 'LRTSMusicClient', 'ITunesMusicClient']
+GLOBAL_SOURCES = ['AppleMusicClient', 'SpotifyMusicClient', 'YouTubeMusicClient', 'SoundCloudMusicClient', 'DeezerMusicClient', 'QobuzMusicClient', 'TIDALMusicClient']
+
+# 推荐页: 主题卡片 (每个主题 = 3 条关键词, 分给不同音源并发搜)
+RECO_TOPICS = [
+    {'id': 'hot-cn', 'title': '华语热歌', 'sub': '平台热播 · 打开就响', 'emoji': '🔥', 'hue': 268,
+     'pl': '华语热歌', 'kws': ['热门华语歌曲', '抖音热歌', '华语流行 热歌']},
+    {'id': 'new-song', 'title': '新歌首发', 'sub': '最近上新', 'emoji': '✨', 'hue': 296,
+     'pl': '新歌 首发', 'kws': ['新歌榜', '新歌首发', '最新歌曲']},
+    {'id': 'guofeng', 'title': '古风国风', 'sub': '戏腔与国乐', 'emoji': '🏮', 'hue': 8,
+     'pl': '古风', 'kws': ['古风歌曲', '国风 戏腔', '古风 女声']},
+    {'id': 'cantonese', 'title': '粤语经典', 'sub': '黄金年代', 'emoji': '🌙', 'hue': 232,
+     'pl': '粤语经典', 'kws': ['粤语经典老歌', '粤语 经典金曲', '香港 经典歌曲']},
+    {'id': 'rock', 'title': '摇滚现场', 'sub': '失真与鼓点', 'emoji': '🎸', 'hue': 340,
+     'pl': '摇滚', 'kws': ['摇滚经典', '华语摇滚', '摇滚 现场版']},
+    {'id': 'folk', 'title': '民谣慢歌', 'sub': '木吉他与故事', 'emoji': '🪕', 'hue': 34,
+     'pl': '民谣', 'kws': ['民谣歌曲', '民谣 吉他', '城市民谣']},
+    {'id': 'rap', 'title': '说唱嘻哈', 'sub': 'Flow 与押韵', 'emoji': '🎤', 'hue': 282,
+     'pl': '说唱', 'kws': ['说唱歌曲', '华语说唱', '嘻哈 热门']},
+    {'id': 'elec', 'title': '电子律动', 'sub': '合成器与低频', 'emoji': '🎛️', 'hue': 190,
+     'pl': '电子音乐', 'kws': ['电子音乐', 'EDM 热门', '电音 舞曲']},
+    {'id': 'jazz', 'title': '爵士小酌', 'sub': '慵懒深夜', 'emoji': '🍷', 'hue': 18,
+     'pl': '爵士', 'kws': ['爵士乐 经典', '爵士 女声', 'Jazz 轻音乐']},
+    {'id': 'piano', 'title': '钢琴纯音', 'sub': '专注与陪伴', 'emoji': '🎹', 'hue': 206,
+     'pl': '钢琴 纯音乐', 'kws': ['钢琴曲 轻音乐', '钢琴 纯音乐', '治愈 钢琴曲']},
+    {'id': 'anime', 'title': '动漫游戏', 'sub': 'OP / BGM', 'emoji': '🎮', 'hue': 318,
+     'pl': '动漫 OP', 'kws': ['动漫 OP', '游戏 BGM', 'ACG 热门']},
+    {'id': 'global', 'title': '欧美精选', 'sub': 'Billboard 风', 'emoji': '🌍', 'hue': 158,
+     'pl': '欧美流行', 'kws': ['欧美 热门歌曲', 'billboard 热歌', '英文 流行歌曲']},
+]
+
+# 推荐页: 官方榜单
+RECO_CHARTS = [
+    {'id': 'nc-19723756', 'title': '飙升榜', 'sub': '网易云 · 实时', 'emoji': '📈',
+     'source': 'NeteaseMusicClient', 'url': 'https://music.163.com/#/playlist?id=19723756'},
+    {'id': 'nc-3778678', 'title': '热歌榜', 'sub': '网易云 · 每日', 'emoji': '🔥',
+     'source': 'NeteaseMusicClient', 'url': 'https://music.163.com/#/playlist?id=3778678'},
+    {'id': 'nc-3779629', 'title': '新歌榜', 'sub': '网易云 · 每日', 'emoji': '🆕',
+     'source': 'NeteaseMusicClient', 'url': 'https://music.163.com/#/playlist?id=3779629'},
+    {'id': 'nc-2884035', 'title': '原创榜', 'sub': '网易云 · 每周', 'emoji': '🎼',
+     'source': 'NeteaseMusicClient', 'url': 'https://music.163.com/#/playlist?id=2884035'},
+    {'id': 'qq-26', 'title': '热歌榜', 'sub': 'QQ音乐', 'emoji': '🎧',
+     'source': 'QQMusicClient', 'url': 'https://y.qq.com/n/ryqq/playlist/26'},
+    {'id': 'kw-tv', 'title': '影视金曲', 'sub': '酷我 · 歌单', 'emoji': '🎬',
+     'source': 'KuwoMusicClient', 'url': 'https://www.kuwo.cn/playlist_detail/2793456985'},
+]
+
+# 榜单/歌单逐首解析下载地址，先收前 N 首
+PLAYLIST_LIMIT = 50
+TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
+
+# ---------------------------------------------------------------- 应用信息
+APP_NAME = '冬冬音乐'
+APP_VERSION = '1.2.0'
+APP_AUTHOR = '大冬冬红色帝国'
+APP_BUILD = '2026-12-08'
+APP_UPSTREAM = 'https://github.com/CharlesPikachu/musicdl'
+APP_LICENSES = [
+    {'name': 'musicdl', 'version': '2.14.2', 'license': 'PolyForm Noncommercial 1.0.0',
+     'url': 'https://github.com/CharlesPikachu/musicdl',
+     'note': '多音源音乐搜索/下载库，本播放器的搜索与下载能力全部来自它（仅限非商业用途）'},
+    {'name': 'Python', 'version': '3.15.2', 'license': 'PSF License 2.0',
+     'url': 'https://www.python.org/', 'note': '运行时（后台服务就靠它）'},
+    {'name': 'requests', 'version': '', 'license': 'Apache-2.0',
+     'url': 'https://github.com/psf/requests', 'note': 'HTTP 请求与封面/音频代理'},
+    {'name': 'mutagen', 'version': '', 'license': 'GPL-2.0-or-later',
+     'url': 'https://github.com/quodlibet/mutagen', 'note': '读取本地音乐标签、内嵌封面与歌词'},
+    {'name': 'rich / F2 / tqdm', 'version': '', 'license': 'MIT',
+     'url': 'https://github.com/Textualize/rich', 'note': 'musicdl 的终端进度与下载依赖'},
+    {'name': 'Microsoft Edge', 'version': '', 'license': 'Microsoft 软件许可条款',
+     'url': 'https://www.microsoft.com/edge',
+     'note': '本播放器的窗口外壳（--app 模式），只用来渲染本地页面，不属于开源组件'},
+]
+
+
+def load_config():
+    cfg = {
+        'save_dir': DEFAULT_DOWNLOAD_DIR,
+        'music_sources': list(COMMON_SOURCES),
+        'search_size_per_source': 5,
+        'source_subfolder': False,
+        'download_concurrency': 3,
+        'clients_cfg': {},
+        'requests_overrides': {},
+        'clients_threadings': {},
+        'suspend_to_tray': True,          # 关窗后进程继续挂在任务栏托盘里, 不自动退出
+    }
+    bom = False
+    try:
+        raw = open(CONFIG_PATH, 'rb').read()
+        bom = raw[:3] == b'\xef\xbb\xbf'          # 记事本/PowerShell 存的 UTF-8 会带 BOM, json 解析不了
+        data = json.loads(raw.decode('utf-8-sig'))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if k in ('clients_cfg', 'requests_overrides', 'clients_threadings') and isinstance(v, dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
+    except FileNotFoundError:
+        save_config(cfg)
+    except Exception as err:
+        log('config load failed:', err)
+    if not cfg.get('save_dir'):
+        cfg['save_dir'] = DEFAULT_DOWNLOAD_DIR
+    cfg['save_dir'] = resolve_save_dir(cfg.get('save_dir'))
+    if bom:
+        save_config(cfg)
+        log('config.json 带 BOM, 已按 utf-8-sig 读出来并重写成干净版本')
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_PATH, 'w', encoding='utf-8') as fp:
+            json.dump(cfg, fp, ensure_ascii=False, indent=2)
+    except Exception as err:
+        log('config save failed:', err)
+
+
+CONFIG = load_config()
+STATE_PATH = os.path.join(RUNTIME_DIR, 'state.json')
+
+
+# ---------------------------------------------------------------- 口味历史
+def _load_state():
+    try:
+        with open(STATE_PATH, 'r', encoding='utf-8-sig') as fp:
+            data = json.load(fp)
+        if isinstance(data, dict):
+            return {'keywords': list(data.get('keywords') or [])[:60],
+                    'artists': dict(data.get('artists') or {}),
+                    'played': list(data.get('played') or [])[:200],
+                    'topic_playlists': dict(data.get('topic_playlists') or {})}
+    except Exception:
+        pass
+    return {'keywords': [], 'artists': {}, 'played': [], 'topic_playlists': {}}
+
+
+_state_dirty = [0.0]
+
+
+def save_state(force=False):
+    now = time.time()
+    if not force and now - _state_dirty[0] < 5:
+        return
+    _state_dirty[0] = now
+    try:
+        with ST.lock:
+            snap = json.loads(json.dumps(ST.history))
+        snap['artists'] = {k: v for k, v in sorted(snap['artists'].items(), key=lambda kv: -kv[1])[:80]}
+        tmp = STATE_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fp:
+            json.dump(snap, fp, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE_PATH)
+    except Exception as err:
+        log('save_state failed:', err)
+
+
+def note_keyword(kw):
+    kw = (kw or '').strip()
+    if not kw:
+        return
+    with ST.lock:
+        lst = ST.history['keywords']
+        if kw in lst:
+            lst.remove(kw)
+        lst.insert(0, kw)
+        del lst[60:]
+    save_state()
+
+
+def note_play(name, artist):
+    with ST.lock:
+        p = ST.history['played']
+        p.insert(0, {'name': name or '', 'artist': artist or '', 't': time.time()})
+        del p[200:]
+        for a in re.split(r'[、,;&/]|\sfeat\.?\s|\sft\.?\s', artist or ''):
+            a = a.strip().strip('.。·、,，;；:：-—_ ')
+            if a and 1 < len(a) <= 24:
+                ST.history['artists'][a] = int(ST.history['artists'].get(a, 0)) + 1
+    save_state()
+
+
+# ---------------------------------------------------------------- 运行时状态
+class Store:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.sessions = {}          # sid -> SongInfo
+        self.clients = {}           # source -> BaseMusicClient
+        self.size_used = {}         # source -> search_size_per_source
+        self.jobs = {}              # jid -> search job
+        self.tasks = {}             # tid -> download task
+        self.lib_items = []         # local library
+        self.lib_scan_at = 0
+        self.lib_by_id = {}         # lib id -> item
+        self.items = {}             # sid -> 前端列表项 (含 pending)
+        self.pending = {}           # sid -> 还没解析下载地址的条目
+        self.img_cache = {}         # url -> (bytes, ctype, nbytes)
+        self.img_bytes = 0          # 图片内存缓存占用, 超过预算就按插入顺序淘汰
+        self.wanted = []            # 前端可视区点过名的 sid, 后台补齐时优先处理
+        self.lyric_extra = {}       # sid -> 后台补来的歌词
+        self.lyric_busy = set()     # 正在补歌词的 sid
+        self.resolving = set()      # 正在解析下载地址的 sid (防同一条被重复解析)
+        self.stream_sem = threading.Semaphore(3)
+        self.history = {'keywords': [], 'artists': {}, 'played': []}
+
+
+ST = Store()
+ST.history = _load_state()
+_seq = [0]
+
+
+def nextid(prefix):
+    with ST.lock:
+        _seq[0] += 1
+        return f'{prefix}{_seq[0]}'
+
+
+# ---------------------------------------------------------------- musicdl 接入
+musicdl_mod = None
+MusicClientBuilder = None
+MUSICDL_VERSION = '?'
+IMPORT_ERROR = ''
+
+
+def import_musicdl():
+    global musicdl_mod, MusicClientBuilder, MUSICDL_VERSION, IMPORT_ERROR
+    try:
+        from musicdl import musicdl as mod
+        from musicdl.modules import MusicClientBuilder as builder
+        from musicdl import __version__ as ver
+        musicdl_mod, MusicClientBuilder, MUSICDL_VERSION = mod, builder, ver
+    except Exception as err:
+        IMPORT_ERROR = str(err)
+        log('musicdl import failed:', err)
+
+
+def all_sources():
+    if MusicClientBuilder is None:
+        return []
+    try:
+        return list(MusicClientBuilder.REGISTERED_MODULES.keys())
+    except Exception:
+        return []
+
+
+def source_catalog():
+    known = all_sources()
+    groups = [('常用国内', COMMON_SOURCES), ('聚合源', AGGREGATE_SOURCES), ('电台播客', RADIO_SOURCES), ('海外源', GLOBAL_SOURCES)]
+    seen, out = set(), []
+    for gname, names in groups:
+        for n in names:
+            if n in known and n not in seen:
+                seen.add(n)
+                out.append({'id': n, 'label': SOURCE_LABELS.get(n, n), 'group': gname})
+    for n in known:
+        if n not in seen:
+            out.append({'id': n, 'label': SOURCE_LABELS.get(n, n), 'group': '其他'})
+    return out
+
+
+def build_client(source, size=None):
+    """现造一个音源客户端（不放进缓存，给需要临时打补丁的场景用）。"""
+    size = int(size or CONFIG.get('search_size_per_source', 5))
+    # 注意: 这里的每个键都会作为 kwargs 传给 BaseMusicClient, 多一个都会 TypeError
+    per = {'work_dir': SEARCH_CACHE_DIR, 'search_size_per_source': size, 'disable_print': True}
+    extra = (CONFIG.get('clients_cfg') or {}).get(source)
+    if isinstance(extra, dict):
+        per.update({k: v for k, v in extra.items() if k not in ('clients_threadings',)})
+    threadings = dict(CONFIG.get('clients_threadings') or {})
+    if isinstance(extra, dict) and isinstance(extra.get('clients_threadings'), int):
+        threadings[source] = extra['clients_threadings']
+    mc = musicdl_mod.MusicClient(
+        music_sources=[source],
+        init_music_clients_cfg={source: per},
+        clients_threadings=threadings,
+        requests_overrides=CONFIG.get('requests_overrides') or {},
+    )
+    return mc.music_clients.get(source)
+
+
+def get_client(source, size=None):
+    with ST.lock:
+        client = ST.clients.get(source)
+        if client is not None and (size is None or ST.size_used.get(source) == size):
+            return client
+    size = int(size or CONFIG.get('search_size_per_source', 5))
+    client = build_client(source, size)
+    with ST.lock:
+        ST.clients[source] = client
+        ST.size_used[source] = size
+    return client
+
+
+def human_size(n):
+    try:
+        n = float(n or 0)
+    except Exception:
+        return ''
+    if n <= 0:
+        return ''
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f'{n:.2f} {unit}' if unit != 'B' else f'{int(n)} B'
+        n /= 1024
+    return ''
+
+
+def is_downloadable(song):
+    try:
+        if getattr(song, 'episodes', None):
+            return True
+        ext = (getattr(song, 'ext', '') or '').lstrip('.').lower()
+        if ext and ext not in {e.lstrip('.') for e in AUDIO_EXTS}:
+            return False
+        return bool(song.with_valid_download_url)
+    except Exception:
+        return False
+
+
+def clean_text(v):
+    '''musicdl 有些音源缺字段会给字符串 'NULL' / 'None', 统一清掉'''
+    if v is None:
+        return ''
+    s = str(v).strip()
+    return '' if s.upper() in ('NULL', 'NONE', 'NAN', 'UNDEFINED') else s
+
+
+def song_to_item(song, source, sid=None):
+    sid = sid or nextid('s')
+    with ST.lock:
+        ST.sessions[sid] = song
+        ST.pending.pop(sid, None)
+    ext = (getattr(song, 'ext', '') or '').lstrip('.').lower()
+    url = getattr(song, 'download_url', None)
+    dur = clean_text(getattr(song, 'duration', ''))
+    if not dur and getattr(song, 'duration_s', None):
+        dur = f'{int(song.duration_s) // 60}:{int(song.duration_s) % 60:02d}'
+    item = {
+        'sid': sid,
+        'name': clean_text(getattr(song, 'song_name', '')),
+        'singer': clean_text(getattr(song, 'singers', '')),
+        'album': clean_text(getattr(song, 'album', '')),
+        'ext': ext,
+        'size': getattr(song, 'file_size', '') or human_size(getattr(song, 'file_size_bytes', 0)),
+        'sizeBytes': int(getattr(song, 'file_size_bytes', 0) or 0),
+        'duration': dur,
+        'durationS': int(getattr(song, 'duration_s', 0) or 0),
+        'source': source,
+        'sourceLabel': SOURCE_LABELS.get(source, source),
+        'lossless': ext in LOSSLESS_EXTS,
+        'ok': is_downloadable(song),
+        'stream': isinstance(url, str) and url.lower().startswith('http'),
+        'hasLyric': bool(getattr(song, 'lyric', None)),
+        'hasCover': bool(getattr(song, 'cover_url', None)),
+    }
+    item['coverUrl'] = f'/api/cover?sid={sid}' if item['hasCover'] else ''
+    with ST.lock:
+        if not item['stream'] and sid not in ST.pending:
+            # 搜索直接拿到的结果既没直链、也没有可解析的元数据 -> 别再挂着「解析中」
+            item['unavailable'] = True
+        old = ST.items.get(sid)
+        if old is None:
+            ST.items[sid] = item
+        else:
+            # 榜单里这一行已经摆出去了(还是 pending), 原地升级成解析好的,
+            # 保持同一个 dict 引用, 结果列表不用重排也不会闪
+            cover = old.get('coverUrl') or ''
+            old.update(item)
+            if not old.get('coverUrl'):
+                old['coverUrl'] = cover
+            old.pop('pending', None)
+            old.pop('unavailable', None)
+            item = old
+    return item
+
+
+# ---------------------------------------------------------------- 搜索
+def start_search(keyword, sources, size):
+    jid = nextid('j')
+    job = {'jid': jid, 'keyword': keyword, 'done': False, 'results': [], 'progress': {}, 'error': '', 'started': time.time()}
+    with ST.lock:
+        ST.jobs[jid] = job
+        if len(ST.jobs) > 30:
+            for k in sorted(ST.jobs, key=lambda k: ST.jobs[k]['started'])[:-20]:
+                ST.jobs.pop(k, None)
+    sources = [s for s in sources if s in all_sources()] or list(COMMON_SOURCES)
+    for src in sources:
+        job['progress'][src] = 'running'
+    for src in sources:
+        threading.Thread(target=_search_one, args=(job, src, keyword, size), daemon=True).start()
+    threading.Thread(target=_search_watchdog, args=(job,), daemon=True).start()
+    log(f'search {keyword!r} sources={len(sources)} size={size}')
+    return jid
+
+
+def _search_one(job, source, keyword, size):
+    try:
+        items = _raw_search(source, keyword, size)
+        added = 0
+        with ST.lock:
+            index = job.setdefault('index', {})
+            for song in items:
+                item = song_to_item(song, source)
+                if merge_unique(job['results'], index, item):
+                    added += 1
+        job['progress'][source] = 'ok' if added else 'empty'
+        log(f'  {source}: {len(items)} results, {added} new')
+    except Exception as err:
+        job['progress'][source] = f'error {err}'
+        log(f'  {source} failed: {err}')
+
+
+def _search_watchdog(job):
+    while True:
+        time.sleep(0.4)
+        with ST.lock:
+            states = list(job['progress'].values())
+        if all(s != 'running' for s in states):
+            job['done'] = True
+            log(f'search done: {len(job["results"])} items')
+            return
+
+
+# ---------------------------------------------------------------- 下载
+def prepare_target(song, source):
+    base = CONFIG.get('save_dir') or DEFAULT_DOWNLOAD_DIR
+    if CONFIG.get('source_subfolder'):
+        base = os.path.join(base, SOURCE_LABELS.get(source, source))
+    os.makedirs(base, exist_ok=True)
+    song.work_dir = base
+    song._save_path = None
+    try:
+        return song.save_path
+    except Exception:
+        return os.path.join(base, f'{getattr(song, "song_name", "track")}.{getattr(song, "ext", "mp3")}')
+
+
+def start_download(sids):
+    out = []
+    for sid in sids:
+        with ST.lock:
+            song = ST.sessions.get(sid)
+            item = dict(ST.items.get(sid) or {})
+            pending = sid in ST.pending
+        if song is None and not pending:
+            continue
+        source = (getattr(song, 'source', '') if song else item.get('source', '')) or ''
+        tid = nextid('t')
+        task = {'tid': tid, 'sid': sid,
+                'name': (getattr(song, 'song_name', '') if song else item.get('name', '')) or '',
+                'singer': (getattr(song, 'singers', '') if song else item.get('singer', '')) or '',
+                'source': source, 'sourceLabel': SOURCE_LABELS.get(source, item.get('sourceLabel', '')),
+                'state': 'queued', 'pct': 0, 'got': 0,
+                'total': int(getattr(song, 'file_size_bytes', 0) or 0) if song else 0,
+                'speed': 0, 'path': '', 'error': '', 'created': time.time(), 'finished': 0}
+        with ST.lock:
+            ST.tasks[tid] = task
+        out.append(tid)
+        threading.Thread(target=_download_worker, args=(task, song), daemon=True).start()
+    return out
+
+
+DL_SEM = threading.Semaphore(int(CONFIG.get('download_concurrency') or 3))
+
+
+def _with_timeout(fn, budget):
+    '''跑一个带硬预算的调用: 超时就返回 None, 干活的线程放它自己在后台结束, 不拖住调用方'''
+    box = {}
+
+    def run():
+        try:
+            box['v'] = fn()
+        except Exception as err:
+            box['e'] = err
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(max(0.5, budget))
+    if th.is_alive():
+        log(f'  slow parse timeout after {budget}s, 当作没有直链')
+        return None
+    if 'e' in box:
+        log(f'  slow parse failed: {box["e"]}')
+    return box.get('v')
+
+
+def _await_resolved(sid, budget=40):
+    '''别的地方(点播/后台补齐)正在解析这条时, 这里等它出结果, 别急着判死刑'''
+    end = time.time() + budget
+    while time.time() < end:
+        with ST.lock:
+            it = dict(ST.items.get(sid) or {})
+            sess = ST.sessions.get(sid)
+        if sess is not None or it.get('stream') or it.get('unavailable'):
+            return sess
+        time.sleep(0.5)
+    with ST.lock:
+        return ST.sessions.get(sid)
+
+
+def _download_worker(task, song):
+    src = task['source']
+    if song is None:
+        # 榜单里还没解析到的条目: 这里补一次解析, 拿到直链再下
+        task['state'] = 'parsing'
+        with ST.lock:
+            still = task['sid'] in ST.pending
+        if still:
+            nc_resolve(task['sid'])
+        with ST.lock:
+            song = ST.sessions.get(task['sid'])
+        if song is None:
+            song = _await_resolved(task['sid'])          # 可能在"点播"解析中, 等它一会儿
+        if song is None:
+            task['state'] = 'failed'
+            task['error'] = '没解析到下载地址（会员/下架，或该曲没有可用直链）'
+            task['finished'] = time.time()
+            return
+        src = task['source'] = getattr(song, 'source', '') or src
+        task['sourceLabel'] = SOURCE_LABELS.get(src, task.get('sourceLabel', ''))
+        task['total'] = task['total'] or int(getattr(song, 'file_size_bytes', 0) or 0)
+    with DL_SEM:
+        task['state'] = 'downloading'
+        task['started'] = time.time()
+        try:
+            path = prepare_target(song, src)
+            task['path'] = path
+            if not task['total']:
+                task['total'] = int(getattr(song, 'file_size_bytes', 0) or 0)
+            client = get_client(src)
+            if client is None:
+                raise RuntimeError('该音源的客户端未就绪, 先搜索一次同音源的歌')
+            threading.Thread(target=_progress_poller, args=(task,), daemon=True).start()
+            done = client.download(song_infos=[song]) or []
+            if done:
+                try:
+                    task['path'] = done[0].save_path
+                except Exception:
+                    pass
+                task['state'] = 'done'
+                task['pct'] = 100
+                if os.path.exists(task['path']):
+                    task['got'] = os.path.getsize(task['path'])
+            else:
+                task['state'] = 'failed'
+                task['error'] = task['error'] or '下载返回空 (直链可能已失效)'
+        except Exception as err:
+            task['state'] = 'failed'
+            task['error'] = str(err)
+            log('download failed:', task['name'], repr(err))
+        finally:
+            task['finished'] = time.time()
+            log(f'download {task["state"]}: {task["name"]} -> {task["path"]}')
+
+
+def _progress_poller(task):
+    last_got, last_t = 0, time.time()
+    while task['state'] == 'downloading':
+        time.sleep(0.5)
+        if task['state'] != 'downloading':      # 别把 state=done 之后的值覆盖回去
+            return
+        try:
+            if task['path'] and os.path.exists(task['path']):
+                got = os.path.getsize(task['path'])
+                now = time.time()
+                if now - last_t >= 0.9:
+                    task['speed'] = max(0.0, (got - last_got) / (now - last_t))
+                    last_got, last_t = got, now
+                task['got'] = got
+                if task['total'] > 0:
+                    task['pct'] = min(99.0, got * 100.0 / task['total'])
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 本地库
+def library_dir():
+    return CONFIG.get('save_dir') or DEFAULT_DOWNLOAD_DIR
+
+
+LYRIC_EXTS = ('.lrc', '.LRC', '.txt', '.ass')
+
+
+def lyric_path(audio_path):
+    base = os.path.splitext(audio_path)[0]
+    for ext in LYRIC_EXTS:
+        p = base + ext
+        if os.path.exists(p):
+            return p
+    return ''
+
+
+def read_text_any(path):
+    '''歌词文件编码不确定: utf-8 / gbk / utf-16 都试一遍'''
+    for enc in ('utf-8-sig', 'utf-8', 'gbk', 'utf-16', 'big5'):
+        try:
+            with open(path, 'r', encoding=enc) as fp:
+                return fp.read()
+        except (UnicodeDecodeError, LookupError):
+            continue
+        except Exception:
+            return ''
+    try:
+        with open(path, 'rb') as fp:
+            return fp.read().decode('utf-8', 'ignore')
+    except Exception:
+        return ''
+
+
+def embedded_lyric(path):
+    '''读标签里的内嵌歌词 (ID3 USLT / Vorbis LYRICS / MP4 ©lyr)'''
+    try:
+        from mutagen import File as MutaFile
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ('.mp3', '.wav'):
+            from mutagen.id3 import ID3
+            try:
+                tags = ID3(path)
+            except Exception:
+                return ''
+            for key in tags.keys():
+                if key.startswith('USLT'):
+                    return str(tags[key].text or '')
+            return ''
+        if ext == '.flac':
+            from mutagen.flac import FLAC
+            fl = FLAC(path)
+            for k in ('LYRICS', 'UNSYNCEDLYRICS', 'lyrics', 'LYRIC'):
+                v = fl.get(k)
+                if v:
+                    return v[0] if isinstance(v, list) else str(v)
+            return ''
+        if ext in ('.m4a', '.mp4'):
+            from mutagen.mp4 import MP4
+            mp = MP4(path)
+            v = (mp.tags or {}).get('©lyr')
+            return str(v[0]) if v else ''
+        mf = MutaFile(path, easy=True)
+        if mf is not None:
+            for k in ('lyrics', 'LYRICS', 'unsyncedlyrics'):
+                v = mf.get(k)
+                if v:
+                    return v[0] if isinstance(v, list) else str(v)
+    except Exception:
+        pass
+    return ''
+
+
+def scan_library(force=False):
+    root = library_dir()
+    items, cache = [], {}
+    try:
+        walker = os.walk(root)
+    except Exception:
+        walker = []
+    for cur, dirs, files in walker:
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        for fn in files:
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in AUDIO_EXTS:
+                continue
+            full = os.path.join(cur, fn)
+            try:
+                stat = os.stat(full)
+            except Exception:
+                continue
+            items.append((full, stat.st_mtime, stat.st_size))
+    items.sort(key=lambda x: x[1], reverse=True)
+    items = items[:3000]
+    out = []
+    for idx, (full, mtime, size) in enumerate(items):
+        meta = probe_audio(full, mtime, size)
+        rel = os.path.relpath(full, root)
+        rid = hashlib.md5(rel.encode('utf-8', 'ignore')).hexdigest()[:12]
+        lp = lyric_path(full)
+        ext = os.path.splitext(full)[1].lstrip('.').lower()
+        out.append({
+            'id': rid, 'path': full, 'file': os.path.basename(full),
+            'rel': rel,
+            'title': meta.get('title') or os.path.splitext(os.path.basename(full))[0],
+            'artist': meta.get('artist') or '', 'album': meta.get('album') or '',
+            'durationS': int(meta.get('duration') or 0),
+            'ext': ext,
+            'sizeBytes': size, 'mtime': mtime,
+            'hasCover': bool(meta.get('cover')),
+            'coverMime': meta.get('cover_mime') or 'image/jpeg',
+            'lossless': ext in LOSSLESS_EXTS,
+            'hasLyric': bool(lp) or bool(meta.get('has_embedded_lyric')),
+            'lrcFile': os.path.basename(lp) if lp else '',
+        })
+    with ST.lock:
+        ST.lib_items = out
+        ST.lib_by_id = {i['id']: i for i in out}
+        ST.lib_scan_at = time.time()
+    return out
+
+
+def find_lib_item(item_id):
+    with ST.lock:
+        item = ST.lib_by_id.get(str(item_id or ''))
+    if item:
+        return item
+    for it in scan_library():
+        if it['id'] == str(item_id or ''):
+            return it
+    return None
+
+
+_PROBE_CACHE = {}
+
+
+def probe_audio(path, mtime, size):
+    key = path
+    cached = _PROBE_CACHE.get(key)
+    if cached and cached[0] == (mtime, size):
+        return cached[1]
+    meta = {}
+    try:
+        from mutagen import File as MutaFile
+        mf = MutaFile(path, easy=True)
+        if mf is not None:
+            def first(k):
+                v = mf.get(k)
+                if isinstance(v, list):
+                    return v[0] if v else ''
+                return v or ''
+            meta['title'] = clean_text(first('title'))
+            meta['artist'] = clean_text(first('artist'))
+            meta['album'] = clean_text(first('album'))
+            try:
+                meta['duration'] = float(getattr(getattr(mf, 'info', None), 'length', 0) or 0)
+            except Exception:
+                meta['duration'] = 0
+            try:                                   # 内嵌歌词 (easy 键, 不额外开文件)
+                lyr = mf.get('lyrics') or mf.get('unsyncedlyrics') or mf.get('LYRICS')
+                meta['has_embedded_lyric'] = bool(lyr)
+            except Exception:
+                meta['has_embedded_lyric'] = False
+        meta['cover'] = read_cover(path)
+        meta['cover_mime'] = read_cover_mime(path)
+    except Exception as err:
+        log('probe failed:', os.path.basename(path), err)
+    _PROBE_CACHE[key] = ((mtime, size), meta)
+    if len(_PROBE_CACHE) > 4000:
+        _PROBE_CACHE.clear()
+    return meta
+
+
+def read_cover(path):
+    '''返回内嵌封面字节, 没有则 b'' (只取一次, 缓存在 _PROBE_CACHE 的 meta 里)'''
+    try:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ('.mp3', '.wav', '.aiff'):
+            from mutagen.id3 import ID3
+            try:
+                tags = ID3(path)
+            except Exception:
+                return b''
+            for key in tags.keys():
+                if key.startswith('APIC'):
+                    return bytes(tags[key].data)
+        else:
+            from mutagen.flac import FLAC
+            from mutagen.mp4 import MP4
+            if ext == '.flac':
+                fl = FLAC(path)
+                if fl.pictures:
+                    return bytes(fl.pictures[0].data)
+            elif ext in ('.m4a', '.mp4'):
+                mp = MP4(path)
+                covr = mp.tags.get('covr') if mp.tags else None
+                if covr:
+                    return bytes(covr[0])
+            else:
+                from mutagen import File as MutaFile
+                mf = MutaFile(path)
+                pics = getattr(mf, 'pictures', None)
+                if pics:
+                    return bytes(pics[0].data)
+    except Exception:
+        return b''
+    return b''
+
+
+def read_cover_mime(path):
+    try:
+        from mutagen.id3 import ID3
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ('.mp3', '.wav'):
+            tags = ID3(path)
+            for key in tags.keys():
+                if key.startswith('APIC'):
+                    return tags[key].mime or 'image/jpeg'
+    except Exception:
+        pass
+    return 'image/jpeg'
+
+
+# ---------------------------------------------------------------- 回收站 / 删除
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [('hwnd', ctypes.c_void_p), ('wFunc', ctypes.c_uint), ('pFrom', ctypes.c_wchar_p),
+                ('pTo', ctypes.c_wchar_p), ('fFlags', ctypes.c_uint16), ('fAnyOperationsAborted', ctypes.c_int),
+                ('hNameMappings', ctypes.c_void_p), ('lpszProgressTitle', ctypes.c_wchar_p)]
+
+
+def send_to_recycle_bin(paths):
+    '''丢进 Windows 回收站 (删错还能捞回来); 失败返回 False'''
+    paths = [os.path.abspath(p) for p in paths if p and os.path.exists(p)]
+    if not paths:
+        return True
+    try:
+        buf = '\0'.join(paths) + '\0\0'
+        op = _SHFILEOPSTRUCTW(None, 3, buf, None, 0x0040 | 0x0010 | 0x0004 | 0x0400, 0, None, None)
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return res == 0 and not op.fAnyOperationsAborted
+    except Exception as err:
+        log('recycle bin failed:', err)
+        return False
+
+
+def delete_library_items(ids, permanent=False):
+    deleted, failed, freed = [], [], 0
+    for i in ids:
+        item = find_lib_item(i)
+        if not item:
+            failed.append({'id': i, 'error': '找不到这个条目'})
+            continue
+        targets = [item['path']]
+        lp = lyric_path(item['path'])
+        if lp:
+            targets.append(lp)
+        base = os.path.splitext(item['path'])[0]
+        for ext in ('.jpg', '.jpeg', '.png'):
+            if os.path.exists(base + ext):
+                targets.append(base + ext)
+        ok, err_msg = False, ''
+        if permanent:
+            try:
+                for t in targets:
+                    os.remove(t)
+                ok = True
+            except Exception as err:
+                err_msg = str(err)
+        else:
+            ok = send_to_recycle_bin(targets)
+            if not ok:
+                try:
+                    for t in targets:
+                        os.remove(t)
+                    ok = True
+                except Exception as err:
+                    err_msg = str(err)
+        if ok:
+            freed += int(item.get('sizeBytes') or 0)
+            deleted.append(item['id'])
+            _PROBE_CACHE.pop(item['path'], None)
+        else:
+            failed.append({'id': i, 'error': err_msg or '删除失败'})
+        log(f'  delete {os.path.basename(item["path"])} -> {"ok" if ok else "fail"}')
+    try:
+        scan_library()
+    except Exception:
+        pass
+    return {'deleted': deleted, 'failed': failed, 'freed': freed}
+
+
+# ---------------------------------------------------------------- 本地库歌词
+def local_lyric(item):
+    lp = lyric_path(item['path'])
+    if lp:
+        return read_text_any(lp)
+    return embedded_lyric(item['path'])
+
+
+def fetch_lyric_online(item):
+    '''本地没歌词时联网找一份, 顺便存成同名 .lrc'''
+    if not musicdl_mod:
+        return ''
+    kw = ' '.join(x for x in (item.get('title'), item.get('artist')) if x).strip()
+    if not kw:
+        return ''
+    best = ''
+    for src in ('NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient', 'MiguMusicClient', 'QianqianMusicClient'):
+        if src not in all_sources():
+            continue
+        try:
+            songs = _raw_search(src, kw, 3)
+        except Exception as err:
+            log(f'  lyric search {src} failed: {err}')
+            continue
+        for song in songs or []:
+            txt = getattr(song, 'lyric', '') or ''
+            if len(re.findall(r'\[\d+:\d+', txt)) >= 3:
+                best = txt
+                break
+        if best:
+            break
+    if best:
+        try:
+            out = os.path.splitext(item['path'])[0] + '.lrc'
+            with open(out, 'w', encoding='utf-8') as fp:
+                fp.write(best)
+            log(f'  lyric saved: {os.path.basename(out)}')
+        except Exception as err:
+            log('write lrc failed:', err)
+    return best
+
+
+# ---------------------------------------------------------------- 在线歌词
+def fetch_lyric_by_item(item):
+    '''在线歌曲(榜单/搜索)没带歌词时, 按歌名+歌手再找一遍'''
+    if not musicdl_mod or not item:
+        return ''
+    kw = ' '.join(x for x in (item.get('name'), item.get('singer')) if x).strip()
+    if not kw:
+        return ''
+    for src in ('NeteaseMusicClient', 'QQMusicClient'):
+        if src not in all_sources():
+            continue
+        try:
+            songs = _raw_search(src, kw, 3)
+        except Exception as err:
+            log(f'  lyric search {src} failed: {err}')
+            continue
+        for song in songs or []:
+            if norm_name(getattr(song, 'song_name', '')) != norm_name(item.get('name')):
+                continue
+            txt = getattr(song, 'lyric', '') or ''
+            if len(re.findall(r'\[\d+:\d+', txt)) >= 3:
+                return txt
+    return ''
+
+
+def _lyric_fill(sid, item):
+    '''后台补歌词: 别把 HTTP 请求卡在慢搜索上'''
+    try:
+        txt = fetch_lyric_by_item(item)
+    except Exception as err:
+        log(f'  lyric fill failed {sid}: {err}')
+        txt = ''
+    with ST.lock:
+        ST.lyric_extra[sid] = txt or ''
+        ST.lyric_busy.discard(sid)
+    if txt:
+        log(f'  lyric filled {sid}: {item.get("name")!r}')
+
+
+def netease_lyric(song_id):
+    '''按歌曲 id 直接问网易云要歌词（单独一首, 不会被限流）'''
+    if not song_id:
+        return ''
+    try:
+        import requests
+        s = requests.Session()
+        s.headers.update(NC_HEADERS)
+        r = s.post('https://interface3.music.163.com/api/song/lyric',
+                   data={'id': song_id, 'cp': 'false', 'tv': '0', 'lv': '0', 'rv': '0',
+                         'kv': '0', 'yv': '0', 'ytv': '0', 'yrv': '0'}, timeout=12)
+        lrc = (((r.json() or {}).get('lrc') or {}).get('lyric') or '').strip()
+        if lrc and lrc.upper() not in ('NULL', 'NONE'):
+            return lrc
+    except Exception as err:
+        log(f'  netease lyric failed {song_id}: {err}')
+    return ''
+
+
+def lyric_for_sid(sid):
+    '''歌词: 歌曲自带 -> 直接按 id 要一份 -> 后台按歌名搜一份'''
+    with ST.lock:
+        song = ST.sessions.get(sid)
+        item = dict(ST.items.get(sid) or {})
+        text = (getattr(song, 'lyric', '') or '') if song is not None else ''
+        if not text:
+            text = ST.lyric_extra.get(sid, '')
+    if text:
+        return text
+    song_id = getattr(song, 'identifier', None) if song is not None else None
+    if song_id:
+        text = netease_lyric(song_id)
+        if text:
+            with ST.lock:
+                ST.lyric_extra[sid] = text
+            return text
+    with ST.lock:
+        if sid not in ST.lyric_busy:
+            ST.lyric_busy.add(sid)
+            threading.Thread(target=_lyric_fill, args=(sid, item), daemon=True).start()
+    return ''
+
+
+# ---------------------------------------------------------------- 推荐
+def norm_name(s):
+    return re.sub(r'[\s\-_()（）\[\]【】·.,，、!！?？\'"“”‘’]', '', str(s or '')).lower()
+
+
+def main_singer(s):
+    '''"周杰伦、方文山" / "A feat. B" -> 只取第一位歌手, 用于跨音源去重'''
+    s = re.split(r'[、,，/&;；]|feat\.?|ft\.?|with\s', str(s or ''), maxsplit=1, flags=re.I)[0]
+    return norm_name(s)
+
+
+def item_key(name, singer):
+    '''跨音源去重键: 歌名 + 第一位歌手（归一化后）'''
+    return (norm_name(name), main_singer(singer))
+
+
+def _quality(item):
+    '''同一首歌在多个音源都搜到时留哪一份: 无损 > 可播 > 体积'''
+    return (1 if item.get('lossless') else 0,
+            1 if item.get('stream') else 0,
+            int(item.get('sizeBytes') or 0))
+
+
+def merge_unique(results, index, item):
+    '''去重入列: 新歌追加; 重复的只在音质更好时原地替换。返回是否追加'''
+    key = item_key(item.get('name'), item.get('singer'))
+    old_idx = index.get(key)
+    if old_idx is None:
+        index[key] = len(results)
+        results.append(item)
+        return True
+    old = results[old_idx]
+    if _quality(item) > _quality(old):
+        keep = old.get('coverUrl') if str(old.get('coverUrl', '')).startswith('/api/cover') else ''
+        old.update(item)
+        if not old.get('coverUrl') and keep:
+            old['coverUrl'] = keep
+    return False
+
+
+def local_name_keys():
+    if not ST.lib_items:
+        try:
+            scan_library()
+        except Exception:
+            pass
+    with ST.lock:
+        return {norm_name(it.get('title')) for it in ST.lib_items if it.get('title')}
+
+
+def reco_seeds(limit=4):
+    counts = {}
+    with ST.lock:
+        items = list(ST.lib_items)
+        hist = dict(ST.history.get('artists') or {})
+        kws = list(ST.history.get('keywords') or [])
+    for it in items:
+        for a in re.split(r'[、,;&/]|\sfeat\.?\s|\sft\.?\s', it.get('artist') or ''):
+            a = a.strip().strip('.。·、,，;；:：-—_ ')
+            if a and 1 < len(a) <= 24:
+                counts[a] = counts.get(a, 0) + 2
+    for a, n in hist.items():
+        a = a.strip().strip('.。·、,，;；:：-—_ ')
+        if a and 1 < len(a) <= 24:
+            counts[a] = counts.get(a, 0) + int(n)
+    ranked = [a for a, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if a]
+    for kw in kws:
+        if len(ranked) >= limit:
+            break
+        if kw not in ranked and 1 < len(kw) <= 24:
+            ranked.append(kw)
+    return ranked[:limit]
+
+
+RECO_POOL = ('QQMusicClient', 'NeteaseMusicClient', 'KuwoMusicClient', 'MiguMusicClient', 'QianqianMusicClient', 'KugouMusicClient')
+
+
+def _pool():
+    pool = [s for s in RECO_POOL if s in all_sources()]
+    return pool or (list(COMMON_SOURCES) or list(all_sources()))
+
+
+def _reco_size():
+    return max(4, min(12, int(CONFIG.get('search_size_per_source', 5) or 5)))
+
+
+def start_topic_reco(topic_id):
+    """主题频道: 找到一张对应的网易云歌单(一次搜索, 结果存起来), 然后秒开整张"""
+    topic = next((t for t in RECO_TOPICS if t['id'] == topic_id), None)
+    if topic is None:
+        return None
+    label = f"{topic['title']} · {topic['sub']}"
+    pid = None
+    with ST.lock:
+        cached = (ST.history.get('topic_playlists') or {}).get(topic_id) or {}
+        pid = cached.get('pid')
+    if not pid:
+        try:
+            pid, pname = netease_find_playlist(topic.get('pl') or topic['title'])
+        except Exception as err:
+            log(f'  topic playlist search failed: {err}')
+            pid, pname = None, ''
+        if pid:
+            with ST.lock:
+                ST.history.setdefault('topic_playlists', {})[topic_id] = {'pid': pid, 'name': pname}
+                save_state()
+    if pid:
+        return start_netease_list(label, topic['sub'],
+                                  lambda: (pname_of_topic(topic_id) or topic['title'],
+                                           netease_playlist_meta(pid, limit=TOPIC_LIMIT)[1]),
+                                  limit=TOPIC_LIMIT)
+    # 兜底: 老路子(多音源关键词搜索), 慢但稳
+    pool, size = _pool(), _reco_size()
+    units = [(pool[i % len(pool)], kw, size) for i, kw in enumerate(topic['kws'][:3])]
+    return start_multi_search(units, kind='reco', label=topic['title'], note=topic['sub'])
+
+
+def pname_of_topic(topic_id):
+    with ST.lock:
+        return ((ST.history.get('topic_playlists') or {}).get(topic_id) or {}).get('name') or ''
+
+
+def asset_version():
+    '''前端资源(app.js/style.css/index.html)的指纹: 改了前端后, 页面自己能发现并自动刷新'''
+    h = hashlib.md5()
+    for name in ('index.html', 'style.css', 'app.js'):
+        p = os.path.join(WEB_DIR, name)
+        try:
+            stt = os.stat(p)
+            h.update(f'{name}:{int(stt.st_mtime)}:{stt.st_size};'.encode())
+        except OSError:
+            h.update(f'{name}:missing;'.encode())
+    return h.hexdigest()[:12]
+
+
+# ---------------------------------------------------------------- 缓存清理
+def _tree_stat(path):
+    '''(字节, 文件数)。webprofile 这种几千个小文件的目录也照算, 读不到的就跳过'''
+    total = files = 0
+    for dp, dn, fn in os.walk(path):
+        for f in fn:
+            try:
+                total += os.path.getsize(os.path.join(dp, f))
+                files += 1
+            except OSError:
+                continue
+    return total, files
+
+
+def _under_app(path):
+    '''只允许动程序目录里的东西 —— 下载目录、歌单、config.json 永远不在清理清单里'''
+    try:
+        return os.path.commonpath([os.path.abspath(path), APP_DIR]) == os.path.abspath(APP_DIR)
+    except Exception:
+        return False
+
+
+def cache_targets():
+    return [
+        {'id': 'search', 'label': '搜索缓存',
+         'note': '各音源原始搜索结果，删了只是下次搜索重新拉一遍', 'dirs': [SEARCH_CACHE_DIR], 'tick': True},
+        {'id': 'cover', 'label': '封面缓存',
+         'note': '封面缩略图（磁盘 + 内存），删了会自动重新下载', 'dirs': [IMG_DISK_DIR], 'tick': True, 'memory': True},
+        {'id': 'probe', 'label': '曲库扫描缓存',
+         'note': '本地库标签/时长的解析结果，只在内存里', 'dirs': [], 'tick': True, 'memory': True},
+        {'id': 'log', 'label': '运行日志',
+         'note': 'app.log 清空（文件被自己开着只能截断），app.log.1 直接删',
+         'dirs': [], 'files': [LOG_PATH + '.1'], 'tick': True, 'truncate_log': True},
+        {'id': 'pycache', 'label': 'Python 字节码',
+         'note': '__pycache__，删掉不影响运行',
+         'dirs': [os.path.join(APP_DIR, '__pycache__'), os.path.join(APP_DIR, 'tools', '__pycache__')], 'tick': True},
+        {'id': 'webprofile', 'label': '窗口浏览器缓存',
+         'note': '播放器窗口用的 Edge profile；窗口开着时部分文件被占用，建议关掉窗口再清',
+         'dirs': [os.path.join(RUNTIME_DIR, 'webprofile')], 'tick': False},
+    ]
+
+
+def cache_report():
+    items = []
+    for t in cache_targets():
+        total = files = 0
+        for d in t.get('dirs') or []:
+            b, n = _tree_stat(d)
+            total += b
+            files += n
+        for f in t.get('files') or []:
+            try:
+                total += os.path.getsize(f)
+                files += 1
+            except OSError:
+                pass
+        if t.get('truncate_log'):
+            try:
+                total += os.path.getsize(LOG_PATH)
+                files += 1
+            except OSError:
+                pass
+        item = {k: t[k] for k in ('id', 'label', 'note', 'tick') if k in t}
+        item['bytes'] = total
+        item['files'] = files
+        if t.get('memory'):
+            item['memItems'] = len(ST.img_cache) + (len(_PROBE_CACHE) if t['id'] == 'probe' else 0)
+            item['memBytes'] = ST.img_bytes if t['id'] == 'cover' else 0
+        items.append(item)
+    return {
+        'ok': True,
+        'appDir': APP_DIR,
+        'totalBytes': sum(i['bytes'] for i in items),
+        'totalFiles': sum(i['files'] for i in items),
+        'memBytes': ST.img_bytes,
+        'memItems': len(ST.img_cache) + len(_PROBE_CACHE),
+        'items': items,
+    }
+
+
+def _purge_dir(path):
+    '''删空目录里的内容(目录本身留着), 返回 (释放字节, 删掉文件数, 失败数, 第一条错误)'''
+    freed = n = failed = 0
+    first_err = ''
+    for dp, dn, fn in os.walk(path, topdown=False):
+        for f in fn:
+            fp = os.path.join(dp, f)
+            try:
+                size = os.path.getsize(fp)
+                os.remove(fp)
+                freed += size
+                n += 1
+            except OSError as err:
+                failed += 1
+                if not first_err:
+                    first_err = f'{os.path.basename(fp)}: {err}'
+        for d in dn:
+            try:
+                os.rmdir(os.path.join(dp, d))
+            except OSError:
+                pass
+    return freed, n, failed, first_err
+
+
+def clear_cache(ids=None):
+    '''ids 为 None = 清全部; 传列表(可以为空) = 只清列表里的'''
+    want = set(ids) if isinstance(ids, list) else None
+    out = []
+    for t in cache_targets():
+        if want is not None and t['id'] not in want:
+            continue
+        freed = files = failed = 0
+        err = ''
+        for d in t.get('dirs') or []:
+            if not _under_app(d):
+                err = err or '拒绝: 不在程序目录内'
+                continue
+            if os.path.isdir(d):
+                f1, n1, bad1, e1 = _purge_dir(d)
+                freed += f1
+                files += n1
+                failed += bad1
+                err = err or e1
+        for f in t.get('files') or []:
+            if os.path.exists(f) and _under_app(f):
+                try:
+                    size = os.path.getsize(f)
+                    os.remove(f)
+                    freed += size
+                    files += 1
+                except OSError as e:
+                    failed += 1
+                    err = err or str(e)
+        if t.get('truncate_log'):
+            try:
+                if os.path.exists(LOG_PATH):
+                    size = os.path.getsize(LOG_PATH)
+                    if LOG.truncate():
+                        freed += size
+                        files += 1
+                    else:
+                        failed += 1
+                        err = err or '日志被占用'
+            except OSError as e:
+                failed += 1
+                err = err or str(e)
+        if t.get('memory'):
+            with ST.lock:
+                ST.img_cache.clear()
+                ST.img_bytes = 0
+            if t['id'] == 'probe':
+                _PROBE_CACHE.clear()
+        out.append({'id': t['id'], 'label': t['label'], 'freedBytes': freed,
+                    'freedFiles': files, 'failed': failed, 'error': err})
+        log(f"cache clear: {t['id']}  {freed / 1048576:.2f} MB / {files} 个文件"
+            + (f", {failed} 个被占用没删掉" if failed else ''))
+    rep = cache_report()
+    rep['cleared'] = out
+    rep['freedBytes'] = sum(o['freedBytes'] for o in out)
+    rep['freedFiles'] = sum(o['freedFiles'] for o in out)
+    rep['failed'] = sum(o['failed'] for o in out)
+    return rep
+
+
+def about_info():
+    '''关于页: 版本 / 制作者 / 依赖到的开源项目与许可（能探测到的版本号就填真值）'''
+    import platform
+    py = platform.python_version()
+    md = ''
+    try:
+        import musicdl
+        md = getattr(musicdl, '__version__', '') or ''
+        if not md:
+            from importlib.metadata import version as _v
+            md = _v('musicdl')
+    except Exception:
+        md = ''
+    req = ''
+    try:
+        from importlib.metadata import version as _v
+        req = _v('requests')
+    except Exception:
+        pass
+
+    for d in APP_LICENSES:
+        if d['name'] == 'musicdl' and md:
+            d['version'] = md
+        if d['name'] == 'Python':
+            d['version'] = py
+        if d['name'] == 'requests' and req:
+            d['version'] = req
+    try:
+        src_total = len(source_catalog())
+    except Exception:
+        src_total = 0
+    with ST.lock:
+        jobs = len(ST.jobs)
+        lib = len(ST.lib_items)
+    return {
+        'app': APP_NAME,
+        'version': APP_VERSION,
+        'build': APP_BUILD,
+        'author': APP_AUTHOR,
+        'upstream': APP_UPSTREAM,
+        'licenses': APP_LICENSES,
+        'runtime': {
+            'python': py,
+            'musicdl': md,
+            'host': f'{HOST}:{PORT}',
+            'port': PORT,
+            'app_dir': APP_DIR,
+            'save_dir': CONFIG.get('save_dir') or DEFAULT_DOWNLOAD_DIR,
+            'sources': src_total,
+            'log': LOG_PATH,
+            'state': STATE_PATH,
+            'libCount': lib,
+            'jobs': jobs,
+        },
+        'notice': [
+            f'{APP_NAME} 是 {APP_AUTHOR} 基于开源项目 musicdl 做的本机播放器外壳：'
+            '界面、播放器、推荐与本地库由本项目自行实现，搜索与下载能力调用 musicdl。',
+            'musicdl 采用 PolyForm Noncommercial 1.0.0 许可：仅限个人学习研究等非商业用途，不得商用。',
+            '所有音乐版权归各平台与版权方所有，本工具只做本机播放与下载，请遵守对应平台的使用条款。',
+            '窗口外壳使用本机已安装的 Microsoft Edge（--app 模式），页面与数据全部留在本机 127.0.0.1，不上传任何内容。',
+        ],
+    }
+
+
+def start_taste_reco():
+    """为你推荐: 拿口味种子直接走网易云快搜(元数据秒回), 再并发解析下载地址"""
+    seeds = reco_seeds(4)
+    if not seeds:
+        seeds = ['周杰伦', '林俊杰', '邓紫棋']
+    with ST.lock:
+        kws = [k for k in (ST.history.get('keywords') or []) if k not in seeds][:2]
+    note = '口味种子：' + '、'.join(seeds + kws)
+
+    def fetch():
+        words = (seeds + kws)[:5] or ['热歌']
+        metas = []
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(5, len(words))) as pool:
+            for got in pool.map(lambda w: netease_search_songs(w, 25), words):
+                metas.extend(got or [])
+        return '为你推荐', metas
+
+    return start_netease_list('为你推荐', note, fetch, limit=80, kind='reco')
+
+
+def start_chart_reco(chart_id):
+    chart = next((c for c in RECO_CHARTS if c['id'] == chart_id), None)
+    if chart is None:
+        return None
+    label = f"{chart['title']} · {chart['sub']}"
+    if chart['source'] == 'NeteaseMusicClient':
+        pid = re.search(r'id=(\d+)', chart['url'] or '')
+        if pid:
+            return start_netease_list(label, chart['sub'],
+                                      lambda: netease_playlist_meta(pid.group(1), limit=PLAYLIST_LIMIT),
+                                      limit=PLAYLIST_LIMIT, kind='chart')
+    return start_playlist(chart['source'], chart['url'], label=label)
+
+
+# ---------------------------------------------------------------- 秒开引擎 (网易云)
+# musicdl 自带的 parseplaylist / search 每首要走一次坏掉的第三方接口(实测 30s+),
+# 这里改成: 先秒回整张列表的元数据, 再并发解析下载地址, 解析好一首点亮一首。
+NC_HEADERS = {
+    'Referer': 'https://music.163.com/',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+}
+NC_WORKERS = 10
+NC_SEARCH_API = 'https://music.163.com/api/search/get/web'
+
+
+def nc_session():
+    import requests
+    s = requests.Session()
+    s.headers.update(NC_HEADERS)
+    return s
+
+
+def netease_playlist_meta(playlist_id, limit=PLAYLIST_LIMIT):
+    '''歌单/榜单: 名字 + 全部曲目元数据 (两个请求, 约 0.3s)'''
+    s = nc_session()
+    (resp := s.post('https://music.163.com/api/v6/playlist/detail', data={'id': str(playlist_id)}, timeout=15)).raise_for_status()
+    playlist = (resp.json() or {}).get('playlist') or {}
+    ids = [t.get('id') for t in (playlist.get('trackIds') or []) if isinstance(t, dict)]
+    ids = [i for i in ids if i][:limit]
+    metas = []
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        r = s.post('https://music.163.com/api/v3/song/detail',
+                   data={'c': json.dumps([{'id': x} for x in chunk])}, timeout=20)
+        metas.extend((r.json() or {}).get('songs') or [])
+    return (clean_text(playlist.get('name')) or f'歌单 {playlist_id}'), metas
+
+
+def nc_song_to_meta(x):
+    '''搜索接口的字段名 -> 详情接口的字段名(ar/al/dt), 下面解析就用同一套'''
+    if not isinstance(x, dict):
+        return None
+    artists = x.get('artists') or x.get('ar') or []
+    album = x.get('album') or x.get('al') or {}
+    return {
+        'id': x.get('id'),
+        'name': clean_text(x.get('name')),
+        'ar': [{'name': clean_text(a.get('name'))} for a in artists if isinstance(a, dict)],
+        'al': {'name': clean_text(album.get('name')), 'picUrl': clean_text(album.get('picUrl'))},
+        'dt': x.get('duration') or x.get('dt') or 0,
+    }
+
+
+def netease_search_songs(keyword, limit=20):
+    '''快搜: 只要元数据(歌名/歌手/专辑/时长/封面), 不解析下载地址'''
+    s = nc_session()
+    r = s.get(NC_SEARCH_API, params={'s': keyword, 'type': '1', 'limit': str(limit), 'offset': '0'}, timeout=12)
+    songs = ((r.json() or {}).get('result') or {}).get('songs') or []
+    return [m for m in (nc_song_to_meta(x) for x in songs) if m and m.get('id') and m.get('name')]
+
+
+def netease_find_playlist(keyword, limit=10):
+    '''按关键词挑一张歌单: 播放量最高、曲目够多的那张'''
+    s = nc_session()
+    r = s.get(NC_SEARCH_API, params={'s': keyword, 'type': '1000', 'limit': str(limit), 'offset': '0'}, timeout=12)
+    lists = ((r.json() or {}).get('result') or {}).get('playlists') or []
+    lists = [p for p in lists if isinstance(p, dict) and p.get('id') and (p.get('trackCount') or 0) >= 20]
+    if not lists:
+        return None, ''
+    lists.sort(key=lambda p: -(p.get('playCount') or 0))
+    top = lists[0]
+    return str(top['id']), clean_text(top.get('name'))
+
+
+def nc_meta_item(meta, sid):
+    '''曲目元数据 -> 一行列表项（下载地址待解析, pending=True）'''
+    ar = ', '.join(clean_text(a.get('name')) for a in (meta.get('ar') or []) if isinstance(a, dict) and clean_text(a.get('name')))
+    al = meta.get('al') if isinstance(meta.get('al'), dict) else {}
+    dur_s = int((meta.get('dt') or 0) / 1000)
+    cover = clean_text(al.get('picUrl'))
+    return {
+        'sid': sid,
+        'name': clean_text(meta.get('name')) or '未知歌曲',
+        'singer': ar or '未知歌手',
+        'album': clean_text(al.get('name')),
+        'ext': '', 'size': '', 'sizeBytes': 0,
+        'duration': f'{dur_s // 3600:02d}:{dur_s % 3600 // 60:02d}:{dur_s % 60:02d}',
+        'durationS': dur_s,
+        'source': 'NeteaseMusicClient',
+        'sourceLabel': SOURCE_LABELS.get('NeteaseMusicClient', '网易云音乐'),
+        'lossless': False, 'ok': False, 'stream': False, 'hasLyric': False,
+        'hasCover': bool(cover),
+        'coverUrl': f'/api/img?u={quote(cover, safe="")}' if cover else '',
+        'pending': True, 'defer': False,
+    }
+
+
+def start_netease_list(label, note, fetch_meta, limit=PLAYLIST_LIMIT, kind='chart'):
+    '''fetch_meta() -> (名字, [元数据...]); 列表秒回, 下载地址后台并发解析'''
+    jid = nextid('j')
+    job = {'jid': jid, 'keyword': label, 'label': label, 'kind': kind, 'done': False, 'results': [],
+           'progress': {'NeteaseMusicClient': 'running'}, 'error': '', 'started': time.time(),
+           'note': note or '正在解析下载地址'}
+    with ST.lock:
+        ST.jobs[jid] = job
+        _trim_jobs()
+    threading.Thread(target=_nc_list_worker, args=(job, fetch_meta, limit), daemon=True).start()
+    threading.Thread(target=_search_watchdog, args=(job,), daemon=True).start()
+    log(f'{kind} {label!r} (limit={limit})')
+    return jid
+
+
+def _nc_list_worker(job, fetch_meta, limit):
+    try:
+        name, metas = fetch_meta()
+        job['chartName'] = name
+        entries, seen = [], set()
+        with ST.lock:
+            for meta in metas or []:
+                key = item_key(meta.get('name'), meta.get('singer') or '、'.join(
+                    clean_text(a.get('name')) for a in (meta.get('ar') or []) if isinstance(a, dict)))
+                if key in seen:
+                    continue
+                seen.add(key)
+                sid = nextid('s')
+                item = nc_meta_item(meta, sid)
+                ST.items[sid] = item
+                ST.pending[sid] = {'source': 'NeteaseMusicClient', 'meta': meta}
+                job['results'].append(item)
+                entries.append(sid)
+                if len(entries) >= limit:
+                    break
+        if not entries:
+            job['note'] = f'{name} · 没取到曲目'
+            job['progress']['NeteaseMusicClient'] = 'empty'
+            return
+        log(f'  list ready: {len(entries)} tracks ({name})')
+        head = entries[:LAZY_HEAD]                    # 只先解析头几首, 首屏几秒内就能放
+        job['note'] = f'{name} · 共 {len(entries)} 首，正在解析前 {len(head)} 首'
+        with ThreadPoolExecutor(max_workers=NC_WORKERS) as pool:
+            list(pool.map(lambda s: nc_resolve(s, allow_slow=False), head))
+        with ST.lock:
+            ready = sum(1 for sid in head if (ST.items.get(sid) or {}).get('stream'))
+        later = len(entries) - len(head)
+        if later:
+            job['note'] = f'{name} · {ready} 首可试听 · 列表滚到哪儿就补哪儿'
+            # 客户端的可视区请求会被优先处理(ST.wanted), 没被点到的按顺序在后台补
+            threading.Thread(target=_tail_resolve, args=(job, name, entries), daemon=True).start()
+        else:
+            job['note'] = f'{name} · {ready}/{len(entries)} 首可播放/下载'
+        job['progress']['NeteaseMusicClient'] = 'ok' if ready else 'empty'
+        log(f'  list resolved: {ready} head ready, {later} left to viewport/backfill')
+    except Exception as err:
+        job['progress']['NeteaseMusicClient'] = f'error {err}'
+        log(f'  list failed: {err}')
+
+
+CROSS_SOURCES = ('QQMusicClient', 'MiguMusicClient', 'KugouMusicClient', 'KuwoMusicClient')
+
+
+def _http_alive(url, timeout=4):
+    '''跨音源替补前先确认直链真能取到数据, 免得给出一个 403 的"可试听"'''
+    if not isinstance(url, str) or not url.lower().startswith('http'):
+        return False
+    import requests
+    p = urlparse(url)
+    for ref in (f'{p.scheme}://{p.netloc}/', None):
+        try:
+            h = {'User-Agent': 'Mozilla/5.0', 'Range': 'bytes=0-1'}
+            if ref:
+                h['Referer'] = ref
+            r = requests.get(url, headers=h, timeout=timeout, stream=True)
+            try:
+                if r.status_code in (200, 206):
+                    return True
+            finally:
+                r.close()
+        except Exception:
+            continue
+    return False
+
+
+def _cross_source_one(src, key, kw, dur=0):
+    '''单个音源找同名同歌手的可播版本; 命中返回 (SongInfo, src), 不改任何全局状态'''
+    if src not in all_sources():
+        return None
+    try:
+        songs = _raw_search(src, kw, 5)
+    except Exception:
+        return None
+    fallback = None
+    for s in songs:
+        if item_key(getattr(s, 'song_name', ''), getattr(s, 'singers', '')) != key:
+            continue
+        if not getattr(s, 'with_valid_download_url', False):
+            continue
+        if not _http_alive(getattr(s, 'download_url', None)):
+            continue
+        # 时长差得多的多半是别的版本(现场/remix/同名曲): 先留着, 有更合适的就不用它
+        try:
+            cand = float(getattr(s, 'duration_s', 0) or 0)
+        except Exception:
+            cand = 0
+        if dur and cand and abs(dur - cand) > 8:
+            if fallback is None:
+                fallback = (s, src)
+            continue
+        return (s, src)
+    return fallback
+
+
+def _song_lossless(song):
+    return (getattr(song, 'ext', '') or '').lstrip('.').lower() in LOSSLESS_EXTS
+
+
+def _cross_source_resolve(sid, item, exclude, timeout=9, grace=2.6):
+    '''本音源解析不到时, 用 歌名+第一位歌手 去别的音源并行找同一首录音。
+    有候选就先留着, grace 秒内等一个无损的; 谁先达标谁赢。返回 (SongInfo, src)。
+    比第三方慢通道(单曲 ~25s)快得多, 通常 3~6s 出结果, 且拿到的一定是能播的直链。'''
+    key = item_key(item.get('name'), item.get('singer'))
+    if not key[0]:
+        return None
+    first = re.split(r'[、,，/&;；]', clean_text(item.get('singer')))[0].strip()
+    kw = f"{clean_text(item.get('name'))} {first}".strip()
+    try:
+        dur = float(item.get('durationS') or 0)
+    except Exception:
+        dur = 0
+    deadline = time.time() + max(2.0, timeout)
+    best = None
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        futs = [pool.submit(_cross_source_one, src, key, kw, dur) for src in CROSS_SOURCES if src != exclude]
+        for fut in as_completed(futs, timeout=max(2.0, timeout)):
+            with suppress(Exception):
+                hit = fut.result()
+            if not hit:
+                continue
+            if _song_lossless(hit[0]):
+                best = hit
+                break
+            if best is None:
+                best = hit
+                deadline = min(deadline, time.time() + grace)   # 再等一下无损
+            if time.time() >= deadline:
+                break
+    except Exception:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if best:
+        log(f'  cross-source hit {sid}: {best[1]} ({getattr(best[0], "ext", "")} {getattr(best[0], "file_size_bytes", 0)} B)')
+    return best
+
+
+TAIL_RESOLVE = 60       # 后台最多继续补这么多(可视区里被点到的排最前面)
+TAIL_WORKERS = 3
+SLOW_PARSE_BUDGET = 12  # 第三方慢通道单曲预算(秒): 超时就当这首没直链
+LAZY_HEAD = 12          # 榜单/歌单先解析头 12 首就交差, 剩下的等可视区来点
+_tail_state = {'active': 0}
+
+
+def _tail_resolve(job, name, entries):
+    '''快通道没解析到的条目, 后台慢慢补齐(走跨音源替补, 每首 5~8s)。
+    优先补前端可视区点过名的(ST.wanted), 其次按列表顺序; 补一个亮一个。'''
+    with ST.lock:
+        wanted = [s for s in ST.wanted if s in set(entries) and (ST.items.get(s) or {}).get('defer')]
+        rest = [sid for sid in entries if (ST.items.get(sid) or {}).get('defer') and sid not in set(wanted)]
+        todo = (wanted + rest)[:TAIL_RESOLVE]
+        if _tail_state['active'] >= 2 or not todo:
+            return
+        _tail_state['active'] += 1
+    log(f'  tail resolve: {len(todo)} deferred ({name}), 可视区优先 {min(len(wanted), len(todo))}')
+    try:
+        with ThreadPoolExecutor(max_workers=TAIL_WORKERS) as pool:
+            for i, _ in enumerate(pool.map(lambda s: nc_resolve(s, allow_slow=True), todo), 1):
+                with ST.lock:
+                    ST.wanted.discard(todo[i - 1])
+                if i % 4 and i != len(todo):
+                    continue
+                with ST.lock:
+                    ready = sum(1 for sid in entries if (ST.items.get(sid) or {}).get('stream'))
+                    later = sum(1 for sid in entries if (ST.items.get(sid) or {}).get('defer'))
+                job['note'] = f'{name} · 已就绪 {ready} 首' + (f' · 后台还在补 {later} 首' if later else '')
+        with ST.lock:
+            ready = sum(1 for sid in entries if (ST.items.get(sid) or {}).get('stream'))
+        job['note'] = f'{name} · {ready}/{len(entries)} 首可播放/下载'
+        log(f'  tail resolve done: {ready}/{len(entries)} ({name})')
+    except Exception as err:
+        log(f'  tail resolve failed: {err}')
+    finally:
+        with ST.lock:
+            _tail_state['active'] = max(0, _tail_state['active'] - 1)
+
+
+def nc_resolve(sid, allow_slow=True):
+    '''同一条 sid 同一时间只解析一次; 重复调用直接返回当前状态(前端会自己轮询)'''
+    with ST.lock:
+        if sid in ST.resolving:
+            return ST.items.get(sid)
+        ST.resolving.add(sid)
+    try:
+        return _nc_resolve_inner(sid, allow_slow)
+    finally:
+        with ST.lock:
+            ST.resolving.discard(sid)
+
+
+def _nc_resolve_inner(sid, allow_slow=True):
+    '''把一条 pending 解析成可播放/可下载；同一个 sid 原地升级。
+    allow_slow=False: 只走官方快速通道（批量预解析用），失败的标 defer 等用户点播，
+    meta 留在 ST.pending 里，所以点 ▶ / 下载时会自动重试慢通道。'''
+    with ST.lock:
+        pend = ST.pending.get(sid)
+        if pend is None:
+            return ST.items.get(sid)
+        source, meta = pend.get('source') or 'NeteaseMusicClient', pend.get('meta') or {}
+    log(f'  resolve start {sid} allow_slow={allow_slow} via {threading.current_thread().name}')
+    song = None
+    hit_src = ''                                     # 跨音源替补命中时记下它来自哪个音源
+    try:
+        client = build_client(source, _reco_size())
+    except Exception as err:
+        log(f'  resolve client failed: {err}')
+        client = None
+    if client is not None:
+        try:
+            song = client._parsewithofficialapiv1(search_result=meta, song_info_flac=None, request_overrides={})
+        except Exception as err:
+            log(f'  official parse failed {sid}: {err}')
+        if not getattr(song, 'with_valid_download_url', False) and allow_slow:
+            # 先跨音源找一个同名同歌手的可播版本(快), 实在没有再走第三方慢通道(单曲 ~25s)
+            hit = None
+            with ST.lock:
+                cur = dict(ST.items.get(sid) or {})
+            if cur.get('name'):
+                with suppress(Exception):
+                    hit = _cross_source_resolve(sid, cur, source)
+            if hit:
+                song, hit_src = hit
+            else:
+                # 第三方慢通道(单曲曾经 25s+, 有时拖到两分钟): 给个硬预算, 超时就当这首没直链,
+                # 让界面快点给出"点播/无直链"的结论, 而不是一直转圈
+                def _slow():
+                    return client._parsewiththirdpartapis(search_result=meta, request_overrides={})
+                song = _with_timeout(_slow, SLOW_PARSE_BUDGET)
+    if not getattr(song, 'with_valid_download_url', False):
+        with ST.lock:
+            item = ST.items.get(sid)
+            if allow_slow:
+                ST.pending.pop(sid, None)
+                if item is not None:
+                    item['pending'] = False
+                    item['defer'] = False
+                    item['unavailable'] = True
+            elif item is not None:
+                item['pending'] = False
+                item['defer'] = True
+        return None
+    fresh = song_to_item(song, hit_src or getattr(song, 'source', '') or source, sid)   # 原地升级, 同一个 dict
+    log(f'  resolve done {sid} -> {fresh.get("sourceLabel")} {fresh.get("ext")} {fresh.get("size")}')
+    with ST.lock:
+        ST.pending.pop(sid, None)
+        item = ST.items.get(sid) or fresh
+        item['pending'] = False
+        item['defer'] = False
+        item.pop('unavailable', None)
+    return item
+
+
+# ---------------------------------------------------------------- 搜索 (多关键词)
+def _trim_jobs():
+    if len(ST.jobs) > 40:
+        for k in sorted(ST.jobs, key=lambda k: ST.jobs[k]['started'])[:-24]:
+            ST.jobs.pop(k, None)
+
+
+def _raw_search(source, keyword, size):
+    client = get_client(source, size)
+    raw = client.search(keyword=keyword)
+    if isinstance(raw, dict):                      # MusicClient 包装层返回 {source: [...]}
+        return [it for it in (raw.get(source) or []) if it is not None]
+    if isinstance(raw, list):                      # 单音源客户端直接返回 list[SongInfo]
+        return [it for it in raw if it is not None]
+    return []
+
+
+def start_multi_search(units, kind='reco', label='', note=''):
+    '''units: [(source, keyword, size), ...] 一个关键词一个音源, 按到达顺序增量出结果'''
+    jid = nextid('j')
+    job = {'jid': jid, 'keyword': label, 'label': label, 'kind': kind, 'done': False, 'results': [],
+           'progress': {}, 'error': '', 'note': note, 'exclude': local_name_keys(), 'started': time.time()}
+    with ST.lock:
+        ST.jobs[jid] = job
+        _trim_jobs()
+    valid, started = set(all_sources()), 0
+    for src, kw, size in units:
+        if src not in valid:
+            continue
+        key = f'{src}|{kw}'
+        job['progress'][key] = 'running'
+        threading.Thread(target=_search_unit, args=(job, key, src, kw, size), daemon=True).start()
+        started += 1
+    if not started:
+        job['done'] = True
+        return jid
+    threading.Thread(target=_search_watchdog, args=(job,), daemon=True).start()
+    log(f'{kind} {label!r} units={started}')
+    return jid
+
+
+def _search_unit(job, key, source, keyword, size):
+    try:
+        songs = _raw_search(source, keyword, size)
+        added = 0
+        with ST.lock:
+            if 'index' not in job:
+                job['index'] = {}
+                for i, r in enumerate(job['results']):
+                    job['index'][item_key(r.get('name'), r.get('singer'))] = i
+            for song in songs:
+                name, singer = getattr(song, 'song_name', '') or '', getattr(song, 'singers', '') or ''
+                if norm_name(name) in job.get('exclude', ()):
+                    continue
+                item = song_to_item(song, source)
+                if merge_unique(job['results'], job['index'], item):
+                    added += 1
+        job['progress'][key] = 'ok' if added else 'empty'
+    except Exception as err:
+        job['progress'][key] = f'error {err}'
+        log(f'  {source}·{keyword} failed: {err}')
+
+
+# ---------------------------------------------------------------- 歌单 / 榜单
+def start_playlist(source, url, label=''):
+    jid = nextid('j')
+    job = {'jid': jid, 'keyword': label or url, 'label': label or '歌单', 'kind': 'playlist', 'done': False,
+           'results': [], 'progress': {source: 'running'}, 'error': '', 'started': time.time(),
+           'note': f'逐首解析下载地址，先出前 {PLAYLIST_LIMIT} 首'}
+    with ST.lock:
+        ST.jobs[jid] = job
+        _trim_jobs()
+    threading.Thread(target=_playlist_worker, args=(job, source, url), daemon=True).start()
+    threading.Thread(target=_search_watchdog, args=(job,), daemon=True).start()
+    log(f'playlist {label!r} via {source}')
+    return jid
+
+
+class _PlaylistEnough(Exception):
+    """已经攒够前 N 首，收工。"""
+
+
+def _playlist_worker(job, source, url):
+    seen = {}
+
+    def emit(song):
+        """解析出一首就立刻上屏，界面能一边解析一边试听。"""
+        try:
+            item = song_to_item(song, source)
+        except Exception:
+            return False
+        if not item.get('name') or not item.get('stream'):
+            return False
+        key = item_key(item['name'], item['singer'])
+        if key in seen:
+            return False
+        seen[key] = item
+        with ST.lock:
+            job['results'].append(item)
+        if len(seen) >= PLAYLIST_LIMIT:
+            raise _PlaylistEnough()
+        return True
+
+    try:
+        # 用一次性的客户端实例，打补丁不会污染缓存里的正式客户端
+        client = build_client(source, _reco_size()) or get_client(source, _reco_size())
+        patched = []
+        for name in ('_parsewiththirdpartapis', '_parsewithofficialapiv1', 'parsewithdeps'):
+            orig = getattr(client, name, None)
+            if not callable(orig):
+                continue
+
+            def hook(*args, _orig=orig, **kwargs):
+                out = _orig(*args, **kwargs)
+                emit(out)
+                return out
+
+            try:
+                setattr(client, name, hook)
+                patched.append(name)
+            except Exception:
+                pass
+        overrides = (CONFIG.get('requests_overrides') or {}).get(source) or {}
+        try:
+            songs = client.parseplaylist(url, request_overrides=overrides) or []
+        except _PlaylistEnough:
+            songs = []
+        with ST.lock:
+            for song in songs:
+                if song is None:
+                    continue
+                try:
+                    item = song_to_item(song, source)
+                except Exception:
+                    continue
+                if not item.get('name') or not item.get('stream'):
+                    continue
+                key = item_key(item['name'], item['singer'])
+                if key in seen:
+                    continue
+                seen[key] = item
+                job['results'].append(item)
+        job['progress'][source] = 'ok' if seen else 'empty'
+        log(f'  playlist parsed: {len(seen)} songs')
+    except Exception as err:
+        job['progress'][source] = f'error {err}'
+        log(f'  playlist failed: {err}')
+    finally:
+        try:
+            for name in patched:
+                delattr(client, name)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 喜欢 / 歌单
+PL_PATH = os.path.join(RUNTIME_DIR, 'playlists.json')
+PL_LOCK = threading.RLock()
+PL_MAX_SONGS = 20000          # 总曲目上限
+PL_MAX_LIST = 5000            # 单歌单上限
+PL_KEY = 'liked'              # 「我喜欢的音乐」在 lists 里的内部 id
+PL = {'version': 1, 'liked': [], 'lists': []}
+
+
+def song_key(name, singer):
+    '''收藏用的去重键: 歌名|第一位歌手(字符串形式, 便于存 json)'''
+    n, s = item_key(name, singer)
+    return f'{n}|{s}'
+
+
+def pl_song(obj):
+    '''把前端传来的一行/一首歌, 收成一条收藏记录'''
+    if not isinstance(obj, dict):
+        return None
+    name = clean_text(obj.get('name') or obj.get('title'))
+    singer = clean_text(obj.get('singer') or obj.get('artist'))
+    if not name:
+        return None
+    cover = clean_text(obj.get('cover') or '')
+    if not cover or cover.startswith('/'):
+        cover = ''                      # 封面只在是外链时存, 本地文件的封面按 localId 现取
+    try:
+        dur = int(obj.get('durationS') or 0)
+    except Exception:
+        dur = 0
+    return {
+        'k': song_key(name, singer),
+        'name': name,
+        'singer': singer or '未知歌手',
+        'album': clean_text(obj.get('album')),
+        'sourceLabel': clean_text(obj.get('sourceLabel') or obj.get('source') or ''),
+        'durationS': dur,
+        'cover': cover,
+        'localId': clean_text(obj.get('localId') or ''),
+        'ext': clean_text(obj.get('ext')),
+        'lossless': bool(obj.get('lossless')),
+    }
+
+
+def pl_pub(song):
+    '''一条收藏记录 -> 前端用的形状(补上可直接用的 coverUrl)'''
+    out = dict(song)
+    c = clean_text(out.get('cover'))
+    if c.startswith('http'):
+        out['coverUrl'] = '/api/img?u=' + quote(c, safe='')
+    elif out.get('localId'):
+        out['coverUrl'] = '/api/coverfile?id=' + quote(out['localId'], safe='')
+    else:
+        out['coverUrl'] = ''
+    out['durText'] = f'{int(out.get("durationS") or 0) // 60}:{int(out.get("durationS") or 0) % 60:02d}'
+    return out
+
+
+def load_playlists():
+    global PL
+    try:
+        if os.path.exists(PL_PATH):
+            with open(PL_PATH, encoding='utf-8-sig') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                PL = {'version': 1, 'liked': list(data.get('liked') or []), 'lists': list(data.get('lists') or []),
+                      'pseq': int(data.get('pseq') or 0)}
+    except Exception as err:
+        log(f'playlists load failed: {err}')
+    # 修历史脏数据: 老版本用内存计数器发 id, 重启后可能跟已存在的歌单撞号(两张单子同一个 id 就串在一起了)
+    used = set()
+    fixed = 0
+    for lst in PL['lists']:
+        lid = str(lst.get('id') or '')
+        if not lid or lid in used or lid == PL_KEY:
+            PL['_seq'] = PL.get('_seq', PL.get('pseq', 0))
+            PL['pseq'] = max(int(PL.get('pseq') or 0), PL.get('_seq') or 0) + 1
+            lid = 'p%d' % PL['pseq']
+            lst['id'] = lid
+            fixed += 1
+        used.add(lid)
+        with suppress(Exception):
+            PL['pseq'] = max(int(PL.get('pseq') or 0), int(lid[1:]) if lid[1:].isdigit() else 0)
+    PL.pop('_seq', None)
+    if fixed:
+        log(f'playlists: 修了 {fixed} 个重复/缺失的歌单 id')
+        save_playlists()
+    log(f'playlists: 喜欢 {len(PL["liked"])} 首 / 自建歌单 {len(PL["lists"])} 张')
+
+
+def pl_new_id():
+    '''歌单 id 用持久计数器发, 重启也不会跟已有的撞号'''
+    with PL_LOCK:
+        taken = {str(l.get('id')) for l in PL['lists']}
+        for _ in range(10000):
+            PL['pseq'] = int(PL.get('pseq') or 0) + 1
+            lid = 'p%d' % PL['pseq']
+            if lid not in taken and lid != PL_KEY:
+                return lid
+        return f'p{int(time.time())}'
+
+
+def save_playlists():
+    '''原子写: 先写 .tmp 再 replace, 旧的留一份 .bak'''
+    with PL_LOCK:
+        try:
+            os.makedirs(RUNTIME_DIR, exist_ok=True)
+            tmp = PL_PATH + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(PL, f, ensure_ascii=False, separators=(',', ':'))
+            if os.path.exists(PL_PATH):
+                with suppress(Exception):
+                    shutil.copy2(PL_PATH, PL_PATH + '.bak')
+            os.replace(tmp, PL_PATH)
+        except Exception as err:
+            log(f'playlists save failed: {err}')
+
+
+def pl_list_by_id(list_id):
+    list_id = str(list_id or '')
+    if list_id == PL_KEY:
+        return {'id': PL_KEY, 'name': '我喜欢的音乐', 'createdAt': 0, 'songs': PL['liked'], 'builtin': True}
+    for lst in PL['lists']:
+        if lst.get('id') == list_id:
+            return lst
+    return None
+
+
+def pl_total():
+    return len(PL['liked']) + sum(len(x.get('songs') or []) for x in PL['lists'])
+
+
+def pl_overview():
+    lists = [{'id': PL_KEY, 'name': '我喜欢的音乐', 'builtin': True, 'n': len(PL['liked']),
+              'coverUrl': (pl_pub(PL['liked'][0]).get('coverUrl') if PL['liked'] else ''),
+              'createdAt': 0}]
+    for lst in PL['lists']:
+        songs = lst.get('songs') or []
+        lists.append({'id': lst.get('id'), 'name': lst.get('name') or '未命名歌单',
+                      'n': len(songs), 'createdAt': lst.get('createdAt') or 0,
+                      'coverUrl': (pl_pub(songs[0]).get('coverUrl') if songs else '')})
+    with PL_LOCK:
+        keys = [s.get('k') for s in PL['liked'] if s.get('k')]
+    return {'ok': True, 'lists': lists, 'likedKeys': keys, 'total': pl_total(),
+            'likedCount': len(PL['liked']), 'path': PL_PATH}
+
+
+def pl_add_songs(list_obj, songs, top=False):
+    '''往某个歌单里加歌(按 k 去重)。返回新增条数'''
+    have = {s.get('k') for s in (list_obj.get('songs') or [])}
+    added = 0
+    now = int(time.time())
+    for s in songs:
+        if not s or not s.get('k'):
+            continue
+        if s['k'] in have:
+            continue
+        if len(list_obj.get('songs') or []) >= PL_MAX_LIST or pl_total() >= PL_MAX_SONGS:
+            break
+        rec = dict(s)
+        rec['addedAt'] = now
+        if top:
+            list_obj['songs'].insert(0, rec)
+        else:
+            list_obj['songs'].append(rec)
+        have.add(s['k'])
+        added += 1
+    return added
+
+
+def pl_m3u(songs):
+    '''导成 m3u8: 本地已下载的写真实路径(拿去别的播放器能放), 网络歌只留标签和封面'''
+    with ST.lock:
+        by_id = dict(ST.lib_by_id)
+    out = ['#EXTM3U']
+    for s in songs:
+        dur = int(s.get('durationS') or 0)
+        artist = s.get('singer') or ''
+        out.append(f"#EXTINF:{dur},{artist} - {s.get('name') or ''}")
+        if s.get('album'):
+            out.append(f"#EXTALB:{s['album']}")
+        if s.get('cover'):
+            out.append(f"#EXTIMG:{s['cover']}")
+        local = by_id.get(s.get('localId') or '')
+        if local:
+            out.append(local.get('path') or local.get('file') or '')
+    return '\n'.join(out) + '\n'
+
+
+def pl_parse_import(text, fmt=''):
+    '''导入 json / m3u 文本 -> [收藏记录]'''
+    text = (text or '').strip()
+    songs = []
+    if text.startswith('{') or text.startswith('[') or 'json' in (fmt or ''):
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            raw = data.get('songs') or data.get('liked') or (data.get('lists') or [{}])[0].get('songs') or []
+        else:
+            raw = data or []
+        for it in raw:
+            rec = pl_song(it) if isinstance(it, dict) else None
+            if rec:
+                songs.append(rec)
+        return songs
+    # m3u/m3u8: #EXTINF:<秒>,<歌手> - <歌名>
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            if line.upper().startswith('#EXTINF:'):
+                body = line[8:]
+                dur, _, title = body.partition(',')
+                artist, _, name = title.partition(' - ')
+                if not name:
+                    artist, name = '', title
+                rec = pl_song({'name': name or title, 'singer': artist, 'durationS': dur})
+                if rec:
+                    songs.append(rec)
+            continue
+    return songs
+
+
+def reopen_song(name, singer, duration_s=0):
+    '''歌单里点一首歌: 本地库有同名同歌手就直接给本地曲目, 否则重新搜音源拿一个新条目。
+    返回 (kind, payload): kind='local' -> 曲目 dict; kind='net' -> 搜索条目 dict(照旧 pending/defer 流程)'''
+    name = clean_text(name)
+    singer = clean_text(singer)
+    if not name:
+        return None, None
+    key = item_key(name, singer)
+    # 1) 本地库优先: 已经下载过就直接放文件, 秒开(库太旧就先重扫一遍)
+    with ST.lock:
+        lib = list(ST.lib_items)
+        stale = (time.time() - ST.lib_scan_at) > 20
+    if not lib or stale:
+        with suppress(Exception):
+            lib = scan_library() or []
+
+    def _local_hit(rows):
+        for it in rows:
+            if item_key(it.get('title'), it.get('artist')) == key:
+                return it
+        # 库里没写歌手(或歌手写法不同)时, 按歌名单独兜一手, 免得能秒放的还要去网上找
+        for it in rows:
+            if norm_name(it.get('title')) == norm_name(name) and (not it.get('artist') or not singer):
+                return it
+        return None
+
+    hit = _local_hit(lib)
+    if hit is None and time.time() - ST.lib_scan_at > 2:
+        with suppress(Exception):
+            fresh = scan_library() or []
+        if fresh:
+            hit = _local_hit(fresh)
+    if hit is not None:
+        log(f'  reopen {name!r} -> 本地 {hit.get("file")}')
+        return 'local', hit
+    # 2) 网易云元数据(能走官方快速解析) 和 跨音源直链, 两头同时找 —— 串着等太慢
+    meta_err = []
+    # 歌名里带「（feat. xxx）」「(Live)」这种后缀的, 原样拿去搜基本搜不到: 去掉括号再来一遍
+    base = re.sub(r'[（(\[【][^）)\]】]*[）)\]】]', '', name).strip() or name
+    lead = singer.split('、')[0].strip()
+    queries = []
+    for nm in ([base, name] if base != name else [name]):
+        for sg in ([lead, singer] if lead and lead != singer else ([singer] if singer else [''])):
+            q = f'{nm} {sg}'.strip()
+            if q and q not in queries:
+                queries.append(q)
+
+    def _meta_probe():
+        for q in queries:
+            try:
+                got = netease_search_songs(q, 8) or []
+            except Exception:
+                got = []
+            if got:
+                meta_err.extend(got)
+                return
+
+    hits = []
+    hits_lock = threading.Lock()
+    dur = float(duration_s or 0)
+    keys = []
+    for k in (item_key(base, singer), key):
+        if k and k not in keys:
+            keys.append(k)
+
+    def _probe(src):
+        for k in keys:
+            for q in queries:
+                try:
+                    got = _cross_source_one(src, k, q, dur)
+                except Exception:
+                    got = None
+                if got:
+                    with hits_lock:
+                        hits.append((src, got))
+                    return
+
+    workers = [threading.Thread(target=_probe, args=(src,), daemon=True) for src in CROSS_SOURCES]
+    workers.append(threading.Thread(target=_meta_probe, daemon=True))
+    for w in workers:
+        w.start()
+
+    def _pick_meta():
+        best = None
+        for meta in list(meta_err):
+            if item_key(meta.get('name'), meta.get('singer') or '、'.join(
+                    clean_text(a.get('name')) for a in (meta.get('ar') or []) if isinstance(a, dict))) in keys:
+                best = meta
+                break
+        if best is None and len(meta_err) == 1:
+            best = meta_err[0]
+        return best
+
+    first = None
+    # 先给"能直接播的直链"6 秒: 拿到就用它(点开就响), 拿不到再退回网易云元数据(元数据更全但要现解析)
+    fast_deadline = time.time() + 6.0
+    while time.time() < fast_deadline:
+        with hits_lock:
+            if hits:
+                break
+        if not any(w.is_alive() for w in workers):
+            break
+        time.sleep(0.05)
+    with hits_lock:
+        first = hits[0] if hits else None
+    if first:
+        src, hit = first
+        item = song_to_item(hit[0], hit[1])
+        log(f'  reopen {name!r} -> {hit[1]} 直链直接可播 {item.get("sid")}')
+        return 'net', item
+    best = None
+    deadline = time.time() + 22
+    while time.time() < deadline:
+        best = _pick_meta()
+        if best is not None:
+            break
+        with hits_lock:
+            if hits:
+                break
+        if not any(w.is_alive() for w in workers):
+            break
+        time.sleep(0.05)
+    if best is None:
+        best = _pick_meta()
+    if best is not None:
+        sid = nextid('s')
+        item = nc_meta_item(best, sid)
+        with ST.lock:
+            ST.items[sid] = item
+            ST.pending[sid] = {'source': 'NeteaseMusicClient', 'meta': best}
+        threading.Thread(target=nc_resolve, args=(sid, False), daemon=True).start()
+        log(f'  reopen {name!r} -> 网易云重新解析 {sid}')
+        return 'net', item
+    with hits_lock:
+        first = hits[0] if hits else None
+    if first:
+        src, hit = first
+        item = song_to_item(hit[0], hit[1])
+        log(f'  reopen {name!r} -> {hit[1]} 直链直接可播 {item.get("sid")}')
+        return 'net', item
+    log(f'  reopen {name!r} -> 没找到')
+    return None, None
+
+
+# ---------------------------------------------------------------- HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'DongDongMusic/1.0'
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, fmt, *args):  # 静音: 我们自己写日志
+        pass
+
+    def handle_one_request(self):
+        # 播放器/轮询随时可能掐断连接, 这属于正常行为, 别让它往日志里刷 traceback
+        try:
+            return BaseHTTPRequestHandler.handle_one_request(self)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
+            self.close_connection = True
+
+    # ---------- helpers ----------
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _text(self, text, code=200, ctype='text/plain; charset=utf-8'):
+        body = text.encode('utf-8') if isinstance(text, str) else text
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _bytes(self, data, ctype='application/octet-stream', cache='public, max-age=86400'):
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', cache)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def _body_json(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except Exception:
+            n = 0
+        if n <= 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode('utf-8'))
+        except Exception:
+            return {}
+
+    def _send_file(self, path, ctype=None):
+        '''支持 Range 的本地文件发送'''
+        try:
+            size = os.path.getsize(path)
+        except Exception:
+            return self._json({'error': 'not found'}, 404)
+        ctype = ctype or MIME_BY_EXT.get(os.path.splitext(path)[1].lstrip('.').lower()) or mimetypes.guess_type(path)[0] or 'application/octet-stream'
+        start, end = 0, size - 1
+        rng = self.headers.get('Range')
+        code = 200
+        if rng:
+            m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                if m.group(2):
+                    end = int(m.group(2))
+                if not m.group(1) and m.group(2):
+                    start = max(0, size - int(m.group(2)))
+                end = min(end, size - 1)
+                if start > end:
+                    start = end
+                code = 206
+        length = max(0, end - start + 1)
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Content-Length', str(length))
+        if code == 206:
+            self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        if self.command == 'HEAD':
+            return
+        with open(path, 'rb') as fp:
+            fp.seek(start)
+            remain = length
+            while remain > 0:
+                chunk = fp.read(min(262144, remain))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except Exception:
+                    return
+                remain -= len(chunk)
+
+    # ---------- routes ----------
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        route, q = u.path, parse_qs(u.query)
+        if not route.startswith('/api/tray'):        # 托盘自己的轮询不算"有人在用"
+            LAST_HIT[0] = time.time()
+            TRAY['seen'] = time.time()
+        try:
+            if route in ('/', '/index.html'):
+                return self._send_file(os.path.join(WEB_DIR, 'index.html'), 'text/html; charset=utf-8')
+            if route.startswith('/web/'):
+                target = os.path.normpath(os.path.join(WEB_DIR, route[5:]))
+                if not target.startswith(WEB_DIR):
+                    return self._json({'error': 'forbidden'}, 403)
+                if not os.path.exists(target):
+                    return self._json({'error': 'not found'}, 404)
+                return self._send_file(target)
+            if route == '/favicon.ico':
+                icon = ICON_PATH
+                if os.path.exists(icon):
+                    return self._bytes(open(icon, 'rb').read(), 'image/x-icon')
+                return self._bytes(b'', 'image/x-icon')
+            if route == '/api/tray':
+                return self._json(tray_info())
+            if route == '/api/cache':
+                return self._json(cache_report())
+            if route == '/api/health':
+                return self._json({'ok': True, 'musicdl': MUSICDL_VERSION, 'import_error': IMPORT_ERROR,
+                                   'sources': len(all_sources()), 'save_dir': library_dir(),
+                                   'pid': os.getpid(), 'started': START_TIME})
+            if route == '/api/sources':
+                return self._json({'sources': source_catalog(), 'picked': CONFIG.get('music_sources') or COMMON_SOURCES,
+                                   'size': CONFIG.get('search_size_per_source', 5)})
+            if route == '/api/config':
+                safe = dict(CONFIG)
+                safe['save_dir'] = library_dir()
+                return self._json(safe)
+            if route == '/api/search':
+                kw = (q.get('kw') or [''])[0].strip()
+                srcs = [s for s in (q.get('srcs') or [''])[0].split(',') if s]
+                try:
+                    size = int((q.get('n') or ['5'])[0])
+                except Exception:
+                    size = 5
+                if not kw:
+                    return self._json({'error': 'empty keyword'}, 400)
+                if not musicdl_mod:
+                    return self._json({'error': f'musicdl 不可用: {IMPORT_ERROR}'}, 500)
+                note_keyword(kw)
+                return self._json({'job': start_search(kw, srcs, size)})
+            if route.startswith('/api/search/'):
+                jid = route.rsplit('/', 1)[-1]
+                with ST.lock:
+                    job = ST.jobs.get(jid)
+                if not job:
+                    return self._json({'error': 'no such job'}, 404)
+                with ST.lock:
+                    return self._json({'jid': jid, 'done': job['done'], 'results': list(job['results']),
+                                       'progress': dict(job['progress']), 'keyword': job['keyword'],
+                                       'label': job.get('label') or job['keyword'], 'kind': job.get('kind', 'search'),
+                                       'note': job.get('note', '')})
+            if route == '/api/stream':
+                return self._proxy_stream((q.get('sid') or [''])[0])
+            if route == '/api/item':
+                sid = (q.get('sid') or [''])[0]
+                with ST.lock:
+                    item = ST.items.get(sid)
+                return self._json({'item': dict(item) if item else None})
+            if route == '/api/img':
+                return self._proxy_image((q.get('u') or [''])[0])
+            if route == '/api/pl':
+                return self._json(pl_overview())
+            if route == '/api/pl/songs':
+                list_id = (q.get('listId') or ['liked'])[0]
+                try:
+                    offset = max(0, int((q.get('offset') or ['0'])[0]))
+                    limit = min(1000, max(1, int((q.get('limit') or ['200'])[0])))
+                except Exception:
+                    offset, limit = 0, 200
+                lst = pl_list_by_id(list_id)
+                if lst is None:
+                    return self._json({'error': '没有这张歌单'}, 404)
+                with PL_LOCK:
+                    songs = [pl_pub(s) for s in (lst.get('songs') or [])[offset:offset + limit]]
+                    total = len(lst.get('songs') or [])
+                return self._json({'ok': True, 'id': lst.get('id'), 'name': lst.get('name'),
+                                   'builtin': bool(lst.get('builtin')), 'songs': songs,
+                                   'total': total, 'offset': offset, 'limit': limit})
+            if route == '/api/pl/export':
+                list_id = (q.get('listId') or ['liked'])[0]
+                fmt = ((q.get('fmt') or ['json'])[0] or 'json').lower()
+                lst = pl_list_by_id(list_id)
+                if lst is None:
+                    return self._json({'error': '没有这张歌单'}, 404)
+                songs = lst.get('songs') or []
+                if fmt in ('m3u', 'm3u8'):
+                    text = pl_m3u(songs)
+                    fname = f"{lst.get('name') or 'playlist'}.m3u8"
+                    ctype = 'audio/x-mpegurl; charset=utf-8'
+                else:
+                    text = json.dumps({'version': 1, 'name': lst.get('name'), 'songs': songs},
+                                      ensure_ascii=False, indent=2)
+                    fname = f"{lst.get('name') or 'playlist'}.json"
+                    ctype = 'application/json; charset=utf-8'
+                data = text.encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Content-Disposition', 'attachment; filename="%s"' % quote(fname))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return self.wfile.write(data)
+            if route == '/api/cover':
+                return self._proxy_cover((q.get('sid') or [''])[0])
+            if route == '/api/lyric':
+                sid = (q.get('sid') or [''])[0]
+                return self._text(lyric_for_sid(sid))
+            if route == '/api/tasks':
+                with ST.lock:
+                    tasks = sorted(ST.tasks.values(), key=lambda t: t['created'], reverse=True)[:200]
+                    snap = [dict(t) for t in tasks]
+                for t in snap:
+                    t.pop('started', None)
+                return self._json({'tasks': snap})
+            if route == '/api/library':
+                force = (q.get('force') or ['0'])[0] == '1'
+                items = scan_library(force=force)
+                return self._json({'items': items, 'dir': library_dir()})
+            if route == '/api/library/lyric':
+                item = find_lib_item((q.get('id') or [''])[0])
+                if not item:
+                    return self._text('')
+                return self._text(local_lyric(item) or '')
+            if route == '/api/reco/topics':
+                with ST.lock:
+                    pls = dict(ST.history.get('topic_playlists') or {})
+                return self._json({'topics': RECO_TOPICS, 'charts': RECO_CHARTS, 'seeds': reco_seeds(6),
+                                   'playlists': pls, 'libCount': len(ST.lib_items)})
+            if route == '/api/about':
+                return self._json(about_info())
+            if route == '/api/assetver':
+                return self._json({'v': asset_version(), 'app': APP_VERSION})
+            if route == '/api/file':
+                item = find_lib_item((q.get('id') or [''])[0])
+                if not item:
+                    return self._json({'error': 'no such file'}, 404)
+                return self._send_file(item['path'])
+            if route == '/api/coverfile':
+                item = find_lib_item((q.get('id') or [''])[0])
+                if not item:
+                    return self._json({'error': 'no such file'}, 404)
+                data = read_cover(item['path'])
+                if not data:
+                    return self._json({'error': 'no cover'}, 404)
+                return self._bytes(data, read_cover_mime(item['path']))
+            return self._json({'error': 'not found', 'route': route}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as err:
+            log('GET %s failed: %r' % (route, err), traceback.format_exc(limit=2))
+            try:
+                return self._json({'error': str(err)}, 500)
+            except Exception:
+                return
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        route = u.path
+        body = self._body_json()
+        if not route.startswith('/api/tray'):
+            LAST_HIT[0] = time.time()
+            TRAY['seen'] = time.time()
+        try:
+            if route == '/api/tray/song':
+                TRAY['song'] = clean_text(body.get('text'))[:80]
+                if TRAY['icon'] is not None:
+                    try:
+                        TRAY['icon'].title = tray_tip()
+                    except Exception:
+                        pass
+                return self._json({'ok': True, 'song': TRAY['song']})
+            if route == '/api/tray/action':
+                what = str(body.get('action') or '')
+                if what == 'open':
+                    tray_open()
+                    return self._json({'ok': True, 'did': 'open'})
+                if what == 'suspend':
+                    return self._json({'ok': True, 'did': 'suspend', 'closed': close_app_window()})
+                if what == 'clear':
+                    rep = clear_cache(['search', 'cover', 'probe', 'log', 'pycache'])
+                    return self._json({'ok': True, 'did': 'clear', 'freedBytes': rep['freedBytes'],
+                                       'freedFiles': rep['freedFiles'], 'failed': rep['failed']})
+                if what == 'quit':
+                    threading.Thread(target=_delayed_exit, daemon=True).start()
+                    return self._json({'ok': True, 'did': 'quit'})
+                return self._json({'error': '不认识的托盘动作'}, 400)
+            if route == '/api/cache/clear':
+                return self._json(clear_cache(body.get('targets')))
+            if route == '/api/download':
+                sids = body.get('sids') or []
+                return self._json({'tasks': start_download(sids)})
+            if route == '/api/reco/topic':
+                jid = start_topic_reco(str(body.get('id') or ''))
+                if not jid:
+                    return self._json({'error': '没有这个主题'}, 404)
+                return self._json({'job': jid})
+            if route == '/api/reco/taste':
+                return self._json({'job': start_taste_reco(), 'seeds': reco_seeds(6)})
+            if route == '/api/reco/chart':
+                jid = start_chart_reco(str(body.get('id') or ''))
+                if not jid:
+                    return self._json({'error': '没有这个榜单'}, 404)
+                return self._json({'job': jid})
+            if route == '/api/pl/new':
+                name = clean_text(body.get('name')) or time.strftime('新歌单 %m-%d %H:%M')
+                with PL_LOCK:
+                    if len(PL['lists']) >= 200:
+                        return self._json({'error': '歌单太多了（上限 200 张）'}, 400)
+                    lst = {'id': pl_new_id(), 'name': name[:40], 'createdAt': int(time.time()), 'songs': []}
+                    PL['lists'].append(lst)
+                    save_playlists()
+                log(f'playlist new: {lst["name"]} ({lst["id"]})')
+                return self._json({'ok': True, 'list': {'id': lst['id'], 'name': lst['name'], 'n': 0}})
+            if route == '/api/pl/rename':
+                lst = pl_list_by_id(body.get('listId'))
+                if lst is None:
+                    return self._json({'error': '没有这张歌单'}, 404)
+                if lst.get('builtin'):
+                    return self._json({'error': '「我喜欢的音乐」不能改名'}, 400)
+                name = clean_text(body.get('name'))
+                if not name:
+                    return self._json({'error': '名字不能空'}, 400)
+                with PL_LOCK:
+                    lst['name'] = name[:40]
+                    save_playlists()
+                return self._json({'ok': True, 'name': lst['name']})
+            if route == '/api/pl/delete':
+                lst = pl_list_by_id(body.get('listId'))
+                if lst is None:
+                    return self._json({'error': '没有这张歌单'}, 404)
+                if lst.get('builtin'):
+                    return self._json({'error': '「我喜欢的音乐」不能删（取消喜欢就没了）'}, 400)
+                with PL_LOCK:
+                    PL['lists'] = [x for x in PL['lists'] if x.get('id') != lst.get('id')]
+                    save_playlists()
+                log(f'playlist delete: {lst.get("name")} ({lst.get("id")})')
+                return self._json({'ok': True, 'deleted': lst.get('id')})
+            if route == '/api/pl/like':
+                song = pl_song(body.get('song') or {})
+                if not song:
+                    return self._json({'error': '这首歌没有歌名，收不了'}, 400)
+                on = body.get('on')
+                on = True if on is None else bool(on)
+                with PL_LOCK:
+                    if on:
+                        added = pl_add_songs(pl_list_by_id(PL_KEY), [song], top=bool(body.get('top')))
+                    else:
+                        before = len(PL['liked'])
+                        PL['liked'] = [s for s in PL['liked'] if s.get('k') != song['k']]
+                        added = len(PL['liked']) - before
+                    save_playlists()
+                    n = len(PL['liked'])
+                if on and not added:
+                    return self._json({'ok': True, 'on': True, 'added': 0, 'likedCount': n, 'dupe': True})
+                return self._json({'ok': True, 'on': on, 'added': added, 'likedCount': n})
+            if route in ('/api/pl/add', '/api/pl/remove'):
+                removing = route.endswith('remove')
+                list_ids = body.get('listIds') or ([body.get('listId')] if body.get('listId') else [])
+                raw = body.get('songs') or []
+                if not list_ids:
+                    return self._json({'error': '没指定歌单'}, 400)
+                recs = [pl_song(x) for x in raw]
+                recs = [r for r in recs if r]
+                if not recs:
+                    return self._json({'error': '没有要处理的歌'}, 400)
+                keys = {r['k'] for r in recs}
+                if not removing:
+                    keys = set()
+                done, missed = [], []
+                with PL_LOCK:
+                    for lid in list_ids:
+                        lst = pl_list_by_id(lid)
+                        if lst is None:
+                            missed.append(lid)
+                            continue
+                        if removing:
+                            before = len(lst.get('songs') or [])
+                            lst['songs'] = [s for s in (lst.get('songs') or []) if s.get('k') not in keys]
+                            done.append({'id': lid, 'removed': before - len(lst['songs'])})
+                        else:
+                            done.append({'id': lid, 'added': pl_add_songs(lst, recs)})
+                    save_playlists()
+                return self._json({'ok': True, 'result': done, 'missed': missed})
+            if route == '/api/pl/reorder':
+                lst = pl_list_by_id(body.get('listId'))
+                if lst is None:
+                    return self._json({'error': '没有这张歌单'}, 404)
+                songs = lst.setdefault('songs', [])
+                keys = body.get('keys')
+                with PL_LOCK:
+                    if isinstance(keys, list) and keys:
+                        order = {str(k): i for i, k in enumerate(keys)}
+                        songs.sort(key=lambda s: order.get(s.get('k'), 10 ** 6))
+                    else:
+                        try:
+                            frm = int(body.get('from'))
+                            to = int(body.get('to'))
+                        except Exception:
+                            return self._json({'error': '位置不对'}, 400)
+                        if not (0 <= frm < len(songs)):
+                            return self._json({'error': '位置不对'}, 400)
+                        to = max(0, min(len(songs) - 1, to))
+                        songs.insert(to, songs.pop(frm))
+                    save_playlists()
+                return self._json({'ok': True, 'n': len(songs)})
+            if route == '/api/pl/import':
+                text = body.get('text') or ''
+                songs = pl_parse_import(text, body.get('fmt') or '')
+                if not songs:
+                    return self._json({'error': '没解析出歌来（支持本程序导出的 JSON 和 m3u/m3u8）'}, 400)
+                name = clean_text(body.get('name')) or clean_text(body.get('filename')) or time.strftime('导入 %m-%d %H:%M')
+                with PL_LOCK:
+                    exist = pl_list_by_id(body.get('listId')) if body.get('listId') else None
+                    if exist is not None and not exist.get('builtin'):
+                        added = pl_add_songs(exist, songs)
+                        save_playlists()
+                        return self._json({'ok': True, 'listId': exist.get('id'), 'added': added,
+                                           'parsed': len(songs), 'merged': True})
+                    lst = {'id': pl_new_id(), 'name': name[:40], 'createdAt': int(time.time()), 'songs': []}
+                    PL['lists'].append(lst)
+                    added = pl_add_songs(lst, songs)
+                    save_playlists()
+                log(f'playlist import: {name} +{added}/{len(songs)}')
+                return self._json({'ok': True, 'listId': lst['id'], 'added': added, 'parsed': len(songs)})
+            if route == '/api/reopen':
+                kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'))
+                if kind == 'local':
+                    return self._json({'ok': True, 'kind': 'local', 'item': payload})
+                if kind == 'net':
+                    return self._json({'ok': True, 'kind': 'net', 'item': payload})
+                return self._json({'ok': False, 'error': '音源里没找到这首，可能下架了'}, 404)
+            if route == '/api/resolve':
+                sids = body.get('sids')
+                lazy = bool(sids)                      # 可视区批量: 只走快通道, 别让单条慢通道拖住首屏
+                if sids:
+                    sid = str(sids[0])
+                else:
+                    sid = str(body.get('sid') or '')
+                with ST.lock:
+                    item = ST.items.get(sid)
+                    pend = sid in ST.pending
+                if item is None:
+                    return self._json({'error': '没有这个条目'}, 404)
+                if lazy:
+                    want, seen = [], set()
+                    with ST.lock:
+                        for s in sids[:16]:
+                            s = str(s)
+                            if s in seen or s not in ST.pending:
+                                continue
+                            seen.add(s)
+                            it = ST.items.get(s) or {}
+                            if it.get('stream') or it.get('unavailable'):
+                                continue
+                            want.append(s)
+                            if s not in ST.wanted:
+                                ST.wanted.append(s)
+                        ST.wanted[:] = ST.wanted[-200:]
+                    for s in want:
+                        threading.Thread(target=nc_resolve, args=(s, False), daemon=True).start()
+                    log(f'  viewport resolve: {len(want)} 条快通道 (队列 {len(ST.wanted)})')
+                    return self._json({'ok': True, 'batch': True, 'n': len(want)})
+                if not pend or item.get('stream'):
+                    return self._json({'ok': True, 'item': dict(item)})
+                threading.Thread(target=nc_resolve, args=(sid,), daemon=True).start()
+                return self._json({'ok': False, 'pending': True, 'item': dict(item)})
+            if route == '/api/library/delete':
+                ids = body.get('ids') or []
+                if not ids:
+                    return self._json({'error': '没有选中任何文件'}, 400)
+                res = delete_library_items(ids, permanent=bool(body.get('permanent')))
+                log(f'library delete: {len(res["deleted"])} ok / {len(res["failed"])} fail')
+                return self._json(res)
+            if route == '/api/library/findlyric':
+                item = find_lib_item(str(body.get('id') or ''))
+                if not item:
+                    return self._json({'error': 'no such file'}, 404)
+                txt = local_lyric(item) or fetch_lyric_online(item)
+                if txt:
+                    return self._json({'ok': True, 'text': txt})
+                return self._json({'ok': False, 'error': '没找到歌词'})
+            if route == '/api/history':
+                note_play(body.get('name') or '', body.get('artist') or '')
+                return self._json({'ok': True})
+            if route == '/api/config':
+                for k in ('save_dir', 'source_subfolder', 'search_size_per_source', 'download_concurrency',
+                          'music_sources', 'suspend_to_tray'):
+                    if k in body:
+                        CONFIG[k] = bool(body[k]) if k == 'suspend_to_tray' else body[k]
+                save_config(CONFIG)
+                return self._json({'ok': True, 'config': CONFIG})
+            if route == '/api/reveal':
+                what = body.get('what') or ''
+                if what == 'app':
+                    os.startfile(APP_DIR)  # noqa: S606
+                    return self._json({'ok': True, 'path': APP_DIR})
+                path = body.get('path') or ''
+                if path in ('log', 'state'):
+                    path = LOG_PATH if path == 'log' else STATE_PATH
+                path = path or library_dir()
+                if os.path.isfile(path):
+                    subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+                else:
+                    os.startfile(os.path.normpath(path))  # noqa: S606
+                return self._json({'ok': True, 'path': path})
+            if route == '/api/openconfig':
+                os.startfile(CONFIG_PATH)  # noqa: S606
+                return self._json({'ok': True, 'path': CONFIG_PATH})
+            if route == '/api/tasks/clear':
+                with ST.lock:
+                    for tid in [t['tid'] for t in ST.tasks.values() if t['state'] in ('done', 'failed')]:
+                        ST.tasks.pop(tid, None)
+                return self._json({'ok': True})
+            if route == '/api/shutdown':
+                self._json({'ok': True})
+                threading.Thread(target=_delayed_exit, daemon=True).start()
+                return
+            return self._json({'error': 'not found'}, 404)
+        except Exception as err:
+            log('POST %s failed: %r' % (route, err))
+            return self._json({'error': str(err)}, 500)
+
+    # ---------- 流代理 ----------
+    def _proxy_stream(self, sid):
+        with ST.lock:
+            song = ST.sessions.get(sid)
+            pending = sid in ST.pending
+        if song is None:
+            if pending:
+                threading.Thread(target=nc_resolve, args=(sid,), daemon=True).start()
+                return self._json({'error': '这首还在解析下载地址，稍等几秒再点'}, 409)
+            return self._json({'error': 'unknown session'}, 404)
+        url = getattr(song, 'download_url', None)
+        if not (isinstance(url, str) and url.lower().startswith('http')):
+            return self._json({'error': '该来源没有可直接播放的直链'}, 400)
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'}
+        try:
+            headers.update({k: v for k, v in (getattr(song, 'default_download_headers', None) or {}).items() if isinstance(v, str)})
+        except Exception:
+            pass
+        rng = self.headers.get('Range')
+        if rng:
+            headers['Range'] = rng
+        import requests
+        with ST.stream_sem:
+            try:
+                resp = requests.get(url, headers=headers, cookies=getattr(song, 'default_download_cookies', None) or {},
+                                    stream=True, timeout=(12, 90))
+            except Exception as err:
+                return self._json({'error': f'取流失败: {err}'}, 502)
+            if resp.status_code >= 400:
+                resp.close()
+                return self._json({'error': f'上游返回 {resp.status_code}'}, 502)
+            ext = (getattr(song, 'ext', '') or '').lstrip('.').lower()
+            upstream = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            # 上游经常把 flac 也标成 audio/mpeg, 优先按扩展名给类型, 否则浏览器可能不认
+            ctype = MIME_BY_EXT.get(ext) or upstream or mimetypes.guess_type(url)[0] or 'audio/mpeg'
+            if upstream.startswith('text/html'):
+                ctype = MIME_BY_EXT.get(ext, 'audio/mpeg')
+            self.send_response(resp.status_code if resp.status_code in (200, 206) else 200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Accept-Ranges', resp.headers.get('Accept-Ranges', 'bytes'))
+            if resp.headers.get('Content-Length'):
+                self.send_header('Content-Length', resp.headers['Content-Length'])
+            if resp.headers.get('Content-Range'):
+                self.send_header('Content-Range', resp.headers['Content-Range'])
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if self.command == 'HEAD':
+                resp.close()
+                return
+            try:
+                for chunk in resp.iter_content(131072):
+                    if chunk:
+                        self.wfile.write(chunk)
+            except Exception:
+                pass
+            finally:
+                resp.close()
+
+    def _proxy_image(self, url):
+        '''外链封面代理: 内存缓存 → 磁盘缓存 → 网络(大图缩到 640px 再存)'''
+        if not url.lower().startswith('http'):
+            return self._json({'error': 'bad url'}, 400)
+
+        def fetch():
+            import requests
+            resp = requests.get(url, headers={'User-Agent': NC_HEADERS['User-Agent'], 'Referer': 'https://music.163.com/'}, timeout=15)
+            if resp.status_code >= 400:
+                raise ValueError('upstream %d' % resp.status_code)
+            ctype = (resp.headers.get('Content-Type') or 'image/jpeg').split(';')[0]
+            return _shrink_image(resp.content, ctype)
+
+        try:
+            got = img_cached(url, fetch)
+        except Exception as err:
+            return self._json({'error': str(err)}, 404)
+        if not got:
+            return self._json({'error': 'no image'}, 404)
+        return self._bytes(got[0], got[1])
+
+    def _proxy_cover(self, sid):
+        '''条目封面代理: 走同一套 内存 → 磁盘 → 网络 缓存, 重启后也能直接读盘'''
+        with ST.lock:
+            song = ST.sessions.get(sid)
+        if song is None:
+            return self._json({'error': 'unknown session'}, 404)
+        url = getattr(song, 'cover_url', None)
+        if not (isinstance(url, str) and url.startswith('http')):
+            return self._json({'error': 'no cover'}, 404)
+
+        def fetch():
+            import requests
+            resp = requests.get(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': url}, timeout=12)
+            if resp.status_code >= 400:
+                raise ValueError('upstream %d' % resp.status_code)
+            ctype = (resp.headers.get('Content-Type') or 'image/jpeg').split(';')[0]
+            return _shrink_image(resp.content, ctype)
+
+        try:
+            got = img_cached('cover:' + sid, fetch)
+        except Exception as err:
+            return self._json({'error': str(err)}, 404)
+        if not got:
+            return self._json({'error': 'no cover'}, 404)
+        return self._bytes(got[0], got[1])
+
+
+START_TIME = time.time()
+LAST_HIT = [time.time()]
+IDLE_LIMIT = [IDLE_SHUTDOWN_SECONDS]
+
+
+def _delayed_exit():
+    time.sleep(0.5)
+    log('shutdown requested')
+    os._exit(0)
+
+
+def _idle_watchdog():
+    '''窗口关了以后: 挂在托盘里(默认), 或者按老规矩退出进程。
+       suspend_to_tray=false 时行为和以前一样。'''
+    idle = IDLE_SHUTDOWN_SECONDS
+    for a in sys.argv:
+        if a.startswith('--idle-seconds='):      # 测试用: 缩短等待
+            try:
+                idle = max(5, int(a.split('=', 1)[1]))
+            except Exception:
+                pass
+    IDLE_LIMIT[0] = idle
+    while True:
+        time.sleep(5)
+        if time.time() - LAST_HIT[0] <= idle:
+            continue
+        if TRAY['ready'] and CONFIG.get('suspend_to_tray', True):
+            if TRAY['seen']:                     # 窗口刚关掉, 提示一次
+                TRAY['seen'] = 0.0
+                log(f'窗口已关闭 {int(idle)} 秒没动静, 进程继续挂在任务栏托盘里 (托盘菜单可退出)')
+                tray_notify('窗口关了，我还在后台待着；点托盘图标能叫回来')
+        else:
+            log('idle timeout, exiting')
+            os._exit(0)
+
+
+# ---------------------------------------------------------------- 后台挂起 (任务栏托盘)
+try:
+    import pystray
+    from PIL import Image as PILImage
+    TRAY_ERR = ''
+except Exception as _tray_err:
+    pystray = None
+    PILImage = None
+    TRAY_ERR = f'{type(_tray_err).__name__}: {_tray_err}'
+
+TRAY = {'icon': None, 'ready': False, 'error': TRAY_ERR, 'song': '', 'seen': 0.0, 'notified': False}
+SERVER_PORT = [PORT]
+
+
+def tray_tip():
+    base = '冬冬音乐 · 后台挂起中'
+    return (base + '\n' + TRAY['song']) if TRAY['song'] else base
+
+
+def tray_notify(text):
+    '''托盘气泡提示; 没有托盘就只写日志'''
+    log('tray notify:', text)
+    if TRAY['icon'] is not None:
+        try:
+            TRAY['icon'].notify(text, '冬冬音乐')
+        except Exception as err:
+            log('tray notify failed:', err)
+
+
+def _tray_image():
+    '''托盘图标: 优先 icon.ico, 失败就现画一个紫色圆'''
+    for maker in (lambda: PILImage.open(ICON_PATH).convert('RGBA'),
+                  lambda: PILImage.open(os.path.join(BUNDLE_DIR, 'icon.ico')).convert('RGBA')):
+        if PILImage is None:
+            break
+        try:
+            img = maker()
+            if img.size != (64, 64):
+                img = img.resize((64, 64), PILImage.LANCZOS)
+            return img
+        except Exception:
+            continue
+    try:
+        from PIL import ImageDraw
+        img = PILImage.new('RGBA', (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((3, 3, 61, 61), fill=(139, 92, 246, 255))
+        d.ellipse((23, 23, 41, 41), fill=(255, 255, 255, 255))
+        return img
+    except Exception as err:
+        log('tray image failed:', err)
+        return None
+
+
+def find_app_window():
+    '''找播放器窗口(Edge/Chrome 的 --app 窗口), 返回 hwnd 列表'''
+    if os.name != 'nt':
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        out = []
+
+        def cb(hwnd, _):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls, 128)
+            if 'Chrome_WidgetWin' not in cls.value:
+                return True
+            buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, buf, 512)
+            if APP_NAME in buf.value:
+                out.append(hwnd)
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows(WNDENUMPROC(cb), 0)
+        return out
+    except Exception as err:
+        log('find_app_window failed:', err)
+        return []
+
+
+def close_app_window():
+    '''给播放器窗口发 WM_CLOSE: 窗口关掉, 进程继续挂在托盘里'''
+    if os.name != 'nt':
+        return 0
+    try:
+        import ctypes
+        wins = find_app_window()
+        for hwnd in wins:
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)      # WM_CLOSE
+        if wins:
+            log(f'tray: 关闭播放器窗口 x{len(wins)} (进程继续挂起)')
+        return len(wins)
+    except Exception as err:
+        log('close_app_window failed:', err)
+        return 0
+
+
+def tray_open(icon=None, item=None):
+    '''已经有窗口就把它叫到前面来, 没有才新开一个'''
+    wins = find_app_window()
+    if wins and os.name == 'nt':
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            for hwnd in wins:
+                u.ShowWindow(hwnd, 9)                       # SW_RESTORE
+                try:
+                    u.SwitchToThisWindow(hwnd, True)        # 绕过前台锁定
+                except Exception:
+                    pass
+                u.SetForegroundWindow(hwnd)
+            log(f'tray: 把已有窗口叫到前面 x{len(wins)}')
+            TRAY['seen'] = time.time()
+            return
+        except Exception as err:
+            log('tray focus failed:', err)
+    port = find_running_port() or SERVER_PORT[0]
+    open_window(port)
+    TRAY['seen'] = time.time()
+
+
+def tray_suspend(icon=None, item=None):
+    if not close_app_window():
+        tray_notify('没找到播放器窗口（可能已经关了）')
+
+
+def tray_clear(icon=None, item=None):
+    rep = clear_cache(['search', 'cover', 'probe', 'log', 'pycache'])
+    mb = rep['freedBytes'] / 1048576
+    tray_notify(f'已清理 {rep["freedFiles"]} 个缓存文件，释放 {mb:.1f} MB')
+
+
+def tray_folder(icon=None, item=None):
+    try:
+        os.startfile(CONFIG.get('save_dir') or DEFAULT_DOWNLOAD_DIR)     # noqa: S606
+        log('tray: 打开下载目录', CONFIG.get('save_dir'))
+    except Exception as err:
+        log('tray folder failed:', err)
+
+
+def tray_quit(icon=None, item=None):
+    log('tray: 退出冬冬音乐')
+    try:
+        if TRAY['icon'] is not None:
+            TRAY['icon'].stop()
+    except Exception:
+        pass
+    TRAY['ready'] = False
+    _delayed_exit()
+
+
+def tray_start(port):
+    '''把图标挂到任务栏右下角(可能在 ^ 折叠区)。失败不影响播放器本体'''
+    SERVER_PORT[0] = port
+    if pystray is None:
+        log('tray unavailable:', TRAY_ERR or 'pystray 没装')
+        return False
+    img = _tray_image()
+    if img is None:
+        TRAY['error'] = TRAY['error'] or '托盘图标绘制失败'
+        return False
+    try:
+        menu = pystray.Menu(
+            pystray.MenuItem('打开播放器窗口', tray_open, default=True),
+            pystray.MenuItem(lambda _item: '正在播放: ' + (TRAY['song'] or '—'), None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem('关掉窗口，留在托盘', tray_suspend),
+            pystray.MenuItem('清理缓存', tray_clear),
+            pystray.MenuItem('打开下载目录', tray_folder),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem('退出冬冬音乐', tray_quit),
+        )
+        icon = pystray.Icon('dongdong-music', img, tray_tip(), menu)
+        threading.Thread(target=icon.run, daemon=True).start()
+        for _ in range(60):                       # 等它真的挂上去
+            time.sleep(0.05)
+            if getattr(icon, '_running', False) or getattr(icon, 'visible', False):
+                break
+        TRAY['icon'] = icon
+        TRAY['ready'] = True
+        TRAY['error'] = ''
+        log('tray icon ready (任务栏右下角, 可能在 ^ 折叠区里)')
+        return True
+    except Exception as err:
+        TRAY['error'] = f'{type(err).__name__}: {err}'
+        log('tray start failed:', err)
+        return False
+
+
+def tray_info():
+    return {
+        'ok': True,
+        'available': TRAY['ready'],
+        'error': TRAY['error'],
+        'song': TRAY['song'],
+        'resident': bool(CONFIG.get('suspend_to_tray', True)),
+        'windowOpen': bool(find_app_window()),
+        'idleSeconds': int(time.time() - LAST_HIT[0]),
+        'idleLimit': IDLE_LIMIT[0],
+        'port': SERVER_PORT[0],
+        'pystray': pystray is not None,
+        'pid': os.getpid(),
+    }
+
+
+# ---------------------------------------------------------------- 启动
+def port_in_use(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.4)
+        return s.connect_ex((HOST, port)) == 0
+
+
+def alive_instance(port):
+    try:
+        import requests
+        r = requests.get(f'http://{HOST}:{port}/api/health', timeout=1.5)
+        return r.status_code == 200 and r.json().get('ok')
+    except Exception:
+        return False
+
+
+def find_browser():
+    cands = [
+        os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    ]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def open_window(port):
+    url = f'http://{HOST}:{port}/'
+    browser = find_browser()
+    if browser:
+        profile = os.path.join(RUNTIME_DIR, 'webprofile')
+        args = [browser, f'--app={url}', f'--user-data-dir={profile}', '--window-size=1360,900',
+                '--no-first-run', '--no-default-browser-check', '--disable-features=Translate']
+        try:
+            subprocess.Popen(args, close_fds=True)
+            log('opened app window:', browser)
+            return True
+        except Exception as err:
+            log('browser launch failed:', err)
+    try:
+        webbrowser.open(url)
+        return True
+    except Exception as err:
+        log('webbrowser failed:', err)
+        return False
+
+
+def find_running_port():
+    """找一个正在跑的本机实例(exe 版第二次启动、以及停止脚本都用得上)"""
+    import urllib.request
+    for cand in range(PORT, PORT + 20):
+        try:
+            with urllib.request.urlopen(f'http://{HOST}:{cand}/api/health', timeout=0.6) as resp:
+                if b'"ok"' in resp.read(200):
+                    return cand
+        except Exception:
+            continue
+    return None
+
+
+def stop_running():
+    import urllib.request
+    port = find_running_port()
+    if not port:
+        return 1
+    try:
+        req = urllib.request.Request(f'http://{HOST}:{port}/api/shutdown', data=b'', method='POST')
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+        return 0
+    except Exception:
+        return 1
+
+
+def main():
+    global PORT
+    for a in sys.argv:                       # --port=8766 可以指定端口(同时跑两份时用得上)
+        if a.startswith('--port='):
+            try:
+                PORT = max(1024, min(65535, int(a.split('=', 1)[1])))
+            except Exception:
+                pass
+    if '--stop' in sys.argv:
+        raise SystemExit(stop_running())
+    if '--status' in sys.argv:
+        pt = find_running_port()
+        if not pt:
+            print('not running')
+            raise SystemExit(1)
+        try:
+            import urllib.request as _ur
+            with _ur.urlopen(f'http://{HOST}:{pt}/api/tray', timeout=3) as resp:
+                t = json.loads(resp.read().decode('utf-8', 'replace'))
+            print(f'running on http://{HOST}:{pt}  (托盘: {"有" if t.get("available") else "无"}'
+                  f'{", 驻留" if t.get("resident") else ", 空闲即退出"}'
+                  f'{", 窗口开着" if t.get("windowOpen") else ", 窗口关着"}'
+                  f'{", 正在播放: " + t["song"] if t.get("song") else ""})')
+        except Exception:
+            print(f'running on http://{HOST}:{pt}')
+        raise SystemExit(0)
+    import_musicdl()
+    load_playlists()
+    port = PORT
+    if port_in_use(port) and alive_instance(port):
+        log('existing instance found, opening window only')
+        tray_open()          # 窗口开着就调到前面, 没开才新开一个 —— 双击快捷方式不会越点越多
+        return 0
+    for cand in range(PORT, PORT + 20):
+        if not port_in_use(cand):
+            port = cand
+            break
+    server = ThreadingHTTPServer((HOST, port), Handler)
+    server.daemon_threads = True
+    server.request_queue_size = 128          # 本机播放器会同时开好几条音频流/封面连接, 别让 backlog 卡住新请求
+    log(f'serving on http://{HOST}:{port}  (app dir: {APP_DIR})')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    SERVER_PORT[0] = port
+    LAST_HIT[0] = time.time()
+    if '--no-tray' not in sys.argv:
+        tray_start(port)
+    threading.Thread(target=_idle_watchdog, daemon=True).start()
+    if '--no-window' not in sys.argv:
+        open_window(port)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

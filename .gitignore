@@ -1,0 +1,20 @@
+# 运行时产物：不进仓库
+/下载/
+/cache/
+/runtime/
+/build/
+/dist/
+__pycache__/
+*.pyc
+*.spec
+
+# 日志与临时文件
+*.log
+*.tmp
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 截图：只跟 README 用的 v1.2.0 那几张，早期界面截图不进仓库
+/截图/*
+!/截图/v1.2.0-*.png

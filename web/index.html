@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>冬冬音乐</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+
+<!-- 律动背景: 液态光斑 + 频谱 + 噪点 -->
+<div class="bg" id="bg" aria-hidden="true">
+  <div class="blob b1"></div>
+  <div class="blob b2"></div>
+  <div class="blob b3"></div>
+  <div class="blob b4"></div>
+  <canvas id="vis"></canvas>
+  <div class="grain"></div>
+</div>
+
+<div class="app" id="app">
+  <aside class="sidebar glass">
+    <div class="brand">
+      <img src="/favicon.ico" class="logo" alt="">
+      <div class="brand-txt"><b>冬冬音乐</b><span id="ver">v—</span></div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="reco">
+        <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg><span>推荐</span>
+      </button>
+      <button class="nav-item" data-view="search">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><span>搜索</span>
+      </button>
+      <button class="nav-item" data-view="tasks">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/></svg><span>下载</span><i class="badge" id="taskBadge"></i>
+      </button>
+      <button class="nav-item" data-view="library">
+        <svg viewBox="0 0 24 24"><path d="M5 4v16"/><path d="M10 4v16"/><path d="M15 5l4 15"/></svg><span>本地库</span><i class="badge" id="libBadge"></i>
+      </button>
+      <button class="nav-item" data-view="pl">
+        <svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-9.3A4.2 4.2 0 0 1 12 8a4.2 4.2 0 0 1 7 2.7C19 15.6 12 20 12 20z"/></svg><span>歌单</span><i class="badge" id="plBadge"></i>
+      </button>
+      <button class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 2.6 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 9 4.6a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 19.4 9a2 2 0 1 1 0 4 1.7 1.7 0 0 0 0 2z"/></svg><span>设置</span>
+      </button>
+      <button class="nav-item" data-view="about">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-5"/><circle cx="12" cy="8" r=".6" fill="currentColor" stroke="none"/></svg><span>关于</span>
+      </button>
+    </nav>
+    <div class="side-foot">
+      <button class="ghost wide" id="openFolder">打开下载目录</button>
+      <div class="side-hint" id="sideHint">—</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="searchbox glass">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="kw" placeholder="搜索歌曲 / 歌手 / 专辑，回车开始" autocomplete="off" spellcheck="false">
+        <button id="searchBtn" class="primary">搜索</button>
+      </div>
+      <div class="top-right">
+        <span class="pill" id="statusPill">就绪</span>
+        <button class="icon glass" id="btnFs" title="全屏歌词">全屏词</button>
+      </div>
+    </header>
+
+    <!-- 推荐 -->
+    <section class="view" id="view-reco">
+      <div class="block-title">主题频道<span class="muted">整张歌单，点一下先出列表，下载地址边出边听</span></div>
+      <div class="cards topic-cards" id="topicCards"></div>
+
+      <div class="block-title">官方榜单<span class="muted">实时更新，先出整张榜</span></div>
+      <div class="cards topic-cards" id="chartCards"></div>
+
+      <div class="hero glass fold" id="tasteBox">
+        <div class="hero-txt">
+          <span class="hero-k" id="tasteFold" role="button" tabindex="0" title="展开 / 收起">
+            <svg class="caret" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>为你推荐
+          </span>
+          <b id="heroTitle">按你的口味挑的</b>
+          <span class="muted" id="heroSub">按本地库歌手和历史偏好抽种子，点开就是整页歌</span>
+        </div>
+        <div class="hero-act">
+          <button class="primary" id="tasteBtn">换一批</button>
+          <button class="ghost" id="tastePlay">播放全部</button>
+          <button class="ghost" id="tasteDl">下载全部</button>
+        </div>
+      </div>
+      <div class="list hidden" id="tasteList"></div>
+      <div class="empty hidden" id="tasteEmpty">点「换一批」开始推荐。</div>
+    </section>
+
+    <!-- 搜索 -->
+    <section class="view hidden" id="view-search">
+      <div class="srcbar">
+        <div class="chips" id="srcChips"></div>
+        <div class="srcbar-right">
+          <label class="field">每源
+            <select id="sizeSel">
+              <option>3</option><option selected>5</option><option>10</option><option>20</option><option>30</option>
+            </select>
+          </label>
+          <button class="ghost" id="moreSrc">更多音源</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <div class="filters" id="filters">
+          <button class="chip active" data-filter="all">全部</button>
+          <button class="chip" data-filter="lossless">无损</button>
+          <button class="chip" data-filter="playable">可试听</button>
+        </div>
+        <div class="tools">
+          <span class="muted" id="cntText">已选 0 / 0</span>
+          <button class="ghost" id="selAll">全选</button>
+          <button class="ghost" id="selNone">清空</button>
+          <button class="ghost" id="selLossless">只选无损</button>
+          <button class="ghost" id="playAll">播放全部</button>
+          <button class="primary" id="dlSel">下载选中</button>
+        </div>
+      </div>
+      <div class="list" id="results"></div>
+      <div class="empty" id="resEmpty">输入歌名开始搜索，或去「推荐」逛逛。</div>
+    </section>
+
+    <!-- 下载 -->
+    <section class="view hidden" id="view-tasks">
+      <div class="toolbar">
+        <div class="muted" id="taskSummary">暂无下载任务</div>
+        <div class="tools">
+          <button class="ghost" id="taskClear">清空已完成</button>
+        </div>
+      </div>
+      <div class="list" id="taskList"></div>
+      <div class="empty" id="taskEmpty">还没有下载任务：在搜索结果里勾选后点「下载选中」。</div>
+    </section>
+
+    <!-- 本地库 -->
+    <section class="view hidden" id="view-library">
+      <div class="toolbar">
+        <input id="libFilter" class="filter-input" placeholder="过滤本地文件 / 歌手 / 专辑…" spellcheck="false">
+        <div class="tools">
+          <span class="muted" id="libInfo">—</span>
+          <button class="ghost" id="libSelAll">全选</button>
+          <button class="ghost" id="libSelNone">取消选择</button>
+          <button class="danger" id="libDel">删除选中</button>
+          <button class="ghost" id="libRefresh">重新扫描</button>
+          <button class="ghost" id="libPlayAll">播放全部</button>
+        </div>
+      </div>
+      <div class="list" id="libList"></div>
+      <div class="empty" id="libEmpty">下载目录里还没有音乐。</div>
+    </section>
+
+    <!-- 歌单 -->
+    <section class="view hidden" id="view-pl">
+      <div class="pl-head">
+        <div class="block-title">我的歌单<span class="muted">喜欢和自建都在这里，点卡片进去</span></div>
+        <div class="pl-tools">
+          <button class="ghost" id="plImport">导入歌单</button>
+          <button class="primary" id="plNew">＋ 新建歌单</button>
+          <input type="file" id="plFile" accept=".json,.m3u,.m3u8,.txt" hidden>
+        </div>
+      </div>
+      <div class="cards pl-grid" id="plGrid"></div>
+      <div class="empty hidden" id="plEmpty">还没有歌单，点右上「新建歌单」。</div>
+    </section>
+
+    <!-- 歌单详情（二级页） -->
+    <section class="view hidden" id="view-plone">
+      <div class="pl-top glass">
+        <button class="icon" id="plBack" title="返回歌单列表">←</button>
+        <div class="pl-bigcover" id="plOneCover">♪</div>
+        <div class="pl-one-meta">
+          <div class="pl-one-kind" id="plOneKind">歌单</div>
+          <div class="pl-one-name" id="plOneName">—</div>
+          <div class="pl-one-sub" id="plOneSub">—</div>
+          <div class="pl-one-acts" id="plOneActs"></div>
+        </div>
+      </div>
+      <div class="pl-tools" id="plSelTools">
+        <span class="muted" id="plSelInfo">勾选多首可以批量加歌 / 移出</span>
+        <div class="pl-tools-right">
+          <button class="ghost" id="plSelAll">全选</button>
+          <button class="ghost" id="plSelNone">取消选择</button>
+          <button class="ghost" id="plSelAdd">加入其他歌单</button>
+          <button class="ghost" id="plSelQueue">加入队列</button>
+          <button class="danger" id="plSelDel">移出选中</button>
+        </div>
+      </div>
+      <div class="list" id="plSongs"></div>
+      <div class="empty hidden" id="plSongsEmpty">这张歌单还是空的，去搜索页点 ❤ 收歌吧。</div>
+      <button class="ghost wide hidden" id="plMore">加载更多</button>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view hidden" id="view-settings">
+      <div class="cards">
+        <div class="card glass">
+          <h3>下载目录</h3>
+          <p class="muted">下载的音乐默认保存到这里，本地库扫描同一个目录。</p>
+          <div class="row">
+            <input id="setDir" class="filter-input grow" spellcheck="false">
+            <button class="ghost" id="setDirOpen">打开</button>
+            <button class="primary" id="setDirSave">保存</button>
+          </div>
+        </div>
+        <div class="card glass">
+          <h3>搜索与下载</h3>
+          <div class="row">
+            <label class="field">每源结果数 <input id="setSize" type="number" min="1" max="50" class="num"></label>
+            <label class="field">下载并发 <input id="setConc" type="number" min="1" max="8" class="num"></label>
+            <label class="field"><input id="setSub" type="checkbox"> 按音源分子文件夹</label>
+            <button class="primary" id="setSave">保存</button>
+          </div>
+        </div>
+        <div class="card glass">
+          <h3>外观与动态</h3>
+          <div class="row">
+            <label class="field"><input id="setGlass" type="range" min="0" max="100" value="100" class="num wide"> 玻璃强度</label>
+            <label class="field"><input id="setWave" type="checkbox" checked> 背景随音乐律动</label>
+            <label class="field"><input id="setMotion" type="checkbox" checked> 界面过渡动画</label>
+          </div>
+        </div>
+        <div class="card glass">
+          <h3>高级 (cookie / 代理 / 线程)</h3>
+          <p class="muted">VIP 音质需要各平台 cookie；需要代理或调线程数也在同一个文件里改。</p>
+          <div class="row">
+            <button class="ghost" id="openConfig">打开 config.json</button>
+            <span class="muted" id="cfgPath"></span>
+          </div>
+        </div>
+        <div class="card glass" id="cacheCard">
+          <h3>缓存清理</h3>
+          <p class="muted">搜索缓存、封面缓存、日志随时能清。歌单、下载的音乐、config.json 不在清理范围内。</p>
+          <div class="cache-list" id="cacheList"><p class="muted">统计中…</p></div>
+          <div class="row">
+            <span class="muted grow" id="cacheTotal">—</span>
+            <button class="ghost" id="cacheRefresh">重新统计</button>
+            <button class="ghost" id="cacheFolder">打开程序目录</button>
+            <button class="primary" id="cacheClear">清理选中</button>
+          </div>
+        </div>
+        <div class="card glass" id="trayCard">
+          <h3>后台挂起（任务栏右下角托盘）</h3>
+          <p class="muted" id="trayText">正在读取…</p>
+          <div class="row">
+            <label class="field"><input id="setTray" type="checkbox"> 关窗后留在托盘，进程不退出</label>
+          </div>
+          <div class="row">
+            <button class="ghost" id="trayOpen">打开播放器窗口</button>
+            <button class="ghost" id="traySuspend">关掉窗口，留在托盘</button>
+            <button class="ghost" id="trayClear">清理缓存</button>
+            <button class="primary" id="trayQuit">彻底退出</button>
+          </div>
+          <p class="muted">托盘图标可能收在右下角的 <b>^</b> 折叠区里：左键双击叫回窗口，右键出菜单（打开窗口 / 关掉窗口 / 清理缓存 / 打开下载目录 / 退出）。</p>
+        </div>
+        <div class="card glass">
+          <h3>运行状态</h3>
+          <p class="muted" id="healthText">—</p>
+          <div class="row">
+            <button class="ghost" id="shutdownBtn">关闭后台服务</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 关于 -->
+    <section class="view hidden" id="view-about">
+      <div class="cards">
+        <div class="card glass about-hero">
+          <img src="/favicon.ico" class="about-logo" alt="">
+          <div>
+            <h2 id="abName">冬冬音乐</h2>
+            <p class="muted" id="abLine">v— · 制作者 —</p>
+            <p class="muted" id="abDesc">本机音乐播放器 / 下载器：多音源搜索、榜单与主题推荐、本地库管理、全屏歌词。</p>
+          </div>
+        </div>
+
+        <div class="card glass">
+          <h3>致谢 · 参考的开源项目与许可</h3>
+          <p class="muted">冬冬音乐是外壳与界面，搜索和下载能力来自下面这些开源项目，按各自许可使用：</p>
+          <div class="lic-list" id="abLicenses"></div>
+        </div>
+
+        <div class="card glass">
+          <h3>运行信息</h3>
+          <div class="kv" id="abRuntime"></div>
+          <div class="row">
+            <button class="ghost" id="abUpstream">打开上游项目主页</button>
+            <button class="ghost" id="abLog">打开运行日志</button>
+            <button class="ghost" id="abDir">打开程序目录</button>
+          </div>
+        </div>
+
+        <div class="card glass">
+          <h3>说明与声明</h3>
+          <ul class="bullet" id="abNotice"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <aside class="lyrics hidden glass" id="lyricsPane">
+    <div class="lyrics-head">
+      <b>歌词</b>
+      <button class="ghost small" id="lyricsClose">收起</button>
+    </div>
+    <div class="lyrics-body" id="lyricsBody"><div class="muted pad">播放歌曲后显示歌词</div></div>
+  </aside>
+</div>
+
+<footer class="player glass">
+  <div class="now">
+    <div class="cover" id="npCover" role="button" tabindex="0" title="点开全屏歌词" aria-label="打开全屏歌词"></div>
+    <div class="meta"><div class="t" id="npTitle">未播放</div><div class="a" id="npArtist">选一首歌开始</div></div>
+  </div>
+  <div class="controls">
+    <button class="icon" id="btnPrev" title="上一首">
+      <svg viewBox="0 0 24 24" class="solid"><rect x="6.2" y="5.4" width="2.8" height="13.2" rx="1.4"/><path d="M19.2 6.3c0-1-1.1-1.7-1.9-1.1l-7.5 5.3c-.8.5-.8 1.6 0 2.1l7.5 5.3c.8.5 1.9 0 1.9-1.1z"/></svg>
+    </button>
+    <button class="icon big" id="btnPlay" title="播放 / 暂停 (空格)">
+      <svg viewBox="0 0 24 24" id="playIcon" class="solid"><path d="M8.9 6.1c0-1 1.1-1.7 2-1.1l8.3 5.2c.8.5.8 1.7 0 2.2l-8.3 5.2c-.9.5-2-.1-2-1.1z"/></svg>
+    </button>
+    <button class="icon" id="btnNext" title="下一首">
+      <svg viewBox="0 0 24 24" class="solid"><path d="M4.8 6.3c0-1 1.1-1.7 1.9-1.1l7.5 5.3c.8.5.8 1.6 0 2.1l-7.5 5.3c-.8.5-1.9 0-1.9-1.1z"/><rect x="15" y="5.4" width="2.8" height="13.2" rx="1.4"/></svg>
+    </button>
+    <div class="progress">
+      <span id="cur">0:00</span>
+      <input type="range" id="seek" min="0" max="1000" value="0" step="1">
+      <span id="dur">0:00</span>
+    </div>
+  </div>
+  <div class="right">
+    <button class="icon" id="btnLike" title="喜欢这首歌">♥</button>
+    <button class="icon" id="btnQueue" title="播放队列 (Q)">队列</button>
+    <button class="icon" id="btnLyric" title="歌词面板">词</button>
+    <button class="icon" id="btnFs2" title="全屏歌词">⤢</button>
+    <button class="icon" id="btnLoop" title="循环模式">
+      <svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 12V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 12v3a3 3 0 0 1-3 3H3"/></svg>
+    </button>
+    <button class="icon" id="btnMute" title="静音">
+      <svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M16 9a4 4 0 0 1 0 6"/></svg>
+    </button>
+    <input type="range" id="vol" min="0" max="100" value="85">
+  </div>
+</footer>
+
+<!-- 全屏歌词 -->
+<div class="fs hidden" id="fsLyric">
+  <canvas id="fsVis"></canvas>
+  <div class="fs-glow" id="fsGlow"></div>
+  <button class="fs-close glass" id="fsClose" title="退出全屏歌词 (Esc)">收起 ⌄</button>
+  <div class="fs-stage">
+    <div class="fs-left">
+      <div class="fs-cover" id="fsCoverBox"><img id="fsCover" alt=""></div>
+      <div class="fs-meta">
+        <div class="fs-title" id="fsTitle">未播放</div>
+        <div class="fs-artist" id="fsArtist">—</div>
+        <div class="fs-cd" id="fsCd">—</div>
+        <button class="fs-like" id="fsLike" title="喜欢这首歌">♥ 喜欢</button>
+      </div>
+    </div>
+    <div class="fs-lines" id="fsLines"></div>
+  </div>
+  <div class="fs-bar glass">
+    <button class="icon" id="fsPrev" title="上一首"><svg viewBox="0 0 24 24" class="solid"><rect x="6.2" y="5.4" width="2.8" height="13.2" rx="1.4"/><path d="M19.2 6.3c0-1-1.1-1.7-1.9-1.1l-7.5 5.3c-.8.5-.8 1.6 0 2.1l7.5 5.3c.8.5 1.9 0 1.9-1.1z"/></svg></button>
+    <button class="icon big" id="fsPlay" title="播放 / 暂停"><svg viewBox="0 0 24 24" id="fsPlayIcon" class="solid"><path d="M8.9 6.1c0-1 1.1-1.7 2-1.1l8.3 5.2c.8.5.8 1.7 0 2.2l-8.3 5.2c-.9.5-2-.1-2-1.1z"/></svg></button>
+    <button class="icon" id="fsNext" title="下一首"><svg viewBox="0 0 24 24" class="solid"><path d="M4.8 6.3c0-1 1.1-1.7 1.9-1.1l7.5 5.3c.8.5.8 1.6 0 2.1l-7.5 5.3c-.8.5-1.9 0-1.9-1.1z"/><rect x="15" y="5.4" width="2.8" height="13.2" rx="1.4"/></svg></button>
+    <span id="fsCur">0:00</span>
+    <input type="range" id="fsSeek" min="0" max="1000" value="0" step="1">
+    <span id="fsDur">0:00</span>
+  </div>
+</div>
+
+<audio id="audio" preload="metadata"></audio>
+
+<!-- 播放队列抽屉 -->
+<aside class="qdrawer glass hidden" id="qDrawer">
+  <div class="qd-head">
+    <b>播放队列</b><span class="muted" id="qCount">0 首</span>
+    <div class="qd-acts">
+      <button class="ghost sm" id="qSave">存成歌单</button>
+      <button class="ghost sm" id="qClear">清空</button>
+      <button class="icon sm" id="qClose" title="收起 (Q)">✕</button>
+    </div>
+  </div>
+  <div class="qd-list" id="qList"></div>
+  <div class="empty hidden" id="qEmpty">队列是空的。列表里点首歌，或右键「加入播放列表」。</div>
+</aside>
+
+<!-- 右键菜单 -->
+<div class="ctxmenu hidden" id="ctxMenu"></div>
+
+<!-- 通用输入弹窗 -->
+<div class="modal hidden" id="modal">
+  <div class="modal-box glass">
+    <div class="modal-title" id="modalTitle">—</div>
+    <input id="modalInput" autocomplete="off" spellcheck="false">
+    <div class="modal-acts">
+      <button class="ghost" id="modalCancel">取消</button>
+      <button class="primary" id="modalOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<script src="/web/app.js"></script>
+</body>
+</html>
