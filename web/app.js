@@ -1363,7 +1363,7 @@ function applyLook(o) {
   localStorage.setItem('musicdl-look', JSON.stringify(next));
   const g = next.glass / 100;
   document.documentElement.style.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
-  document.documentElement.style.setProperty('--glass-blur', (6 + g * 24).toFixed(0) + 'px');
+  document.documentElement.style.setProperty('--glass-blur', cssBlurFromFrost());
   document.body.classList.toggle('no-wave', !next.wave);
   document.body.classList.toggle('no-motion', !next.motion);
   $('#setGlass').value = next.glass;
@@ -2522,6 +2522,13 @@ function lgSelFor(el) {                 // 一次只加一个元素, 得给它�
    磨砂度那个滑块现在直接当"高斯模糊"用, 0 → 14px。 */
 function lgBlurPx() {
   const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
+
+  /* 按要求: 模糊只由「磨砂度」决定 —— 0 → 28px 的 CSS 高斯模糊。
+     不再掺「玻璃强度」, 也不改亮度(浏览器的高斯是保均值的, 库里的采样平均不是)。 */
+  function cssBlurFromFrost() {
+    const f = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
+    return (f * 28).toFixed(1) + 'px';
+  }
   return Math.pow(fr, 1.3) * 14;
 }
 function lgGlassStrength() {
@@ -2536,7 +2543,7 @@ function lgOptsFor(el) {
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: lgBlurPx(),                   // 模糊度 → 高斯模糊半径
+    frost: 0,                            // 模糊交给 CSS 的 backdrop-filter(真高斯, 保均值), 镜片只做折射
     aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
@@ -2590,7 +2597,7 @@ function lgOverlap() {
       const za = lgZ(a), zb = lgZ(items[j]);
       onTop = za !== zb ? za > zb : !!(items[j].compareDocumentPosition(a) & 4);  // 4 = FOLLOWING
     }
-    o.frost = base + (onTop ? LG_OVER_BLUR : 0);
+    o.frost = 0;                       // 同上: 重叠也不让库来模糊
     if (onTop) blurred++;
   }
   lgOverlapCount = blurred;
@@ -2734,7 +2741,7 @@ function applyLook(patch) {
   // 走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
   const frB = Math.pow(fr, 1.3);
-  st.setProperty('--glass-blur', (1.0 + g * 10 + frB * 32).toFixed(1) + 'px');
+  st.setProperty('--glass-blur', cssBlurFromFrost());
   st.setProperty('--frost-sat', '105%');        // 按要求: 模糊不再改饱和(钉在模糊=0 的取值)
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
