@@ -3096,22 +3096,30 @@
           if (u_frost > 0.0) {
               float radius = u_frost * 4.0;
               vec4 sum = vec4(0.0);
-              const int SAMPLES = 16;
+              float wsum = 0.0;
+              const int SAMPLES = 24;
 
               for (int i = 0; i < SAMPLES; i++) {
-                  float angle = random(v_uv + float(i)) * 6.283185;
-                  float dist = sqrt(random(v_uv - float(i))) * radius;
+                  // [本地补丁] 黄金角螺旋: 固定的采样图案。
+                  // 上游这里用 random(v_uv ± i) 撒点 —— 逐像素的图案都不一样, 等于白噪声,
+                  // 所以磨砂看着是一层砂面颗粒。固定螺旋同样均匀分布, 但没有噪点。
+                  float fi = float(i) + 0.5;
+                  float angle = fi * 2.39996323;
+                  float rho = sqrt(fi / float(SAMPLES));      // 0..1 归一化采样半径
+                  float w = exp(-2.5 * rho * rho);            // [本地补丁] 高斯权重
+                  wsum += w;
+                  float dist = rho * radius;
                   vec2 foff = vec2(cos(angle), sin(angle)) * texel * dist;
                   if (u_aberration > 0.0) {
-                      sum.r += sampleSource(sampleUV + foff - chroma).r;
-                      sum.g += sampleSource(sampleUV + foff).g;
+                      sum.r += sampleSource(sampleUV + foff - chroma).r * w;
+                      sum.g += sampleSource(sampleUV + foff).g * w;
                       sum.b += sampleSource(sampleUV + foff + chroma).b;
-                      sum.a += sampleSource(sampleUV + foff).a;
+                      sum.a += sampleSource(sampleUV + foff).a * w;
                   } else {
                       sum += sampleSource(sampleUV + foff);
                   }
               }
-              refrCol = sum / float(SAMPLES);
+              refrCol = sum / max(wsum, 0.0001);
           } else {
               refrCol = sampleSource(sampleUV);
               refrCol += sampleSource(sampleUV + vec2( texel.x, 0.0));
@@ -3876,11 +3884,16 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
   if (u.frost > 0.0) {
     let radius = u.frost * 4.0;
     var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
 
-    for (var i = 0; i < 16; i = i + 1) {
-      let fi = f32(i);
-      let angle = random2(in.uv + vec2<f32>(fi)) * 6.283185;
-      let dist = sqrt(random2(in.uv - vec2<f32>(fi))) * radius;
+    for (var i = 0; i < 24; i = i + 1) {
+      // [本地补丁] 黄金角螺旋(固定采样图案), 理由同 GLSL 那边: 去掉逐像素随机的砂面颗粒
+      let fi = f32(i) + 0.5;
+      let angle = fi * 2.39996323;
+      let rho = sqrt(fi / 24.0);
+      let w = exp(-2.5 * rho * rho);        // [本地补丁] 高斯权重
+      wsum = wsum + w;
+      let dist = rho * radius;
       let foff = vec2<f32>(cos(angle), sin(angle)) * texel * dist;
       if (u.aberration > 0.0) {
         let c0 = sampleSource(sampleUV + foff - chroma);
@@ -3891,7 +3904,7 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         sum = sum + sampleSource(sampleUV + foff);
       }
     }
-    refrCol = sum / 16.0;
+    refrCol = sum / max(wsum, 0.0001);
   } else {
     refrCol = sampleSource(sampleUV);
     refrCol = refrCol + sampleSource(sampleUV + vec2<f32>(texel.x, 0.0));
