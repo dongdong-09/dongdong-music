@@ -1363,7 +1363,8 @@ function applyLook(o) {
   localStorage.setItem('musicdl-look', JSON.stringify(next));
   const g = next.glass / 100;
   document.documentElement.style.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
-  document.documentElement.style.setProperty('--glass-blur', cssBlurFromFrost());
+  document.documentElement.style.setProperty('--glass-blur',
+    (Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100 * 28).toFixed(1) + 'px');
   document.body.classList.toggle('no-wave', !next.wave);
   document.body.classList.toggle('no-motion', !next.motion);
   $('#setGlass').value = next.glass;
@@ -2523,12 +2524,6 @@ function lgSelFor(el) {                 // 一次只加一个元素, 得给它�
 function lgBlurPx() {
   const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
 
-  /* 按要求: 模糊只由「磨砂度」决定 —— 0 → 28px 的 CSS 高斯模糊。
-     不再掺「玻璃强度」, 也不改亮度(浏览器的高斯是保均值的, 库里的采样平均不是)。 */
-  function cssBlurFromFrost() {
-    const f = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
-    return (f * 28).toFixed(1) + 'px';
-  }
   return Math.pow(fr, 1.3) * 14;
 }
 function lgGlassStrength() {
@@ -2741,7 +2736,7 @@ function applyLook(patch) {
   // 走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
   const frB = Math.pow(fr, 1.3);
-  st.setProperty('--glass-blur', cssBlurFromFrost());
+  st.setProperty('--glass-blur', (fr * 28).toFixed(1) + 'px');   // 按要求: 模糊只由「磨砂度」决定, 0 → 28px
   st.setProperty('--frost-sat', '105%');        // 按要求: 模糊不再改饱和(钉在模糊=0 的取值)
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
