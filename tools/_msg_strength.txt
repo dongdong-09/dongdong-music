@@ -1,9 +1,0 @@
-卡片模糊强度回到 app 自己的设计值(19.5px)
-
-照片对比发现的差别: "之前"的卡片是重磨砂(卡片里的壁纸糊成一片柔光), 而我上一版只给了 7px —— 因为
-我自己造了个 --lg-plain-blur, 反而比 app 自己给 .glass 的 --glass-blur(19.5px) 更轻。
-
-- 卡片的模糊改用 app 自己的 --glass-blur(当前 19.5px), 折射滤镜照旧叠在前面。
-- 实测: card.glass x15 / topic x18 / row x17 / cl-head x6 / hero / searchbox / modal-box / fs-bar /
-  pl-top 全部 url(#ddRefract) blur(19.5px); 歌词面板 29.5px(它自己的大 blur)。
-- 滚动 69 帧 中位 6.5ms / p95 24.5ms / 超 33ms 3 帧(模糊加重后代价上升, 但仍是流畅区间)。
