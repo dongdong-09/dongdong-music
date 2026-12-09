@@ -1001,8 +1001,8 @@ body.liquid-on .lg-plain {
   /* 现成方案: CSS backdrop-filter + SVG 位移滤镜做折射(位移滤镜见 app.js 的 ddRefractMount),
      github.com/nikdelvin/liquid-glass(MIT)。模糊强度跟"模糊度"滑块走(--lg-plain-blur)。
      解析不到 #ddRefract 时浏览器会忽略 url() 那一段, 退化成纯模糊, 不会整条声明失效。 */
-  backdrop-filter: url(#ddRefract) blur(var(--lg-plain-blur, 8px)) saturate(var(--frost-sat));
-  -webkit-backdrop-filter: url(#ddRefract) blur(var(--lg-plain-blur, 8px)) saturate(var(--frost-sat));
+  backdrop-filter: url(#ddRefract) blur(var(--glass-blur, 18px)) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: url(#ddRefract) blur(var(--glass-blur, 18px)) saturate(var(--frost-sat));
 }
 
 /* 歌词面板和 QQ 抽屉有自己的大 blur(带 ID 的规则优先级更高), 也换上折射 */

@@ -86,6 +86,17 @@ try {
       最差: +t[t.length - 1].toFixed(1), 超33ms: t.filter(x => x > 33).length, 帧数: t.length });
   })()`);
   console.log('  滚动帧时间(ms): ' + fps);
+  const vars = await evaluate(`(() => {
+    const rs = getComputedStyle(document.documentElement);
+    return JSON.stringify({
+      glassBlur: rs.getPropertyValue('--glass-blur').trim(),
+      lgPlainBlur: rs.getPropertyValue('--lg-plain-blur').trim(),
+      frostSat: rs.getPropertyValue('--frost-sat').trim(),
+      refractScale: (document.querySelector('#ddRefract feDisplacementMap') || {}).scale ?
+        document.querySelector('#ddRefract feDisplacementMap').getAttribute('scale') : 'no-filter',
+    });
+  })()`);
+  console.log('  关键变量: ' + vars);
   const table = await evaluate(`(() => {
     const seen = new Map();
     document.querySelectorAll('.glass, .topic, .pl-item, .pl-top, .we-card, .row, .cl-head, .qd-item, [class*=glass]').forEach(el => {
