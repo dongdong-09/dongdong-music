@@ -18,7 +18,7 @@
   --warn: #fbbf24;
   --danger: #f87171;
   --glass-alpha: .10;
-  --glass-blur: 22px;
+  --glass-blur: 0px;          /* 磨砂已按要求去掉: 玻璃不再糊背后 */
   --glass-sat: 170%;
   /* 液态玻璃: 由「玻璃强度 + 模糊度」两个滑块折算出来 —— 折射 / 高斯模糊半径 / 饱和度 / 罩色 / 高光强度 */
   --over-blur: 10px;          /* 两片玻璃叠在一起时, 上面那一片额外加的模糊 */
@@ -986,3 +986,10 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 }
 .we-badge.real { background: rgba(52, 211, 153, .18); color: #6ee7b7; }
 .we-badge.still { background: rgba(251, 191, 36, .16); color: #fcd34d; }
+/* ---- 按要求去掉磨砂: 玻璃只留真折射/斜面高光/染色, 不再把背后糊掉 ----
+   液体模式下的镜片模糊由 app.js 的 frost: 0 关掉; 这里给走 CSS 兜底的几个面板(歌词面板、QQ 抽屉)兜住。 */
+body.liquid-on #lyricsPane.glass,
+body.liquid-on #qDrawer.glass {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}

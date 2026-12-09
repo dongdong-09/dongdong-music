@@ -2536,7 +2536,7 @@ function lgOptsFor(el) {
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: lgBlurPx(),                   // 模糊度 → 高斯模糊半径
+    frost: 0,                            // 磨砂已按要求去掉: 玻璃不再糊背后(折射/高光/染色保留)
     aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
@@ -2590,7 +2590,7 @@ function lgOverlap() {
       const za = lgZ(a), zb = lgZ(items[j]);
       onTop = za !== zb ? za > zb : !!(items[j].compareDocumentPosition(a) & 4);  // 4 = FOLLOWING
     }
-    o.frost = base + (onTop ? LG_OVER_BLUR : 0);
+    o.frost = 0;                       // 同上: 重叠时也不再更糊
     if (onTop) blurred++;
   }
   lgOverlapCount = blurred;
@@ -2734,7 +2734,7 @@ function applyLook(patch) {
   // 走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
   const frB = Math.pow(fr, 1.3);
-  st.setProperty('--glass-blur', (1.0 + g * 10 + frB * 32).toFixed(1) + 'px');
+  st.setProperty('--glass-blur', '0px');   // 磨砂已去掉: 走 CSS 兜底的玻璃面也不糊
   st.setProperty('--frost-sat', (105 + fr * 95).toFixed(0) + '%');
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', (0.008 + fr * 0.085).toFixed(3));
