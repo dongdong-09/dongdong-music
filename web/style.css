@@ -70,8 +70,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 /* ---------------- 律动背景 ---------------- */
 /* 全屏糊图(StackBlur 算的): 垫在整页底下(页面背景盖住它, 肉眼看不见), 只有镜片会采样它。
    外面包一层普通 div 当快照目标。不能 display:none: 库要拿它的 rect 定快照尺寸。 */
-#bgBlurWrap { position: fixed; inset: 0; z-index: -1; pointer-events: none; }
-#bgBlur { width: 100%; height: 100%; display: block; }
 .bg { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
 .blob {
   position: absolute; border-radius: 50%; filter: blur(70px); opacity: .55;
@@ -994,3 +992,25 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 }
 .we-badge.real { background: rgba(52, 211, 153, .18); color: #6ee7b7; }
 .we-badge.still { background: rgba(251, 191, 36, .16); color: #fcd34d; }
+
+
+/* 卡片模糊 = 现成的 CSS backdrop-filter(浏览器原生高斯模糊, GPU 加速, Chrome/Edge 76+ 完整支持,
+   见 github.com/nikdelvin/liquid-glass 的做法)。强度跟"模糊度"滑块走(--lg-plain-blur)。
+   放在文件末尾 = 与 body.liquid-on .glass 同权重但更晚, 所以能盖住它的 backdrop-filter:none。 */
+body.liquid-on .lg-plain {
+  /* 现成方案: CSS backdrop-filter + SVG 位移滤镜做折射(位移滤镜见 app.js 的 ddRefractMount),
+     github.com/nikdelvin/liquid-glass(MIT)。模糊强度跟"模糊度"滑块走(--lg-plain-blur)。
+     解析不到 #ddRefract 时浏览器会忽略 url() 那一段, 退化成纯模糊, 不会整条声明失效。 */
+  backdrop-filter: url(#ddRefract) blur(var(--lg-plain-blur, 8px)) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: url(#ddRefract) blur(var(--lg-plain-blur, 8px)) saturate(var(--frost-sat));
+}
+
+/* 歌词面板和 QQ 抽屉有自己的大 blur(带 ID 的规则优先级更高), 也换上折射 */
+body.liquid-on #lyricsPane.glass,
+body.liquid-on #qDrawer.glass {
+  backdrop-filter: url(#ddRefract) blur(calc(var(--glass-blur) + var(--over-blur))) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: url(#ddRefract) blur(calc(var(--glass-blur) + var(--over-blur))) saturate(var(--frost-sat));
+}
+
+/* 库开着的时候斜面高光被关了, 给走 CSS 的那些玻璃面还回来 */
+body.liquid-on .lg-plain.glass::before { opacity: var(--frost-glow); }
