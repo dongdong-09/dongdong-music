@@ -70,8 +70,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 /* ---------------- 律动背景 ---------------- */
 /* 全屏糊图(StackBlur 算的): 垫在整页底下(页面背景盖住它, 肉眼看不见), 只有镜片会采样它。
    外面包一层普通 div 当快照目标。不能 display:none: 库要拿它的 rect 定快照尺寸。 */
-#bgBlurWrap { position: fixed; inset: 0; z-index: -1; pointer-events: none; }
-#bgBlur { width: 100%; height: 100%; display: block; }
 .bg { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
 .blob {
   position: absolute; border-radius: 50%; filter: blur(70px); opacity: .55;
