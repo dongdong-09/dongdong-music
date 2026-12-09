@@ -2735,10 +2735,10 @@ function applyLook(patch) {
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
   const frB = Math.pow(fr, 1.3);
   st.setProperty('--glass-blur', (1.0 + g * 10 + frB * 32).toFixed(1) + 'px');
-  st.setProperty('--frost-sat', (105 + fr * 95).toFixed(0) + '%');
+  st.setProperty('--frost-sat', '105%');        // 按要求: 模糊不再改饱和(钉在模糊=0 的取值)
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
-  st.setProperty('--frost-veil', (0.008 + fr * 0.085).toFixed(3));
-  st.setProperty('--frost-glow', (0.98 - fr * 0.72).toFixed(2));
+  st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
+  st.setProperty('--frost-glow', '0.98');       // 按要求: 模糊不再改高光(斜面高光不随模糊变淡)
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
   lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
   lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
