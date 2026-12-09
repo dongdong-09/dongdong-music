@@ -67,6 +67,23 @@ try {
   console.log('  播放条取样区: ' + JSON.stringify(clip) + '  (播放条 ' + Math.round(b.w) + 'x' + Math.round(b.h) + ')');
 
   const before = await shot(clip, 'g-bar-before.png');
+  const table = await evaluate(`(() => {
+    const out = [];
+    document.querySelectorAll('#view-reco .glass, #view-reco .topic, .sidebar.glass, footer.player.glass').forEach(el => {
+      const cs = getComputedStyle(el);
+      out.push({
+        el: el.className.split(' ').slice(0, 2).join('.') + '#' + (el.id || '-'),
+        plain: el.classList.contains('lg-plain'),          // 没抢到 WebGL 镜片
+        bd: (cs.backdropFilter || cs.webkitBackdropFilter || 'none').slice(0, 34),
+      });
+    });
+    return JSON.stringify(out);
+  })()`);
+  const rows = JSON.parse(table);
+  console.log('  卡片 / 玻璃面共 ' + rows.length + ' 个:');
+  for (const r of rows) {
+    console.log('    ' + (r.plain ? 'CSS 兜底 ' : 'WebGL镜片') + '  ' + r.bd.padEnd(34) + '  ' + r.el);
+  }
   const scrolled = await evaluate(`(() => {
     const v = document.querySelector('section.view');
     if (!v) return 'no-view';

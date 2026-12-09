@@ -992,3 +992,12 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 }
 .we-badge.real { background: rgba(52, 211, 153, .18); color: #6ee7b7; }
 .we-badge.still { background: rgba(251, 191, 36, .16); color: #fcd34d; }
+
+/* 抢不到 WebGL 镜片的卡片(镜片数量有上限): 用 CSS backdrop-filter 兜底 ——
+   糊的同样是它背后的真实画面, 只是没有折射和斜面高光。强度跟"模糊度"滑块走。 */
+body.liquid-on .lg-plain.glass,
+body.liquid-on .lg-plain.topic,
+body.liquid-on .lg-plain.pl-item {
+  backdrop-filter: blur(var(--lg-plain-blur, 8px)) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: blur(var(--lg-plain-blur, 8px)) saturate(var(--frost-sat));
+}

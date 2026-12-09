@@ -2737,6 +2737,7 @@ function lgSync() {
     if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
   }
   for (const el of [...want].sort(lgPriority)) lgAdd(el);
+  for (const el of want) el.classList.toggle('lg-plain', !lgMap.has(el));   // 没镜片的用 CSS 糊
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
   lgLumStart();
@@ -2935,6 +2936,8 @@ function applyBackground() {
   const blur = Math.max(0, Math.min(40, +l.bg_blur || 0));
   document.documentElement.style.setProperty('--bg-dim', (dim / 100).toFixed(2));
   document.documentElement.style.setProperty('--bg-blur', blur + 'px');
+  // 没镜片的卡片走 CSS 模糊: 库的采样半径是 frost*4, CSS blur 取它的一半看着最接近
+  document.documentElement.style.setProperty('--lg-plain-blur', Math.round(lgBlurPx() * 2) + 'px');
   document.body.classList.toggle('bg-blur', blur > 0);
   bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
   let src = '', video = false, key = '', webDir = '', live = true, how = '';
