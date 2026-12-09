@@ -31,7 +31,7 @@
   "update_check": true,
   "appearance": {
     "accent": 265,
-    "glass": 39,
+    "glass": 100,
     "wave": true,
     "motion": true,
     "bg_kind": "wallpaper",
@@ -48,6 +48,6 @@
     "viz_h": 44,
     "viz_gain": 53,
     "viz_alpha": 85,
-    "frost": 60
+    "frost": 10
   }
 }

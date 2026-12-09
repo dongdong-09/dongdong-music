@@ -387,6 +387,8 @@ APP_AUTHOR = '大冬冬红色帝国'
 APP_BUILD = '2026-12-08'
 APP_UPSTREAM = 'https://github.com/CharlesPikachu/musicdl'
 APP_LICENSES = [
+    {'name': 'liquidGL', 'version': '3.0.0', 'license': 'MIT', 'url': 'https://github.com/naughtyduk/liquidGL',
+     'note': '界面玻璃材质的渲染引擎：WebGPU/WebGL 真折射 + 斜面高光 + 砂面颗粒，不支持时自动降级成 CSS backdrop-filter（未做任何修改，见 web/vendor/liquidGL.LICENSE.txt）'},
     {'name': 'musicdl', 'version': '2.14.2', 'license': 'PolyForm Noncommercial 1.0.0',
      'url': 'https://github.com/CharlesPikachu/musicdl',
      'note': '多音源音乐搜索/下载库，本播放器的搜索与下载能力全部来自它（仅限非商业用途）'},

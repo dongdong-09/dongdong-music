@@ -1,0 +1,44 @@
+liquidGL v3.0.0
+===============
+
+来源: https://github.com/naughtyduk/liquidGL
+文件: scripts/liquidGL.js  (原样拷贝, 只此一个文件, 未做修改)
+许可: MIT License, Copyright (c) NaughtyDuk
+官网: https://liquidgl.naughtyduk.com
+
+说明
+----
+冬冬音乐的玻璃材质由这个库渲染: WebGPU → WebGL2 → WebGL1 → CSS backdrop-filter
+自动降级; 真折射、斜面高光、砂面颗粒、色散都是它算的。
+调用方在 web/app.js 里(lgStart / lgLive / lgRebuild), 外观参数由「玻璃强度 / 磨砂度」
+两个滑块实时驱动。
+
+以下为上游 LICENSE 原文(MIT 部分):
+
+--------------------------------------------------------------------------
+MIT License
+
+Copyright (c) NaughtyDuk
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+--------------------------------------------------------------------------
+
+(上游 LICENSE 另有一段 "Exclusion of Assets": MIT 只覆盖 scripts/ 与 package/ 里的
+源代码, 不覆盖 assets/ 目录里的演示素材。本软件只用了 scripts/liquidGL.js, 没有搬运
+任何 assets, 所以不受该条约束。)

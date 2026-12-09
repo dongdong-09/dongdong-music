@@ -220,6 +220,7 @@ function showView(v) {
   if (v === 'pl') loadPlGrid();
   if (v === 'settings') { loadConfig(); loadCache(); loadTray(); }
   if (v === 'about') loadAbout();
+  lgRebuild(140);                    // 换了视图 → 重挂液态玻璃镜片
 }
 $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
 
@@ -2416,6 +2417,8 @@ function bootInit() {
 async function init() {
   applyLook({});
   watchFrost();                       // 每块玻璃补一层磨砂颗粒(动态加的卡片也会被兜住)
+  lgWatch();                          // 卡片重画了就重建液态玻璃镜片
+  lgRebuild(300);                     // 首屏渲染完再挂镜片
   requestAnimationFrame(visLoop);
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
   $('#audio').volume = .85;
@@ -2478,46 +2481,104 @@ const ACCENT_PRESETS = [265, 330, 200, 160, 45, 15, 0];
 S.look = Object.assign({}, LOOK_DEFAULT);
 let lookTimer = 0, weCache = null, updCache = null;
 
-/* ---------------- 液态玻璃：现画一张"圆角矩形镜头"的位移图 ----------------
-   feDisplacementMap 靠 R/G 两个通道当偏移量: 128 = 不动。中间放平(不糊),
-   越靠近边缘往里挤得越狠 —— 背景在边缘被掰弯, 这才是液态玻璃和磨砂的区别。 */
-function buildLensMap(size = 256) {
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = size;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  const img = ctx.createImageData(size, size);
-  const d = img.data;
-  const radius = size * 0.17;
-  const band = size * 0.22;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const qx = Math.abs(x - size / 2) - (size / 2 - radius);
-      const qy = Math.abs(y - size / 2) - (size / 2 - radius);
-      const sd = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - radius;   // 圆角矩形 SDF, <0 在里面
-      const t = Math.min(1, Math.max(0, -sd / band));                     // 0=贴着边 1=带子深处
-      const k = Math.pow(1 - t, 2.1);                                      // 边缘最强, 往里迅速衰减
-      let nx = (x - size / 2) / (size / 2), ny = (y - size / 2) / (size / 2);
-      const len = Math.hypot(nx, ny) || 1;
-      const o = k * 127;
-      const i4 = (y * size + x) * 4;
-      d[i4] = 128 + (nx / len) * o;       // R: x 方向往外的偏移
-      d[i4 + 1] = 128 + (ny / len) * o;   // G: y 方向
-      d[i4 + 2] = 128;
-      d[i4 + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-  return cv.toDataURL('image/png');
+/* ---------------- 液态玻璃：交给上游库 liquidGL（MIT · github.com/naughtyduk/liquidGL · v3.0.0） ----------------
+   以前那套是自己拿 backdrop-filter + 现画 SVG 位移图拼的，观感一般，已经删掉。
+   现在把 .glass 交给 liquidGL：WebGPU → WebGL → CSS backdrop-filter 自动降级，
+   真折射、斜面高光、砂面颗粒都由它算；背景里的 <video> 它自己会识别。
+   库里的 refraction / bevelDepth / bevelWidth / frost / aberration / specular 每帧都从 lens.options 读，
+   所以滑块直接改这些字段就能实时生效，不用重建镜片。 */
+let lgLenses = [], lgTimer = 0, lgLast = 0, lgRes = 1.25, lgResOverride = 0;
+/* 折射快照的分辨率是这套效果里最贵的一项: 视频/网页壁纸每帧都要把整屏重传一次纹理,
+   1.25 在 2040×1350 上只有 30fps。动态壁纸时降到 0.6(磨砂本来就是糊的, 看不出来),
+   静态图和纯色背景才用高分辨率。lgResOverride 给探针比较用。 */
+function lgWantRes() {
+  if (lgResOverride) return lgResOverride;
+  const dyn = document.querySelector('#bgPic video, #bgPic canvas, #bgPic iframe');
+  return dyn ? 0.75 : 1.5;
 }
-function installLensMap() {
-  const map = document.getElementById('lgMap');
-  if (!map || map.dataset.ready) return;
+function lgTargets() {
+  // 只给"当前可见视图 + 侧栏 + 播放条"挂镜片；歌词、队列抽屉、右键菜单留在 CSS 那套
+  // （它们会盖在别的镜片上，一起参与折射反而怪）
+  // .topic / .row / .pl-item / .pl-top 才是主内容区的真实表面 —— 它们一直不在 .glass 里，
+  // 所以以前"玻璃"只覆盖了侧栏和播放条，卡片本身还是老样子。
+  const view = '#view-' + (S.view || 'reco');
+  return [
+    '#sidebar.glass', 'footer.player.glass',
+    view + ' .glass:not(.hidden)',
+    view + ' .topic', view + ' .pl-item', view + ' .pl-top',
+  ].join(', ');
+}
+function lgOpts() {
+  const l = S.look || {};
+  const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
+  const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
+  return {
+    target: lgTargets(), snapshot: 'body', engine: 'auto', resolution: lgRes,
+    refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
+    bevelDepth: 0.030 + g * 0.120,       // 斜面深度
+    bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
+    frost: Math.pow(fr, 1.2) * 10,       // 磨砂度 → 砂面模糊(0 ~ 10px)
+    aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
+    specular: true,                      // 边缘镜面高光
+    shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
+    tilt: false, reveal: 'fade',
+    tint: 'rgba(255,255,255,0.05)',
+  };
+}
+/* 滑块动了: 直接改字段, 库下一帧就生效 */
+function lgLive() {
+  const o = lgOpts();
+  for (const lens of lgLenses) {
+    const op = lens && lens.options;
+    if (!op) continue;
+    op.refraction = o.refraction; op.bevelDepth = o.bevelDepth; op.bevelWidth = o.bevelWidth;
+    op.frost = o.frost; op.aberration = o.aberration; op.specular = true;
+  }
+}
+function lgStop() {
+  for (const lens of lgLenses) { try { lens.destroy(); } catch (e) { } }
+  lgLenses = [];
+  document.body.classList.remove('liquid-on');
+}
+function lgStart() {
+  lgStop();
+  if (typeof window.liquidGL !== 'function') return false;   // 库没加载出来 → 继续用 CSS 磨砂
+  lgRes = lgWantRes();
   try {
-    const url = buildLensMap();
-    map.setAttribute('href', url);
-    map.setAttribute('xlink:href', url);
-    map.dataset.ready = '1';
-  } catch (err) { console.warn('液态玻璃位移图没画出来', err); }
+    lgLenses = [].concat(window.liquidGL(lgOpts()) || []).filter(Boolean);
+  } catch (err) { console.warn('liquidGL 没起来, 退回 CSS 磨砂', err); lgLenses = []; }
+  if (lgLenses.length) document.body.classList.add('liquid-on');
+  return lgLenses.length > 0;
+}
+/* 视图切换 / 卡片重画之后重建镜片(防抖, 且不跟库自己插 canvas 的动作打架) */
+function lgRebuild(ms) {
+  clearTimeout(lgTimer);
+  lgTimer = setTimeout(() => { lgLast = Date.now(); lgStart(); }, ms == null ? 90 : ms);
+}
+/* 自测探针用: 报"库里那个镜片现在真实持有的参数"(不是我以为的), 见 tools/probe_glass_sliders.mjs */
+window.__lgDebug = () => {
+  const lens = lgLenses.find(l => l && l.options);
+  if (!lens) return null;
+  const o = lens.options;
+  const sel = lgTargets();
+  return [o.refraction, o.bevelDepth, o.frost, lgLenses.length,
+          document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes];
+};
+/* 探针专用: 换分辨率重建, 用来量帧率 */
+window.__lgRes = r => { lgResOverride = r || 0; lgRebuild(0); };
+function lgWatch() {
+  if (typeof MutationObserver !== 'function') return;
+  const mo = new MutationObserver(muts => {
+    // 库自己往里插 canvas(镜片本体), 这种变动不算内容变动, 不然会无限重建
+    const onlyCanvas = muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeName === 'CANVAS'));
+    if (onlyCanvas) return;
+    if (Date.now() - lgLast < 400) return;
+    lgRebuild(160);
+  });
+  for (const sel of ['.main', '.sidebar', 'footer.player']) {
+    const el = document.querySelector(sel);
+    if (el) mo.observe(el, { childList: true, subtree: true });
+  }
 }
 
 /* 网页壁纸: 整目录搬进来, 相对路径才对得上 */
@@ -2579,6 +2640,8 @@ function applyLook(patch) {
   st.setProperty('--frost-veil', (0.008 + fr * 0.085).toFixed(3));
   st.setProperty('--frost-glow', (0.98 - fr * 0.72).toFixed(2));
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
+  lgLive();                                    // 玻璃强度/磨砂度同步给 liquidGL 的镜片(下一帧生效)
+  if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) lgRebuild(220);
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);

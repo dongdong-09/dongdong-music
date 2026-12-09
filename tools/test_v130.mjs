@@ -223,25 +223,28 @@ const frostLayer = JSON.parse(await evaluate(`(() => {
 check('卡片里有独立的颗粒层(不被 ::after 抢掉)', frostLayer.exists && frostLayer.noise, JSON.stringify(frostLayer));
 check('颗粒层铺满整张卡片且压在内容下面', frostLayer.covers && frostLayer.below === '-1', JSON.stringify(frostLayer));
 
-// 2. 主页每个方块栏目都换成液态玻璃
-const glassBoxes = JSON.parse(await evaluate(`(() => {
+// 2. 玻璃: 现在由 liquidGL 镜片渲染(WebGPU/WebGL 真折射 + 斜面 + 砂面),
+//    CSS backdrop-filter 只在库没加载/不支持时兜底 —— 所以这里断言"镜片真的挂上了"
+const glassBoxes = JSON.parse(await evaluate(`(async () => {
   document.querySelector('.nav-item[data-view="reco"]').click();
+  await new Promise(r => setTimeout(r, 900));   // 镜片是防抖重建的, 等它落地再数
   const glass = [...document.querySelectorAll('.glass')];
-  const frosted = glass.filter(e => {
-    const s = getComputedStyle(e);
-    return /blur\\(/.test(s.backdropFilter) && !/lgLens/.test(s.backdropFilter);
-  }).length;
-  const grainy = glass.filter(e => !!e.querySelector('.frost')).length;
-  const blocks = [...document.querySelectorAll('#view-reco .cards, #view-reco .card, .home-blocks > *, #lookCard, #bgCard')];
-  const blockFrost = blocks.filter(e => {
-    const t = e.closest('.glass') || e;
-    return /blur\\(/.test(getComputedStyle(t).backdropFilter);
-  }).length;
-  return JSON.stringify({ tot: glass.length, frosted, grainy, blocks: blocks.length, blockFrost });
+  const on = document.body.classList.contains('liquid-on');
+  const d = (window.__lgDebug && window.__lgDebug()) || null;
+  const topics = document.querySelectorAll('#view-reco .topic').length;
+  const card = document.querySelector('.glass');
+  const blur = card ? parseFloat(getComputedStyle(card).getPropertyValue('--glass-blur')) || 0 : 0;
+  return JSON.stringify({
+    tot: glass.length, on, engines: typeof window.liquidGL,
+    lenses: d ? d[3] : 0, sel: d ? d[5] : 0, view: d ? d[6] : null, topics, blur,
+    grainy: glass.filter(e => !!e.querySelector('.frost')).length,
+  });
 })()`));
-check('所有玻璃都是磨砂(带虚化, 不再有折射)', glassBoxes.tot > 0 && glassBoxes.frosted === glassBoxes.tot, JSON.stringify(glassBoxes));
+check('玻璃换成 liquidGL 镜片渲染(body 进入 liquid-on)', glassBoxes.on === true && glassBoxes.engines === 'function', JSON.stringify(glassBoxes));
+check('镜片真的挂上了(≥10 个: 侧栏 + 播放条 + 首页方块)', glassBoxes.lenses >= 10 && glassBoxes.sel >= 10, JSON.stringify(glassBoxes));
+check('首页方块栏目进了镜片目标集', glassBoxes.topics > 0 && glassBoxes.sel >= glassBoxes.topics, JSON.stringify(glassBoxes));
+check('CSS 兜底参数还在(库没加载出来时照旧磨砂)', glassBoxes.blur > 0, JSON.stringify(glassBoxes));
 check('每块玻璃都带颗粒层', glassBoxes.grainy === glassBoxes.tot, JSON.stringify(glassBoxes));
-check('首页方块栏目也吃到这份材质', glassBoxes.blockFrost > 0, JSON.stringify(glassBoxes));
 
 // 2.5 磨砂度可调: 拉高拉低玻璃参数真的跟着变, 而且要变够明显(不然等于没做)
 check('设置页有磨砂度滑块', await evaluate("!!document.querySelector('#setFrost')"));
@@ -265,6 +268,21 @@ check('磨砂度 100 时颗粒够浓(≥0.25)且饱和/罩色/高光都跟着走
 check('磨砂度 0 时是干净通透的(几乎不虚化/没颗粒)',
   blurNum(frostVars.low[0]) <= 2.5 && blurNum(frostVars.low[1]) <= 0.001 && blurNum(frostVars.low[4]) >= 0.9,
   `虚化 ${frostVars.low[0]} 颗粒 ${frostVars.low[1]} 高光 ${frostVars.low[4]}`);
+// 同一组滑块也要真的推着 liquidGL 的镜片走(读镜片对象自己持有的参数, 不是我以为的)
+const lensVars = JSON.parse(await evaluate(`(() => {
+  const out = {};
+  const grab = () => { const d = window.__lgDebug && window.__lgDebug(); return d ? [d[0], d[1], d[2]] : null; };
+  applyLook({ frost: 0, glass: 0 });   out.low = grab();
+  applyLook({ frost: 100 });           out.fHigh = grab();
+  applyLook({ glass: 100 });           out.gHigh = grab();
+  return JSON.stringify(out);
+})()`));
+check('镜片参数跟着「磨砂度」走(0 → 10px 砂面)',
+  !!lensVars.low && !!lensVars.fHigh && lensVars.fHigh[2] > lensVars.low[2] && lensVars.fHigh[2] >= 8,
+  JSON.stringify(lensVars));
+check('镜片参数跟着「玻璃强度」走(折射与斜面一起拉大)',
+  !!lensVars.gHigh && lensVars.gHigh[0] > lensVars.fHigh[0] && lensVars.gHigh[1] > lensVars.fHigh[1],
+  JSON.stringify(lensVars));
 const frostDrag = JSON.parse(await evaluate(`(() => {
   const el = document.querySelector('#setFrost');           // 走滑块本身这条路, 不是直接调 applyLook
   el.value = 80; el.dispatchEvent(new Event('input', { bubbles: true }));

@@ -509,14 +509,9 @@
   </div>
 </div>
 
-<!-- 液态玻璃的折射滤镜：位移图由 app.js 现画一张（圆角矩形的折射剖面）塞进 feImage -->
-<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false">
-  <filter id="lgLens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB" filterUnits="objectBoundingBox" primitiveUnits="userSpaceOnUse">
-    <feImage id="lgMap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="lgm"/>
-    <feDisplacementMap id="lgDisp" in="SourceGraphic" in2="lgm" scale="22" xChannelSelector="R" yChannelSelector="G"/>
-  </filter>
-</svg>
-
+<!-- 液态玻璃：上游库 liquidGL v3.0.0 (MIT, github.com/naughtyduk/liquidGL)，WebGPU/WebGL 真折射，
+     不支持的机器它会自己降级成 CSS backdrop-filter。见 web/vendor/liquidGL.LICENSE.txt -->
+<script src="/web/vendor/liquidGL.js"></script>
 <script src="/web/app.js"></script>
 </body>
 </html>
