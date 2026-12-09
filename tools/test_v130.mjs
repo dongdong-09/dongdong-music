@@ -99,6 +99,23 @@ for (let i = 0; i < 60; i++) {
 }
 console.log(`页面就绪: ${await evaluate('location.href')}  body=${await evaluate('document.body.innerHTML.length')}`);
 
+// 记录每一次 applyLook 调用: 今天出过一次"套件跑完把用户的玻璃强度/模糊度写成了别的值",
+// 有日志才能指名道姓, 不用猜。
+await evaluate(`(() => {
+  const orig = window.applyLook;
+  window.__lookLog = [[0, 'boot', JSON.stringify(S.look)]];
+  let n = 0;
+  window.applyLook = function (l) {
+    try {
+      const after = Object.assign({}, S.look, l || {});
+      window.__lookLog.push([++n, Object.keys(l || {}).join(','),
+        'glass=' + after.glass + ' frost=' + after.frost]);
+    } catch (e) { }
+    return orig.apply(this, arguments);
+  };
+  return 'tracer-ok';
+})()`);
+
 console.log('\n[1] 播放条图形按钮 / 全屏歌词入口');
 check('topbar 的 #btnFs 已删除', !(await evaluate("!!document.querySelector('#btnFs')")));
 check('播放条 #btnFs2 已删除', !(await evaluate("!!document.querySelector('#btnFs2')")));
@@ -550,6 +567,15 @@ await sleep(2500);
 await shot('v1.3.0-播放条.png');
 
 console.log('\n================ 结果 ================');
+// 谁改过外观: 打印 applyLook 调用轨迹(证明本脚本自己没乱写, 以及写的时候是什么值)
+try {
+  const log = await evaluate("JSON.stringify(window.__lookLog || [])");
+  const rows = JSON.parse(log);
+  if (rows.length) {
+    console.log(`   本次跑动里 applyLook 调了 ${rows.length - 1} 次, 最后几次: ` +
+      rows.slice(-4).map(r => `[${r[0]}]${r[1]} ${r[2]}`).join('  '));
+  }
+} catch (e) { }
 if (originalLook && originalLook !== '{}') {
   // 写回去必须复核: 这一步以前是"发出去就算成功", 有一次静默失败,
   // 把用户的外观(玻璃强度/磨砂度)留在了测试中间态 —— 现在写完读回来逐字段比, 不一样就再写。
