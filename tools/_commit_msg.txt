@@ -1,0 +1,15 @@
+卡片折射回来了, 模糊铺满全站玻璃面
+
+- 上一轮只覆盖 .glass/.topic/.pl-item/.pl-top: 列表行 .row(17 个)、表头 .cl-head(6 个)、
+  .we-card/.qd-item/.album 全是 backdrop-filter:none, 一点模糊都没有。现在一起上。
+- 玻璃质感用现成方案: CSS backdrop-filter url(#ddRefract) + SVG 位移滤镜(feImage 位移图 +
+  feDisplacementMap), 依据 github.com/nikdelvin/liquid-glass(MIT, 纯 CSS + SVG 滤镜, Chrome/Edge
+  76+ 完整支持)。不占 WebGL 上下文, 多少张卡片都能上, 所以不必再靠"镜片上限 + 兜底"凑合。
+- 位移图 128x128 烘成 data URI 静态写在 index.html 的 body 开头: 必须先于任何样式计算存在,
+  否则 url() 解析不到会被丢弃(实测: 运行时挂载时可见卡片只剩纯模糊)。
+- 删掉上一轮那条 3 类名的 .lg-plain 规则: 它优先级更高却不带 url(), 是 .glass/.topic 拿不到折射的原因。
+- 斜面高光还给 .glass; 歌词面板/QQ 抽屉用同样的折射 + 原有的大 blur。
+- 折射强度跟"模糊度"滑块联动, 上限 28px(当前设置约 11px)。
+- 实测: 全站玻璃面 card.glass x14 / topic x18 / row x17 / cl-head x6 / hero / searchbox / modal /
+  fs-bar / pl-top / 歌词 / 抽屉 全部 url(#ddRefract), 侧边栏与播放条仍走 WebGL 镜片;
+  滚动 69 帧 中位 8.4ms / p95 18.6ms / 超 33ms 1 帧。

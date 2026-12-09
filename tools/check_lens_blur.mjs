@@ -67,23 +67,41 @@ try {
   console.log('  播放条取样区: ' + JSON.stringify(clip) + '  (播放条 ' + Math.round(b.w) + 'x' + Math.round(b.h) + ')');
 
   const before = await shot(clip, 'g-bar-before.png');
-  const table = await evaluate(`(() => {
-    const out = [];
-    document.querySelectorAll('#view-reco .glass, #view-reco .topic, .sidebar.glass, footer.player.glass').forEach(el => {
-      const cs = getComputedStyle(el);
-      out.push({
-        el: el.className.split(' ').slice(0, 2).join('.') + '#' + (el.id || '-'),
-        plain: el.classList.contains('lg-plain'),          // 没抢到 WebGL 镜片
-        bd: (cs.backdropFilter || cs.webkitBackdropFilter || 'none').slice(0, 34),
-      });
+  // 滚动 70 帧的帧时间: SVG 位移滤镜加在几十个玻璃面上, 必须确认没把滚动拖卡
+  const fps = await evaluate(`(async () => {
+    const v = document.querySelector('section.view');
+    if (!v) return 'no-view';
+    const t = []; let last = performance.now(), n = 0;
+    await new Promise(res => {
+      const step = () => {
+        const now = performance.now(); t.push(now - last); last = now; n++;
+        v.scrollTop += 3;
+        if (n < 70) requestAnimationFrame(step); else res();
+      };
+      requestAnimationFrame(step);
     });
-    return JSON.stringify(out);
+    t.shift(); t.sort((a, b) => a - b);
+    const q = p => t[Math.min(t.length - 1, Math.floor(t.length * p))];
+    return JSON.stringify({ 中位: +q(0.5).toFixed(1), p95: +q(0.95).toFixed(1),
+      最差: +t[t.length - 1].toFixed(1), 超33ms: t.filter(x => x > 33).length, 帧数: t.length });
   })()`);
-  const rows = JSON.parse(table);
-  console.log('  卡片 / 玻璃面共 ' + rows.length + ' 个:');
-  for (const r of rows) {
-    console.log('    ' + (r.plain ? 'CSS 兜底 ' : 'WebGL镜片') + '  ' + r.bd.padEnd(34) + '  ' + r.el);
-  }
+  console.log('  滚动帧时间(ms): ' + fps);
+  const table = await evaluate(`(() => {
+    const seen = new Map();
+    document.querySelectorAll('.glass, .topic, .pl-item, .pl-top, .we-card, .row, .cl-head, .qd-item, [class*=glass]').forEach(el => {
+      const cs = getComputedStyle(el);
+      const key = (el.className || '(无类名)').toString().split(' ').filter(c => c && !/lg-plain|lg-lens/.test(c)).join('.') || '(无类名)';
+      const bd = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+      const kind = /none/.test(bd) ? 'none' : (/url\\(/.test(bd) ? 'url(折射)' : 'blur(纯糊)');
+      const k = key + '  ->  ' + kind;
+      const o = seen.get(k) || { n: 0, bd };
+      o.n++;
+      seen.set(k, o);
+    });
+    return JSON.stringify([...seen.entries()].map(([k, v]) => k + '   x' + v.n + '   [' + v.bd.slice(0, 40) + ']').sort());
+  })()`);
+  console.log('  全站玻璃面/卡片类名统计:');
+  for (const line of JSON.parse(table)) console.log('    ' + line);
   const scrolled = await evaluate(`(() => {
     const v = document.querySelector('section.view');
     if (!v) return 'no-view';

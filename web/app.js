@@ -2634,6 +2634,19 @@ function lgLumSample() {
   }
   lgLumTimer = setTimeout(lgLumSample, 250);
 }
+// ---- 折射(玻璃质感): 滤镜本体静态写在 index.html 里(必须先于任何样式计算存在,
+// 否则 url(#ddRefract) 会被丢掉、卡片只剩纯模糊), 这里只跟着"模糊度"滑块同步位移强度。
+function ddRefractScale() {
+  const f = document.getElementById('ddRefract');
+  if (!f) return;
+  const dm = f.querySelector('feDisplacementMap');
+  if (dm) dm.setAttribute('scale', String(Math.min(28, Math.round(lgBlurPx() * 3.5))));
+}
+
+function ddRefractBoot() {
+  try { ddRefractScale(); } catch (e) { }
+}
+
 function lgLumStart() { if (!lgLumTimer) lgLumSample(); }
 
 window.__bgBlurProbe = () => ({
@@ -2733,7 +2746,10 @@ function lgSync() {
   }
   for (const el of [...want].sort(lgPriority)) lgAdd(el);
   // 没镜片的玻璃面一律走 CSS backdrop-filter(卡片都在这里)
-  for (const el of document.querySelectorAll('.glass, .topic, .pl-item, .pl-top'))
+  ddRefractBoot();   // 万一顶层那次没挂上(设置还没初始化), 这里补一次
+  // .row / .cl-head / .we-card / .qd-item / .album 这些之前漏了, 一起上模糊
+  for (const el of document.querySelectorAll(
+    '.glass, .topic, .pl-item, .pl-top, .row, .cl-head, .we-card, .qd-item, .album'))
     el.classList.toggle('lg-plain', !lgMap.has(el));
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
@@ -2935,6 +2951,7 @@ function applyBackground() {
   document.documentElement.style.setProperty('--bg-blur', blur + 'px');
   // 没镜片的卡片走 CSS 模糊: 库的采样半径是 frost*4, CSS blur 取它的一半看着最接近
   document.documentElement.style.setProperty('--lg-plain-blur', Math.round(lgBlurPx() * 2) + 'px');
+  try { ddRefractScale(); } catch (e) { }
   document.body.classList.toggle('bg-blur', blur > 0);
   bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
   let src = '', video = false, key = '', webDir = '', live = true, how = '';
