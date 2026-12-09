@@ -92,6 +92,10 @@ try {
   })()`);
   await sleep(900);
   const after = await shot(clip, 'g-bar-after.png');
+  const full = await send('Page.captureScreenshot', { format: 'png' });
+  const fullPath = path.join(OUT, 'g-cards-final.png');
+  fs.writeFileSync(fullPath, Buffer.from(full.data, 'base64'));
+  console.log('  整窗截图: ' + fullPath);
   console.log('  滚动位移: ' + scrolled);
   console.log('  前: ' + before);
   console.log('  后: ' + after);

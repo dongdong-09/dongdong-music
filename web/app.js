@@ -2541,14 +2541,9 @@ function lgWantRes() {
 /* 当前该有镜片的元素: 侧栏 + 播放条 + 当前视图里的玻璃/方块/歌单卡。
    这只决定"新建", 不决定"保留" —— 切走的视图镜片留着, 切回来零成本、不闪。 */
 function lgTargets() {
-  const view = '#view-' + (S.view || 'reco');
-  // .sidebar 没有 id(是 <aside class="sidebar glass">), 之前写 '#sidebar.glass' 一个都没匹配上 ——
-  // 侧边栏因此从来没进过镜片目标, 这就是"左边侧边栏没有玻璃效果"的真因。
-  return [
-    '.sidebar.glass', 'footer.player.glass',
-    view + ' .glass:not(.hidden)',
-    view + ' .topic', view + ' .pl-item', view + ' .pl-top',
-  ].join(', ');
+  // 卡片一律走现成的 CSS backdrop-filter(见 style.css 的 .lg-plain): 均匀、实时、不受
+  // WebGL 上下文数量限制。镜片只留给侧边栏和播放条 —— 固定框架, 才值得那点折射和斜面高光。
+  return '.sidebar.glass, footer.player.glass';
 }
 const LG_KEEP = '.glass, .topic, .pl-item, .pl-top';   // 还在这些里面就留着镜片
 /* 一个镜片就是一个 WebGL 上下文, Chrome 一页只允许十几个, 超了会把**最老的那个丢掉** ——
@@ -2737,7 +2732,9 @@ function lgSync() {
     if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
   }
   for (const el of [...want].sort(lgPriority)) lgAdd(el);
-  for (const el of want) el.classList.toggle('lg-plain', !lgMap.has(el));   // 没镜片的用 CSS 糊
+  // 没镜片的玻璃面一律走 CSS backdrop-filter(卡片都在这里)
+  for (const el of document.querySelectorAll('.glass, .topic, .pl-item, .pl-top'))
+    el.classList.toggle('lg-plain', !lgMap.has(el));
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
   lgLumStart();
