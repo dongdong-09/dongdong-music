@@ -68,6 +68,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 .num { width: 74px; }
 
 /* ---------------- 律动背景 ---------------- */
+/* 全屏糊图(StackBlur 算的): 垫在整页底下(页面背景盖住它, 肉眼看不见), 只有镜片会采样它。
+   外面包一层普通 div 当快照目标。不能 display:none: 库要拿它的 rect 定快照尺寸。 */
+#bgBlurWrap { position: fixed; inset: 0; z-index: -1; pointer-events: none; }
+#bgBlur { width: 100%; height: 100%; display: block; }
 .bg { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
 .blob {
   position: absolute; border-radius: 50%; filter: blur(70px); opacity: .55;
@@ -243,6 +247,10 @@ body.liquid-on .pl-top {
 .view.enter[data-dir=down] > * { animation-name: riseIn; }
 @keyframes riseIn { from { opacity: 0; transform: translate3d(0, 26px, 0) scale(.975); filter: blur(7px); } to { opacity: 1; transform: none; filter: none; } }
 @keyframes riseInUp { from { opacity: 0; transform: translate3d(0, -24px, 0) scale(.975); filter: blur(7px); } to { opacity: 1; transform: none; filter: none; } }
+/* 列表/卡片群一次性渲染进来时的错峰淡入(见 app.js 里的进场补间观察器) */
+.just-in { animation: justIn .42s var(--ease) both; animation-delay: calc(var(--i, 0) * 26ms); }
+@keyframes justIn { from { opacity: 0; transform: translate3d(0, 10px, 0) scale(.985); } to { opacity: 1; transform: none; } }
+body.no-motion .just-in { animation: none; }
 .view::-webkit-scrollbar, .list::-webkit-scrollbar, .lyrics-body::-webkit-scrollbar { width: 9px; }
 .view::-webkit-scrollbar-thumb, .list::-webkit-scrollbar-thumb, .lyrics-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); border-radius: 9px; }
 .view::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .26); }
