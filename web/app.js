@@ -229,7 +229,7 @@ $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
    出现"的 —— 这就是"瞬切"。这里用一个观察器统一兜住: 一次批量加进来 ≥2 个平级元素(说明是
    列表/卡片群在渲染)就给它们打上 just-in, 按顺序错峰淡入; 只加一个的不动(免得每次状态更新
    都闪一下)。歌词、律动、菜单这些本来就会频繁重渲的区域排除在外。 */
-const STAGGER_SKIP = '.lyrics-body, .lyric-track, #lyricBox, .viz-wrap, .menu, .submenu, #bgPic, #bgBlurWrap, .toast';
+const STAGGER_SKIP = '.lyrics-body, .lyric-track, #lyricBox, .viz-wrap, .menu, .submenu, #bgPic, .toast';
 const STAGGER_PICK = 'li, tr, .row, .topic, .card, .pl-card, .cl-item, .pick-row, .chip, .swatch, .cache-item, .ver-line, .song-row';
 let staggerClear = 0;
 const staggerRun = muts => {
@@ -2534,9 +2534,6 @@ const LG_OVER_BLUR = 7;         // 两片玻璃重叠时, 上面那一片多糊�
    静态图和纯色背景可以用高分辨率。lgResOverride 给探针比较用。 */
 function lgWantRes() {
   if (lgResOverride) return lgResOverride;
-  // 走糊图那档统一 1 倍: 底图已经是糊过的(没有高频细节), 再按 1.5 倍重传纹理没有任何收益,
-  // 只是每帧白白多传一倍多的像素 —— 滚动时的顿挫就是从这种"白烧"里来的。
-  if (lgUseBlurLib()) return 1;
   const dyn = document.querySelector('#bgPic video, #bgPic canvas, #bgPic iframe');
   return dyn ? 0.75 : 1.5;
 }
@@ -2554,13 +2551,32 @@ function lgTargets() {
   ].join(', ');
 }
 const LG_KEEP = '.glass, .topic, .pl-item, .pl-top';   // 还在这些里面就留着镜片
+/* 一个镜片就是一个 WebGL 上下文, Chrome 一页只允许十几个, 超了会把**最老的那个丢掉** ——
+   那几张卡片的玻璃会僵在上一次的画面(换壁纸也不跟), 或者整块没有玻璃。所以只给最该有玻璃的
+   前 LG_MAX 个挂镜片: 侧边栏、播放条优先, 其余按面积从大到小(隐藏的页面天然排在最后)。
+   满员时先淘汰不可见的(切走的页面)给它腾位置。 */
+const LG_MAX = 12;
+function lgPriority(a, b) {
+  const rank = el => (el.matches('.sidebar.glass') ? 0 : el.matches('footer.player.glass') ? 1 : 2);
+  if (rank(a) !== rank(b)) return rank(a) - rank(b);
+  const area = el => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+  return area(b) - area(a);
+}
+function lgEvictHidden() {
+  if (lgMap.size < LG_MAX) return true;
+  for (const [el, lens] of lgMap) {
+    const gone = !el.isConnected || !el.getClientRects().length;
+    if (gone) { try { lens.destroy(); } catch (e) { } lgMap.delete(el); return true; }
+  }
+  return false;
+}
 
 function lgSelFor(el) {                 // 一次只加一个元素, 得给它一个唯一选择器
   if (!el.dataset.lgid) el.dataset.lgid = String(++lgSeq);
   return '[data-lgid="' + el.dataset.lgid + '"]';
 }
 /* 模糊度: 库的 frost 就是高斯模糊(着色器里 radius = u_frost * 4), 不是颗粒。
-   磨砂度那个滑块现在直接当"高斯模糊"用, 0 → 14px。 */
+   滑块 0..100 → frost 0..14 → 实际采样半径 0..56px。 */
 function lgBlurPx() {
   const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
   return Math.pow(fr, 1.3) * 14;
@@ -2568,39 +2584,20 @@ function lgBlurPx() {
 function lgGlassStrength() {
   return Math.max(0, Math.min(100, +((S.look || {}).glass) || 0)) / 100;
 }
-/* ---------- 底图: 一张全屏糊图 + 亮度采样 ----------
-   为什么要这张图: 库默认每帧把**整个页面**栅格化成快照再给镜片采样, 又贵又"死" ——
-   换壁纸后它还拿着上一张的纹理(要重启才更新), 页面滚动时每帧重栅格化就是卡顿的来源。
-   换成: 把当前壁纸缩到 1/4 → StackBlur 糊一遍(现成的库, github.com/flozz/StackBlur, MIT,
-   1312★) → 放大贴回一张全屏 canvas。镜片只采样这一张, 每帧一次 drawImage 就够。
-   附带的好处: 这张小图顺手给出**底图平均亮度**, 白纱跟着亮度走 —— 壁纸变暗玻璃就不会
-   还那么亮。图垫在 z-index:-1(页面背景盖住它, 肉眼看不见), 只有镜片会采样。 */
-const bgBlur = document.createElement('canvas');
-bgBlur.id = 'bgBlur';
-bgBlur.setAttribute('aria-hidden', 'true');
-// 外面包一层普通 div 当快照目标: 直接拿 <canvas> 当 snapshot 会走库的另一条路, 绕开
-const bgBlurWrap = document.createElement('div');
-bgBlurWrap.id = 'bgBlurWrap';
-bgBlurWrap.setAttribute('aria-hidden', 'true');
-bgBlurWrap.appendChild(bgBlur);
-const bgBlurCtx = bgBlur.getContext('2d');
-const bgBlurSyn = document.createElement('canvas');                       // 缩小的糊图(1/4)
-const bgBlurSynCtx = bgBlurSyn.getContext('2d', { alpha: false });
-const bgBlurLumC = document.createElement('canvas');                      // 16×9, 只为取平均亮度
-bgBlurLumC.width = 16; bgBlurLumC.height = 9;
-const bgBlurLumCtx = bgBlurLumC.getContext('2d', { willReadFrequently: true });
-let bgBlurTick = 0, bgBlurRaf = 0, bgBlurRadius = -1, bgBlurErr = '',
-    bgBlurBadSrc = null, bgBlurLum = -1, bgBlurDrawnAt = 0, bgBlurFrame = 0;
+/* ---------- 底图平均亮度: 只为"白纱跟着壁纸亮度走" ----------
+   玻璃的糊**由库自己算**: 镜片采样整页(snapshot: 'body'), 每张卡片糊掉的是它背后真实的画面
+   —— 滚动时压在卡片下面的内容、别的卡片、封面图, 全会跟着糊。这才是"卡片的模糊"; 把壁纸
+   提前糊一遍再喂给镜片, 只会让卡片退化成"显示同一张糊壁纸"。背景模糊另有独立的一套
+   (body.bg-blur + --bg-blur CSS), 与这里无关。
+   这里只留一件小事: 每 0.25 秒量一次壁纸平均亮度, 白纱按亮度缩放(壁纸暗下来, 玻璃就不会
+   还那么亮)。16×9、4 次/秒, 比"每帧回读整屏"便宜得多。 */
+const lgLumC = document.createElement('canvas');
+lgLumC.width = 16; lgLumC.height = 9;
+const lgLumCtx = lgLumC.getContext('2d', { willReadFrequently: true });
+let lgLum = -1, lgLumTimer = 0, lgLumErr = '', lgLumAt = 0;
 
-function lgBlurSource() { return document.querySelector('#bgPic video, #bgPic img, #bgPic canvas'); }
-/* 走不走这张糊图。判定**只看配置**、不去查 DOM —— 查 DOM 会随壁纸重建而抖,
-   一抖就整批重建镜片。某个源画不进 canvas(跨域污染之类)就记住它, 那一档退回库自带模糊。 */
-function lgUseBlurLib() {
-  const lk = S.look || {};
-  const want = lk.bg_kind === 'image' || lk.bg_kind === 'wallpaper';
-  return want && !bgBlurBadSrc && typeof window.StackBlur !== 'undefined';
-}
-function lgBaseFrost() { return lgUseBlurLib() ? 0 : lgBlurPx(); }
+function lgLumSrc() { return document.querySelector('#bgPic video, #bgPic img, #bgPic canvas'); }
+function lgBaseFrost() { return lgBlurPx(); }
 
 /* 白纱跟着底图亮度走: 底图越暗, 白纱越薄(壁纸暗下来玻璃还那么亮就是这里没跟上)。
    lum 0.7 左右时正好是原来那对固定值(0.12 / 0.05), 亮壁纸不变、暗壁纸明显收。 */
@@ -2613,132 +2610,64 @@ function lgIsEdge(el) { return el.classList.contains('sidebar') || el.tagName ==
 function lgTintNow() {
   for (const [el, lens] of lgMap) {
     const o = lens && lens.options; if (!o) continue;
-    o.tint = lgTintPx(lgIsEdge(el), bgBlurLum);
+    o.tint = lgTintPx(lgIsEdge(el), lgLum);
   }
 }
 
-function lgBlurSynth() {
-  const src = lgBlurSource();
-  const vw = Math.max(1, Math.round(window.innerWidth)), vh = Math.max(1, Math.round(window.innerHeight));
-  if (!src) {
-    // 壁纸还没就位(或它画不进 canvas): 给一张纯色底, 别让玻璃黑着
-    if (bgBlur.width !== vw || bgBlur.height !== vh) { bgBlur.width = vw; bgBlur.height = vh; }
-    if (!bgBlurDrawnAt) { bgBlurCtx.fillStyle = '#06060c'; bgBlurCtx.fillRect(0, 0, vw, vh); bgBlurDrawnAt = performance.now(); }
-    return true;
-  }
-  if (typeof window.StackBlur === 'undefined') return false;
+function lgLumSample() {
+  lgLumTimer = 0;
+  const src = lgLumSrc();
+  const iw = src && (src.videoWidth || src.naturalWidth || src.width || 0);
+  const ih = src && (src.videoHeight || src.naturalHeight || src.height || 0);
+  if (!iw || !ih || (src.tagName === 'VIDEO' && src.readyState < 2)) { lgLumTimer = setTimeout(lgLumSample, 500); return; }
   try {
-    const sw = Math.max(48, Math.min(480, Math.round(vw / 4)));          // JS 实现, 缩到这么小才够快
-    const sh = Math.max(27, Math.round(sw * vh / vw));
-    if (bgBlurSyn.width !== sw || bgBlurSyn.height !== sh) { bgBlurSyn.width = sw; bgBlurSyn.height = sh; }
-    const iw = src.videoWidth || src.naturalWidth || src.width || sw;    // cover 裁剪, 跟屏幕上看到的一致
-    const ih = src.videoHeight || src.naturalHeight || src.height || sh;
-    const k = Math.max(sw / iw, sh / ih);
-    bgBlurSynCtx.drawImage(src, (sw - iw * k) / 2, (sh - ih * k) / 2, iw * k, ih * k);
-    // 半径照库里的比例折算: 它着色器里 radius = u_frost * 4.0
-    const r = Math.max(1, Math.round((lgBlurPx() * 4 + Math.max(0, +(S.look || {}).bg_blur || 0)) * (sw / vw)));
-    bgBlurRadius = r;
-    window.StackBlur.canvasRGBA(bgBlurSyn, 0, 0, sw, sh, r);
-    const dim = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--bg-dim')) || 0;
-    if (dim > 0) { bgBlurSynCtx.fillStyle = 'rgba(6,6,12,' + Math.min(1, dim) + ')'; bgBlurSynCtx.fillRect(0, 0, sw, sh); }
-    if (bgBlur.width !== vw || bgBlur.height !== vh) { bgBlur.width = vw; bgBlur.height = vh; }
-    bgBlurCtx.clearRect(0, 0, vw, vh);
-    bgBlurCtx.imageSmoothingEnabled = true;
-    bgBlurCtx.imageSmoothingQuality = 'high';
-    bgBlurCtx.drawImage(bgBlurSyn, 0, 0, vw, vh);                        // 放大贴回(双线性, 更细腻)
-    bgBlurDrawnAt = performance.now();
-    bgBlurFrame++;
-    // 亮度**不要每帧都量**: getImageData 是 GPU→CPU 同步回读, 每帧做一次会造成十几毫秒的
-    // 停顿(实测滚动 p95 从 10ms 掉到 25ms)。亮度本身变化很慢, 每 8 帧(≈0.27s)量一次足够。
-    if (bgBlurFrame % 8 === 0 || bgBlurLum < 0) {
-      const p = (bgBlurLumCtx.drawImage(bgBlurSyn, 0, 0, 16, 9), bgBlurLumCtx.getImageData(0, 0, 16, 9).data);
-      let s = 0;
-      for (let i = 0; i < p.length; i += 4) s += (0.2126 * p[i] + 0.7152 * p[i + 1] + 0.0722 * p[i + 2]) / 255;
-      const lum = s / 144;
-      if (Math.abs(lum - bgBlurLum) > 0.006) { bgBlurLum = lum; lgTintNow(); }
-    }
-    bgBlurErr = '';
+    const k = Math.max(16 / iw, 9 / ih);                                   // cover 裁剪, 跟屏幕上看到的一致
+    lgLumCtx.clearRect(0, 0, 16, 9);
+    lgLumCtx.drawImage(src, (16 - iw * k) / 2, (9 - ih * k) / 2, iw * k, ih * k);
+    const p = lgLumCtx.getImageData(0, 0, 16, 9).data;
+    let s = 0;
+    for (let i = 0; i < p.length; i += 4) s += (0.2126 * p[i] + 0.7152 * p[i + 1] + 0.0722 * p[i + 2]) / 255;
+    const lum = s / 144;
+    lgLumAt = performance.now();
+    lgLumErr = '';
+    if (Math.abs(lum - lgLum) > 0.006) { lgLum = lum; lgTintNow(); }
   } catch (e) {
-    const msg = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
-    if (msg !== bgBlurErr) { bgBlurErr = msg; console.warn('冬冬音乐: 底图模糊不可用, 退回库里那套 ->', msg); }
-    if (bgBlurBadSrc !== src) { bgBlurBadSrc = src; lgSyncSoon(80); }
-    return false;
+    // 画不进 canvas(跨域污染之类): 记下原因, 白纱退回默认档, 玻璃本身照常
+    lgLumErr = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
+    lgLumAt = performance.now();
+    if (lgLum < 0) { lgLum = 0.35; lgTintNow(); }
   }
-  return true;
+  lgLumTimer = setTimeout(lgLumSample, 250);
 }
-/* 让渲染器重新取一次景 —— 它取的就是这张 canvas(一次 drawImage, 很便宜)。
-   换壁纸/视频在动的时候, 靠这一步玻璃才会跟着变实时(不然就是上一张的旧纹理)。 */
-let bgBlurCapBusy = false;
-function lgBlurRecapture() {
-  const r = window.__liquidGLRenderer__;
-  if (!r || typeof r.captureSnapshot !== 'function' || bgBlurCapBusy) return;
-  bgBlurCapBusy = true;
-  try { Promise.resolve(r.captureSnapshot()).catch(() => { }).then(() => { bgBlurCapBusy = false; }); }
-  catch (e) { bgBlurCapBusy = false; }
-}
-function lgBlurLoop() {
-  bgBlurRaf = 0;
-  // 换壁纸时那层背景可能被整体重建, 我们的图会被一起摘掉 —— 发现掉了就重新挂回去,
-  // 否则镜片的采样目标没了, 玻璃会整块变黑(这正是"切换壁纸后玻璃不对"的一种表现)。
-  if (lgUseBlurLib() && !bgBlurWrap.isConnected) lgBlurStart();
-  if (lgUseBlurLib() && !document.hidden) {
-    const now = performance.now();
-    if (now - bgBlurTick > 33) { bgBlurTick = now; if (lgBlurSynth()) lgBlurRecapture(); }   // 30fps 够用
-  } else if (bgBlur.width !== 1) {
-    // 关掉时缩成 1×1 并清空 —— 但**不能** display:none: 库要拿它的 rect 定快照尺寸
-    bgBlur.width = 1; bgBlur.height = 1; bgBlurCtx.clearRect(0, 0, 1, 1); bgBlurDrawnAt = 0;
-  }
-  bgBlurRaf = requestAnimationFrame(lgBlurLoop);
-}
-function lgBlurStart() {
-  if (!bgBlurWrap.isConnected) {
-    const anchor = document.querySelector('#bgPic');
-    if (anchor) anchor.after(bgBlurWrap); else document.body.appendChild(bgBlurWrap);
-  }
-  if (!bgBlurRaf && !document.hidden) bgBlurRaf = requestAnimationFrame(lgBlurLoop);
-}
-// 页面在隐藏状态下启动(最小化到托盘、窗口在后台)时, rAF 不会跑, 上面那句就排不上队 ——
-// 等它重新可见时补一次, 否则底图永远是空的, 玻璃会一直黑着。
-document.addEventListener('visibilitychange', () => { if (!document.hidden) lgBlurStart(); });
-window.addEventListener('resize', lgBlurStart);
+function lgLumStart() { if (!lgLumTimer) lgLumSample(); }
+
+window.__bgBlurProbe = () => ({
+  err: lgLumErr, radius: -1, canvas: '16x9', frame: 0,
+  drawnAgoMs: lgLumAt ? Math.round(performance.now() - lgLumAt) : null,
+  lum: lgLum < 0 ? null : +lgLum.toFixed(3), hf: null,
+});
+
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) lgLumStart(); });
+window.addEventListener('resize', lgLumStart);
 /* 探针用: 报底图现在的实际状况(有没有糊、糊了多少像素、平均亮度多少) */
-window.__bgBlurProbe = () => {
-  const c = document.querySelector('#bgBlur');
-  if (!c) return null;
-  let hf = null;
-  try {
-    const g = c.getContext('2d');
-    const n = 120, x0 = Math.max(0, Math.round(c.width / 2)), y0 = Math.max(0, Math.round(c.height / 2));
-    const d = g.getImageData(x0, y0, n, n).data;
-    const L = i => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    let tot = 0, cnt = 0;
-    for (let y = 1; y < n - 1; y++) for (let x = 1; x < n - 1; x++) {
-      const i = (y * n + x) * 4;
-      tot += Math.abs(4 * L(i) - L(i - 4) - L(i + 4) - L(i - n * 4) - L(i + n * 4)); cnt++;
-    }
-    hf = tot / Math.max(1, cnt);
-  } catch (e) { hf = 'read-fail: ' + (e && e.name); }
-  return { err: bgBlurErr, radius: bgBlurRadius, canvas: c.width + 'x' + c.height,
-           frame: bgBlurFrame, drawnAgoMs: bgBlurDrawnAt ? Math.round(performance.now() - bgBlurDrawnAt) : null,
-           lum: bgBlurLum < 0 ? null : +bgBlurLum.toFixed(3), hf: hf };
-};
 function lgOptsFor(el) {
   const g = lgGlassStrength();
   // 侧栏和播放条底下常年是壁纸边缘(常常很暗), 给一层更实的白纱, 不然"看着像没玻璃"
   const edge = el.classList.contains('sidebar') || el.tagName === 'FOOTER';
   return {
     target: lgSelFor(el),
-    snapshot: lgUseBlurLib() ? '#bgBlurWrap' : 'body',   // 有糊图就采样糊图, 否则采样整页
+    snapshot: 'body',   // 整页: 每张卡片糊的是自己背后的真实画面(滚动时压下去的内容也会被糊), 不是一张提前糊好的壁纸
     engine: 'auto', resolution: lgRes,
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: lgBaseFrost(),                // 糊图那档把模糊交给 StackBlur, 镜片自己不撒点
+    frost: lgBaseFrost(),                // 模糊度滑块直接就是镜片自己的高斯模糊
     aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
     tilt: false, reveal: 'fade',
-    tint: lgTintPx(edge, bgBlurLum),
+    tint: lgTintPx(edge, lgLum),
   };
 }
 /* 滑块动了: 直接改镜片字段。库每帧都从 lens.options 读一次 → 下一帧就变, 不用重建 */
@@ -2746,7 +2675,7 @@ function lgLive(skipBlur) {
   const g = lgGlassStrength();
   for (const [el, lens] of lgMap) {
     const o = lens && lens.options; if (!o) continue;
-    o.tint = lgTintPx(lgIsEdge(el), bgBlurLum);
+    o.tint = lgTintPx(lgIsEdge(el), lgLum);
     o.refraction = 0.004 + g * 0.046;
     o.bevelDepth = 0.030 + g * 0.120;
     o.bevelWidth = 0.120 + g * 0.100;
@@ -2807,14 +2736,15 @@ function lgSync() {
     const keep = el.isConnected && el.matches(LG_KEEP);
     if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
   }
-  for (const el of want) lgAdd(el);
+  for (const el of [...want].sort(lgPriority)) lgAdd(el);
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
-  lgBlurStart();
+  lgLumStart();
   return lgMap.size > 0;
 }
 function lgAdd(el) {
   if (lgMap.has(el)) return;
+  if (!lgEvictHidden()) return;                          // 上下文满了且没有可淘汰的: 宁可不挂
   try {
     const r = window.liquidGL(lgOptsFor(el));
     const lens = Array.isArray(r) ? r[0] : r;
@@ -2849,8 +2779,8 @@ window.__lgDebug = () => {
   return [o.refraction, o.bevelDepth, o.frost, lgMap.size,
           document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes,
           lgCreated, lgOverlapCount,
-          lgUseBlurLib() ? (lgBlurPx() + (o.frost || 0)) : (o.frost || 0),
-          lgUseBlurLib() ? 1 : 0, bgBlur.width + 'x' + bgBlur.height, o.snapshot, o.resolution];
+          o.frost || 0,
+    0, '—', o.snapshot, o.resolution];
 };
 /* 探针专用: 换分辨率重建, 用来量帧率 */
 window.__lgRes = r => { lgResOverride = r || 0; lgEnsureRes(); lgSync(); };
@@ -2860,7 +2790,7 @@ window.__lgFrost = sel => {
   const lens = el && lgMap.get(el);
   if (!lens || !lens.options) return null;
   const o = lens.options;
-  const eff = lgUseBlurLib() ? (lgBlurPx() + (o.frost || 0)) : (o.frost || 0);
+  const eff = o.frost || 0;
   return [eff, lgBlurPx(), lgOverlapCount, o.tint];
 };
 function lgWatch() {

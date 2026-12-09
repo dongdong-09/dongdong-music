@@ -226,43 +226,39 @@ try {
   const E3 = await snapshot();
   console.log('   还原:  lum=' + (E3.blur && E3.blur.lum) + '  tint=' + JSON.stringify(E3.tints));
 
-  console.log('[8] A/B: 糊图管线 vs 库原来的"每帧栅格化整页"(同一个滚动各量一次)');
-  const measureScroll = async () => {
-    const p = (async () => {
-      for (let i = 0; i < 70; i++) {
-        await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 1100, y: 700, deltaX: 0, deltaY: 140, modifiers: 0 });
-        await sleep(3);
-      }
-    })();
-    const out = await send('Runtime.evaluate', {
-      expression: `new Promise(r => { const d = []; let prev = performance.now(); let n = 0;
-        const step = () => { const t = performance.now(); d.push(t - prev); prev = t; n++;
-          if (n < 70) requestAnimationFrame(step);
-          else { d.sort((a,b)=>a-b); r(JSON.stringify({ 中位: +d[Math.floor(d.length/2)].toFixed(1),
-            p95: +d[Math.floor(d.length*0.95)].toFixed(1), 最差: +d[d.length-1].toFixed(1),
-            超过33ms: d.filter(x => x > 33).length })); } };
-        requestAnimationFrame(step); })`, awaitPromise: true, returnByValue: true,
-    });
-    await p;
-    return out.result.value;
-  };
-  await evaluate("(() => { window.__ddSB = window.StackBlur; const el = document.querySelector('section.view'); if (el) el.scrollTop = 0; return 1; })()");
-  await sleep(400);
-  console.log('   A 糊图管线(镜片采样 #bgBlur): ' + await measureScroll());
-  await evaluate("(() => { window.StackBlur = undefined; return 1; })()");     // 让 lgUseBlurLib() 变假 → 退回老路
-  await evaluate("showView('search'); showView('reco'); 1");
-  await sleep(1500);
-  console.log('   当前采样目标: ' + JSON.stringify(await evaluate('JSON.stringify(__lgDebug ? __lgDebug().slice(11) : null)')));
-  await evaluate("(() => { const el = document.querySelector('section.view'); if (el) el.scrollTop = 0; return 1; })()");
-  await sleep(400);
-  console.log('   B 老路(镜片采样整页 body): ' + await measureScroll());
-  await evaluate("(() => { window.StackBlur = window.__ddSB; return 1; })()");
-  await evaluate("showView('search'); showView('reco'); 1");
-  await sleep(1200);
-  console.log('   还原后采样目标: ' + JSON.stringify(await evaluate('JSON.stringify(__lgDebug ? __lgDebug().slice(11) : null)')));
 } catch (e) {
   console.log('   ! ' + e.message);
 } finally {
   try { ws && ws.close(); } catch { }
   try { edge.kill(); } catch { }
 }
+
+
+  console.log('[9] 卡片糊不糊"自己背后的东西"(往背景层塞 8px 黑白棋盘, 隔着卡片看 vs 直接看)');
+  await evaluate(`(() => {
+    let d = document.getElementById('__probeChecker');
+    if (!d) {
+      d = document.createElement('div'); d.id = '__probeChecker';
+      d.style.cssText = 'position:fixed;inset:0;pointer-events:none;' +
+        'background:repeating-conic-gradient(#fff 0% 25%, #000 0% 50%) 50%/16px 16px;';
+      const bg = document.querySelector('.bg') || document.body;
+      bg.appendChild(d);
+    }
+    return 1;
+  })()`);
+  await sleep(1000);
+  const glassShot = await shot(clip, 'g-checker-glass.png');
+  const hfGlass = await hfOf(glassShot);
+  await evaluate("(() => { const v = document.querySelector('#view-reco'); if (v) v.style.visibility = 'hidden'; return 1; })()");
+  await sleep(900);
+  const rawShot = await shot(clip, 'g-checker-raw.png');
+  const hfRaw = await hfOf(rawShot);
+  await evaluate(`(() => {
+    const v = document.querySelector('#view-reco'); if (v) v.style.visibility = '';
+    const d = document.getElementById('__probeChecker'); if (d) d.remove();
+    return 1;
+  })()`);
+  console.log(`   隔着卡片高频 ${hfGlass}   直接看棋盘高频 ${hfRaw}   比值 ` +
+    ((typeof hfGlass === 'number' && typeof hfRaw === 'number' && hfRaw) ? (hfGlass / hfRaw).toFixed(3) : '?') +
+    '   (远小于 1 = 卡片确实把背后的内容糊掉了)');
+  console.log('   对照图: ' + path.basename(glassShot) + ' / ' + path.basename(rawShot));
