@@ -27,13 +27,13 @@ def main() -> int:
     for p in sys.argv[1:]:
         vals[p] = hf(p)
         print(f"   {p.split(chr(92))[-1]:<34} 高频能量 {vals[p]:6.2f}")
-    for tag in ("stock", "patched"):
-        g = next((v for k, v in vals.items() if f"grain-{tag}-glass" in k), None)
-        b = next((v for k, v in vals.items() if f"grain-{tag}-backdrop" in k), None)
+    for tag, label in (("stock", "原版库(逐像素随机撒点)"), ("patched", "补丁版(黄金角螺旋)"),
+                       ("blurlib", "现成库 StackBlur(缩小→糊→放大)")):
+        g = next((v for k, v in vals.items() if f"{tag}-glass" in k), None)
+        b = next((v for k, v in vals.items() if f"{tag}-backdrop" in k), None)
         if g is None or b is None:
             continue
-        name = "原版库(逐像素随机撒点)" if tag == "stock" else "补丁版(黄金角螺旋)"
-        print(f"   → {name}: 玻璃/背景 = {g / b:.2f}")
+        print(f"   → {label}: 玻璃/背景 = {g / b:.2f}")
     return 0
 
 

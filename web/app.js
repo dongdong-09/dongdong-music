@@ -2773,10 +2773,15 @@ function applyLook(patch) {
   applyBackground();
   try { localStorage.setItem('musicdl-look', JSON.stringify(l)); } catch (e) { }
   clearTimeout(lookTimer);
+  // 只有"服务器那套配置已经拿到手"之后才允许写盘。否则: 全新浏览器/profile 里 localStorage
+  // 是空的, 这次写盘会把**默认值**盖到 config.json 上 —— 用户挑的壁纸、玻璃强度、模糊度
+  // 就全没了(实测被冲过两次)。配置没回来时宁可这次不保存, 也不能拿默认值覆盖。
+  if (!S.lookReady) return;
   lookTimer = setTimeout(() => { post('/api/config', { appearance: S.look }).catch(() => { }); }, 450);
 }
 function applyAppearance(a) {
   S.look = Object.assign({}, LOOK_DEFAULT, S.look || {}, a || {});
+  S.lookReady = true;                       // 服务器配置到手, 之后才准回写
   applyLook({});
 }
 
@@ -3058,8 +3063,11 @@ async function loadChangelog() {
 const aboutNav = document.querySelector('[data-view=about]');
 if (aboutNav) aboutNav.addEventListener('click', () => { loadChangelog(); checkUpdate(false); });
 
-/* 启动: 先用本地缓存画外观(免闪), 再跟 config.json 对齐 */
+/* 启动: 先用本地缓存画外观(免闪), 再跟 config.json 对齐。
+   这一步只画, **不写盘** —— 本地缓存可能是空的或过期的, 写上去就把用户设置冲掉了。
+   只有 applyAppearance() 拿到服务器配置后才允许回写。 */
 (function initLook() {
+  S.lookReady = false;
   try { S.look = Object.assign({}, LOOK_DEFAULT, JSON.parse(localStorage.getItem('musicdl-look') || '{}')); } catch (e) { }
   applyLook({});
   loadWe();
