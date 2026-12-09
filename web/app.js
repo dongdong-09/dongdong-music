@@ -232,8 +232,9 @@ $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
 const STAGGER_SKIP = '.lyrics-body, .lyric-track, #lyricBox, .viz-wrap, .menu, .submenu, #bgPic, #bgBlurWrap, .toast';
 const STAGGER_PICK = 'li, tr, .row, .topic, .card, .pl-card, .cl-item, .pick-row, .chip, .swatch, .cache-item, .ver-line, .song-row';
 let staggerClear = 0;
-const staggerObs = new MutationObserver(muts => {
-  if (document.body.classList.contains('no-motion')) return;
+const staggerRun = muts => {
+  const body = document.body;
+  if (!body || body.classList.contains('no-motion')) return;
   const batches = [];
   for (const m of muts) {
     const t = m.target;
@@ -254,8 +255,12 @@ const staggerObs = new MutationObserver(muts => {
   }
   clearTimeout(staggerClear);
   staggerClear = setTimeout(() => document.querySelectorAll('.just-in').forEach(el => el.classList.remove('just-in')), 1200);
-});
-try { staggerObs.observe(document.body, { childList: true, subtree: true }); } catch (e) { }
+};
+const staggerObs = new MutationObserver(staggerRun);
+// 观察 documentElement 而不是 body: 这段代码可能比 body 更早执行, 那时 observe(null) 会抛错。
+try { staggerObs.observe(document.documentElement, { childList: true, subtree: true }); }
+catch (e) { window.__staggerErr = String(e); }
+window.__staggerRun = staggerRun;   // 便于 tools/check_stagger.mjs 直接验逻辑
 
 /* 刷新/深链: #library 直接落在本地库, #search?job=j3 回到那次搜索结果 */
 function restoreRoute() {
