@@ -228,7 +228,7 @@
         </div>
         <div class="card glass" id="lookCard">
           <h3>外观自定义</h3>
-          <p class="muted">主题色、玻璃强度、磨砂度、动效都能自己调，存在 config.json 的 appearance 里，换机器也带得走。所有卡片统一是磨砂玻璃，磨砂度拉高更"砂"、拉低更通透。</p>
+          <p class="muted">主题色、玻璃强度、模糊度、动效都能自己调，存在 config.json 的 appearance 里，换机器也带得走。玻璃是液体的（可折射背景），模糊度走高斯模糊：拉低更通透、拉高更糊；两片玻璃叠在一起时，上面那一片会自动再糊一档。</p>
           <div class="row">
             <span class="muted">主题色</span>
             <input id="setAccent" type="range" min="0" max="360" value="265" class="num wide">
@@ -236,7 +236,7 @@
           </div>
           <div class="row">
             <label class="field"><input id="setGlass" type="range" min="0" max="100" value="100" class="num wide"> 玻璃强度</label>
-            <label class="field"><input id="setFrost" type="range" min="0" max="100" value="60" class="num wide"> 磨砂度 <b id="frostVal" class="num">60</b></label>
+            <label class="field"><input id="setFrost" type="range" min="0" max="100" value="60" class="num wide"> 模糊度 <b id="frostVal" class="num">60</b></label>
             <label class="field"><input id="setWave" type="checkbox" checked> 背景随音乐律动</label>
             <label class="field"><input id="setMotion" type="checkbox" checked> 界面过渡动画</label>
           </div>

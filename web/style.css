@@ -20,9 +20,10 @@
   --glass-alpha: .10;
   --glass-blur: 22px;
   --glass-sat: 170%;
-  /* 磨砂玻璃: 由「玻璃强度 + 磨砂度」两个滑块折算出来 —— 虚化半径 / 饱和度 / 颗粒浓度 / 罩色 / 高光强度 */
+  /* 液态玻璃: 由「玻璃强度 + 模糊度」两个滑块折算出来 —— 折射 / 高斯模糊半径 / 饱和度 / 罩色 / 高光强度 */
+  --over-blur: 10px;          /* 两片玻璃叠在一起时, 上面那一片额外加的模糊 */
   --frost-sat: 158%;
-  --frost-grain: .075;
+  --frost-grain: 0;           /* 颗粒层已取消: 改用高斯模糊, 不再叠砂面噪点 */
   --frost-veil: .045;
   --frost-glow: .72;
   /* 一圈高光的宽度 */
@@ -146,6 +147,19 @@ body.liquid-on .glass {
 }
 body.liquid-on .glass::before { opacity: 0; }
 body.liquid-on .glass > .frost { opacity: 0; }
+
+/* 几块不当镜片的玻璃(歌词面板 / 队列抽屉 / 右键菜单)盖在别的玻璃上面,
+   恢复 CSS 玻璃并让模糊重一档 —— 这就是"两片重叠时上面那片自动更糊"的 CSS 侧。 */
+body.liquid-on #lyricsPane.glass,
+body.liquid-on #qDrawer.glass,
+body.liquid-on #ctxMenu {
+  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .03)), rgba(255, 255, 255, calc(var(--glass-alpha) * .3)));
+  backdrop-filter: blur(calc(var(--glass-blur) + var(--over-blur))) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + var(--over-blur))) saturate(var(--frost-sat));
+  box-shadow: 0 26px 64px rgba(0, 0, 0, .5);
+}
+body.liquid-on #lyricsPane.glass::before,
+body.liquid-on #qDrawer.glass::before { opacity: var(--frost-glow); }
 
 /* 主内容区的卡片/行也交给镜片(它们的底色照旧挡住折射, 得让出背景;
    .topic 自带的那团彩色 ::before 保留 —— 主题频道的颜色识别就靠它) */

@@ -220,7 +220,7 @@ function showView(v) {
   if (v === 'pl') loadPlGrid();
   if (v === 'settings') { loadConfig(); loadCache(); loadTray(); }
   if (v === 'about') loadAbout();
-  lgRebuild(140);                    // 换了视图 → 重挂液态玻璃镜片
+  lgSyncSoon(40);                    // 换了视图 → 同步镜片(只加新的, 老的原地留着, 所以看不到重载)
 }
 $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
 
@@ -2418,7 +2418,7 @@ async function init() {
   applyLook({});
   watchFrost();                       // 每块玻璃补一层磨砂颗粒(动态加的卡片也会被兜住)
   lgWatch();                          // 卡片重画了就重建液态玻璃镜片
-  lgRebuild(300);                     // 首屏渲染完再挂镜片
+  lgSyncSoon(120);                    // 首屏渲染完再挂镜片
   requestAnimationFrame(visLoop);
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
   $('#audio').volume = .85;
@@ -2487,98 +2487,198 @@ let lookTimer = 0, weCache = null, updCache = null;
    真折射、斜面高光、砂面颗粒都由它算；背景里的 <video> 它自己会识别。
    库里的 refraction / bevelDepth / bevelWidth / frost / aberration / specular 每帧都从 lens.options 读，
    所以滑块直接改这些字段就能实时生效，不用重建镜片。 */
-let lgLenses = [], lgTimer = 0, lgLast = 0, lgRes = 1.25, lgResOverride = 0;
-/* 折射快照的分辨率是这套效果里最贵的一项: 视频/网页壁纸每帧都要把整屏重传一次纹理,
-   1.25 在 2040×1350 上只有 30fps。动态壁纸时降到 0.6(磨砂本来就是糊的, 看不出来),
-   静态图和纯色背景才用高分辨率。lgResOverride 给探针比较用。 */
+let lgMap = new Map();          // 元素 → 镜片, 一一对应。切页面时绝不拆(隐藏的镜片库自己会跳过)
+let lgTimer = 0, lgLast = 0, lgOvlTimer = 0, lgSeq = 0, lgCreated = 0;
+let lgRes = 1.25, lgResOverride = 0;
+const LG_OVER_BLUR = 7;         // 两片玻璃重叠时, 上面那一片多糊这么多 px
+
+/* 折射快照的分辨率是这套效果里最贵的一项: 动态壁纸每帧要把整屏重传一次纹理, 得降档;
+   静态图和纯色背景可以用高分辨率。lgResOverride 给探针比较用。 */
 function lgWantRes() {
   if (lgResOverride) return lgResOverride;
   const dyn = document.querySelector('#bgPic video, #bgPic canvas, #bgPic iframe');
   return dyn ? 0.75 : 1.5;
 }
+
+/* 当前该有镜片的元素: 侧栏 + 播放条 + 当前视图里的玻璃/方块/歌单卡。
+   这只决定"新建", 不决定"保留" —— 切走的视图镜片留着, 切回来零成本、不闪。 */
 function lgTargets() {
-  // 只给"当前可见视图 + 侧栏 + 播放条"挂镜片；歌词、队列抽屉、右键菜单留在 CSS 那套
-  // （它们会盖在别的镜片上，一起参与折射反而怪）
-  // .topic / .row / .pl-item / .pl-top 才是主内容区的真实表面 —— 它们一直不在 .glass 里，
-  // 所以以前"玻璃"只覆盖了侧栏和播放条，卡片本身还是老样子。
   const view = '#view-' + (S.view || 'reco');
+  // .sidebar 没有 id(是 <aside class="sidebar glass">), 之前写 '#sidebar.glass' 一个都没匹配上 ——
+  // 侧边栏因此从来没进过镜片目标, 这就是"左边侧边栏没有玻璃效果"的真因。
   return [
-    '#sidebar.glass', 'footer.player.glass',
+    '.sidebar.glass', 'footer.player.glass',
     view + ' .glass:not(.hidden)',
     view + ' .topic', view + ' .pl-item', view + ' .pl-top',
   ].join(', ');
 }
-function lgOpts() {
-  const l = S.look || {};
-  const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
-  const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
+const LG_KEEP = '.glass, .topic, .pl-item, .pl-top';   // 还在这些里面就留着镜片
+
+function lgSelFor(el) {                 // 一次只加一个元素, 得给它一个唯一选择器
+  if (!el.dataset.lgid) el.dataset.lgid = String(++lgSeq);
+  return '[data-lgid="' + el.dataset.lgid + '"]';
+}
+/* 模糊度: 库的 frost 就是高斯模糊(着色器里 radius = u_frost * 4), 不是颗粒。
+   磨砂度那个滑块现在直接当"高斯模糊"用, 0 → 14px。 */
+function lgBlurPx() {
+  const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
+  return Math.pow(fr, 1.3) * 14;
+}
+function lgGlassStrength() {
+  return Math.max(0, Math.min(100, +((S.look || {}).glass) || 0)) / 100;
+}
+function lgOptsFor(el) {
+  const g = lgGlassStrength();
+  // 侧栏和播放条底下常年是壁纸边缘(常常很暗), 给一层更实的白纱, 不然"看着像没玻璃"
+  const edge = el.classList.contains('sidebar') || el.tagName === 'FOOTER';
   return {
-    target: lgTargets(), snapshot: 'body', engine: 'auto', resolution: lgRes,
+    target: lgSelFor(el), snapshot: 'body', engine: 'auto', resolution: lgRes,
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: Math.pow(fr, 1.2) * 10,       // 磨砂度 → 砂面模糊(0 ~ 10px)
+    frost: lgBlurPx(),                   // 模糊度 → 高斯模糊半径
     aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
     tilt: false, reveal: 'fade',
-    tint: 'rgba(255,255,255,0.05)',
+    tint: edge ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)',
   };
 }
-/* 滑块动了: 直接改字段, 库下一帧就生效 */
-function lgLive() {
-  const o = lgOpts();
-  for (const lens of lgLenses) {
-    const op = lens && lens.options;
-    if (!op) continue;
-    op.refraction = o.refraction; op.bevelDepth = o.bevelDepth; op.bevelWidth = o.bevelWidth;
-    op.frost = o.frost; op.aberration = o.aberration; op.specular = true;
+/* 滑块动了: 直接改镜片字段。库每帧都从 lens.options 读一次 → 下一帧就变, 不用重建 */
+function lgLive(skipBlur) {
+  const g = lgGlassStrength(), blur = lgBlurPx();
+  for (const lens of lgMap.values()) {
+    const o = lens && lens.options; if (!o) continue;
+    o.refraction = 0.004 + g * 0.046;
+    o.bevelDepth = 0.030 + g * 0.120;
+    o.bevelWidth = 0.120 + g * 0.100;
+    o.aberration = 0.05 + g * 0.06;
+    o.specular = true;
+    if (!skipBlur) o.frost = blur;       // 重叠那档由 lgOverlap 再加
   }
 }
-function lgStop() {
-  for (const lens of lgLenses) { try { lens.destroy(); } catch (e) { } }
-  lgLenses = [];
+/* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
+function lgZ(el) {
+  let n = el, z = 0;
+  while (n && n !== document.body) {
+    const cs = getComputedStyle(n);
+    if (cs.zIndex !== 'auto' && /^(absolute|relative|fixed|sticky)$/.test(cs.position)) {
+      z = parseInt(cs.zIndex, 10) || 0; break;
+    }
+    n = n.parentElement;
+  }
+  return z;
+}
+/* 两片玻璃叠在一起时, 上面那一片自动再加一档模糊 —— 不然两层内容糊在一起, 后面那层老透上来 */
+function lgOverlap() {
+  const items = [...lgMap.keys()].filter(el => el.isConnected);
+  if (items.length < 2) return;
+  const boxes = items.map(el => el.getBoundingClientRect());
+  const base = lgBlurPx();
+  let blurred = 0;
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i], ra = boxes[i];
+    const o = lgMap.get(a) && lgMap.get(a).options;
+    if (!o || ra.width < 1 || ra.height < 1) continue;
+    let onTop = false;
+    for (let j = 0; j < items.length && !onTop; j++) {
+      if (i === j) continue;
+      const rb = boxes[j];
+      if (rb.width < 1 || rb.height < 1) continue;
+      if (ra.left >= rb.right - 2 || ra.right <= rb.left + 2 ||
+          ra.top >= rb.bottom - 2 || ra.bottom <= rb.top + 2) continue;   // 没叠上
+      const za = lgZ(a), zb = lgZ(items[j]);
+      onTop = za !== zb ? za > zb : !!(items[j].compareDocumentPosition(a) & 4);  // 4 = FOLLOWING
+    }
+    o.frost = base + (onTop ? LG_OVER_BLUR : 0);
+    if (onTop) blurred++;
+  }
+  lgOverlapCount = blurred;
+}
+let lgOverlapCount = 0;
+function lgOverlapSoon(ms) {
+  clearTimeout(lgOvlTimer);
+  lgOvlTimer = setTimeout(lgOverlap, ms == null ? 150 : ms);
+}
+/* 同步镜片: 只加新的、只拆真没了的, 别的原地不动 —— 所以切页面是瞬时的, 看不到重载 */
+function lgSync() {
+  if (typeof window.liquidGL !== 'function') return false;
+  lgRes = lgWantRes();
+  const want = new Set(document.querySelectorAll(lgTargets()));
+  for (const el of [...lgMap.keys()]) {
+    const keep = el.isConnected && el.matches(LG_KEEP);
+    if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
+  }
+  for (const el of want) lgAdd(el);
+  document.body.classList.toggle('liquid-on', lgMap.size > 0);
+  lgLive(); lgOverlap();
+  return lgMap.size > 0;
+}
+function lgAdd(el) {
+  if (lgMap.has(el)) return;
+  try {
+    const r = window.liquidGL(lgOptsFor(el));
+    const lens = Array.isArray(r) ? r[0] : r;
+    if (lens && lens.options) { lgMap.set(el, lens); lgCreated++; }
+  } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
+}
+/* 背景换档(动态↔静态)会改快照分辨率, 那是建渲染器时定死的, 只有这种时候才真的重建 */
+function lgEnsureRes() {
+  const want = lgWantRes();
+  if (want === lgRes) return false;
+  const old = lgMap.size;
+  for (const lens of lgMap.values()) { try { lens.destroy(); } catch (e) { } }
+  lgMap.clear(); lgRes = want;
+  if (old) lgSync();
+  return true;
+}
+function lgSyncSoon(ms) {
+  clearTimeout(lgTimer);
+  lgTimer = setTimeout(() => { lgLast = Date.now(); lgEnsureRes(); lgSync(); }, ms == null ? 60 : ms);
+}
+function lgStop() {                      // 只在彻底关掉时用
+  for (const lens of lgMap.values()) { try { lens.destroy(); } catch (e) { } }
+  lgMap.clear(); lgOverlapCount = 0;
   document.body.classList.remove('liquid-on');
 }
-function lgStart() {
-  lgStop();
-  if (typeof window.liquidGL !== 'function') return false;   // 库没加载出来 → 继续用 CSS 磨砂
-  lgRes = lgWantRes();
-  try {
-    lgLenses = [].concat(window.liquidGL(lgOpts()) || []).filter(Boolean);
-  } catch (err) { console.warn('liquidGL 没起来, 退回 CSS 磨砂', err); lgLenses = []; }
-  if (lgLenses.length) document.body.classList.add('liquid-on');
-  return lgLenses.length > 0;
-}
-/* 视图切换 / 卡片重画之后重建镜片(防抖, 且不跟库自己插 canvas 的动作打架) */
-function lgRebuild(ms) {
-  clearTimeout(lgTimer);
-  lgTimer = setTimeout(() => { lgLast = Date.now(); lgStart(); }, ms == null ? 90 : ms);
-}
-/* 自测探针用: 报"库里那个镜片现在真实持有的参数"(不是我以为的), 见 tools/probe_glass_sliders.mjs */
+/* 自测探针用: 报"库里那些镜片现在真实持有的参数"(不是我以为的) */
 window.__lgDebug = () => {
-  const lens = lgLenses.find(l => l && l.options);
+  const lens = [...lgMap.values()].find(l => l && l.options);
   if (!lens) return null;
   const o = lens.options;
   const sel = lgTargets();
-  return [o.refraction, o.bevelDepth, o.frost, lgLenses.length,
-          document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes];
+  return [o.refraction, o.bevelDepth, o.frost, lgMap.size,
+          document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes,
+          lgCreated, lgOverlapCount, lgBlurPx()];
 };
 /* 探针专用: 换分辨率重建, 用来量帧率 */
-window.__lgRes = r => { lgResOverride = r || 0; lgRebuild(0); };
+window.__lgRes = r => { lgResOverride = r || 0; lgEnsureRes(); lgSync(); };
+/* 探针专用: 某块玻璃现在真实持有的模糊值 / 基准值 / 当前有几块因重叠被加糊 */
+window.__lgFrost = sel => {
+  const el = document.querySelector(sel);
+  const lens = el && lgMap.get(el);
+  if (!lens || !lens.options) return null;
+  return [lens.options.frost, lgBlurPx(), lgOverlapCount, lens.options.tint];
+};
 function lgWatch() {
   if (typeof MutationObserver !== 'function') return;
   const mo = new MutationObserver(muts => {
-    // 库自己往里插 canvas(镜片本体), 这种变动不算内容变动, 不然会无限重建
+    // 库自己往里插 canvas(镜片本体), 这种变动不算内容变动, 不然会无限同步
     const onlyCanvas = muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeName === 'CANVAS'));
     if (onlyCanvas) return;
     if (Date.now() - lgLast < 400) return;
-    lgRebuild(160);
+    lgSyncSoon(120);
   });
   for (const sel of ['.main', '.sidebar', 'footer.player']) {
     const el = document.querySelector(sel);
     if (el) mo.observe(el, { childList: true, subtree: true });
   }
+  // 滚动时压着的玻璃会换人(比如内容滑到播放条底下), 顺手把重叠那一档刷新
+  const onScroll = () => lgOverlapSoon(120);
+  window.addEventListener('scroll', onScroll, { passive: true });
+  const main = document.querySelector('.main');
+  if (main) main.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', () => lgOverlapSoon(200), { passive: true });
 }
 
 /* 网页壁纸: 整目录搬进来, 相对路径才对得上 */
@@ -2630,18 +2730,19 @@ function applyLook(patch) {
   for (const [k, v] of Object.entries(accentVars(l.accent))) st.setProperty(k, v);
   const g = Math.max(0, Math.min(100, +l.glass || 0)) / 100;
   st.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
-  // 磨砂度: 越磨 → 虚化越重、饱和度越高、颗粒越明显、罩色越厚、镜面高光越淡
-  // 虚化走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
+  // 模糊度: 就是高斯模糊, 越糊 → 虚化越重(颗粒感已经取消, 不再叠砂面噪点了)
+  // 走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
   const frB = Math.pow(fr, 1.3);
   st.setProperty('--glass-blur', (1.0 + g * 10 + frB * 32).toFixed(1) + 'px');
   st.setProperty('--frost-sat', (105 + fr * 95).toFixed(0) + '%');
-  st.setProperty('--frost-grain', (fr * 0.30).toFixed(3));
+  st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', (0.008 + fr * 0.085).toFixed(3));
   st.setProperty('--frost-glow', (0.98 - fr * 0.72).toFixed(2));
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
-  lgLive();                                    // 玻璃强度/磨砂度同步给 liquidGL 的镜片(下一帧生效)
-  if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) lgRebuild(220);
+  lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
+  lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
+  if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) lgSyncSoon(60);
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);

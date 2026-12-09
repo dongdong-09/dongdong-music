@@ -238,13 +238,73 @@ const glassBoxes = JSON.parse(await evaluate(`(async () => {
     tot: glass.length, on, engines: typeof window.liquidGL,
     lenses: d ? d[3] : 0, sel: d ? d[5] : 0, view: d ? d[6] : null, topics, blur,
     grainy: glass.filter(e => !!e.querySelector('.frost')).length,
+    grain: getComputedStyle(document.documentElement).getPropertyValue('--frost-grain').trim(),
   });
 })()`));
 check('玻璃换成 liquidGL 镜片渲染(body 进入 liquid-on)', glassBoxes.on === true && glassBoxes.engines === 'function', JSON.stringify(glassBoxes));
 check('镜片真的挂上了(≥10 个: 侧栏 + 播放条 + 首页方块)', glassBoxes.lenses >= 10 && glassBoxes.sel >= 10, JSON.stringify(glassBoxes));
 check('首页方块栏目进了镜片目标集', glassBoxes.topics > 0 && glassBoxes.sel >= glassBoxes.topics, JSON.stringify(glassBoxes));
 check('CSS 兜底参数还在(库没加载出来时照旧磨砂)', glassBoxes.blur > 0, JSON.stringify(glassBoxes));
-check('每块玻璃都带颗粒层', glassBoxes.grainy === glassBoxes.tot, JSON.stringify(glassBoxes));
+check('颗粒层元素还在, 但已经关掉(--frost-grain = 0, 颗粒被高斯模糊取代)',
+  glassBoxes.grainy === glassBoxes.tot && glassBoxes.grain === '0', JSON.stringify({ grainy: glassBoxes.grainy, tot: glassBoxes.tot, grain: glassBoxes.grain }));
+
+// 2.2 侧栏必须在镜片里(它的标记是 <aside class="sidebar glass">, 没有 id ——
+//     以前目标写成 '#sidebar.glass' 一个都没匹配上, 所以左侧栏一直没玻璃)
+const sideHit = JSON.parse(await evaluate(`(() => {
+  const el = document.querySelector('.sidebar.glass');
+  const f = window.__lgFrost && window.__lgFrost('.sidebar');
+  return JSON.stringify({ exists: !!el, inMap: !!f, frost: f ? f[0] : null, tint: f ? String(f[3]) : null });
+})()`));
+check('左侧边栏真的挂上了镜片(带边缘白纱)', sideHit.exists && sideHit.inMap && sideHit.frost > 0 && /0\.12/.test(sideHit.tint), JSON.stringify(sideHit));
+
+// 2.3 切页面不能重建镜片: 第一次进视图会给新卡片建镜片, 之后来回切必须零新建、且切回来立刻是齐的
+const lgSwitch = JSON.parse(await evaluate(`(async () => {
+  const d = () => window.__lgDebug();
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const go = v => document.querySelector('.nav-item[data-view="' + v + '"]').click();
+  go('settings'); await wait(1200);
+  const afterFirst = d()[8];
+  go('reco');    await wait(40);      // 只等 40ms: 老镜片本来就该还在
+  const quick = d();                  // [3]=镜片数 [4]=目标元素数 [8]=累计新建数
+  go('settings'); await wait(800);
+  go('reco');    await wait(800);
+  const second = d()[8];
+  go('settings'); await wait(800);
+  go('reco');    await wait(900);
+  const third = d();
+  return JSON.stringify({ afterFirst, quickLenses: quick[3], quickCreated: quick[8], sel: quick[4],
+                          second, thirdCreated: third[8], thirdLenses: third[3] });
+})()`));
+check('切回视图 40ms 内镜片已经是齐的(没有重建/重载过程)',
+  lgSwitch.quickLenses >= lgSwitch.sel, JSON.stringify(lgSwitch));
+check('来回切换第二、三遍: 零新建、镜片数不变(镜片被复用)',
+  lgSwitch.second === lgSwitch.afterFirst && lgSwitch.thirdCreated === lgSwitch.afterFirst && lgSwitch.thirdLenses === lgSwitch.quickLenses,
+  JSON.stringify({ 首次进设置后: lgSwitch.afterFirst, 第二遍: lgSwitch.second, 第三遍: lgSwitch.thirdCreated, 镜片数: lgSwitch.thirdLenses }));
+const lgLookSnap = await evaluate("JSON.stringify(S.look || {})");   // 这几条会动外观, 测完还原
+check('拖玻璃强度/模糊度也不重建镜片', await evaluate(`(async () => {
+  const before = window.__lgDebug()[8];
+  applyLook({ glass: 71 }); applyLook({ frost: 44 });
+  await new Promise(r => setTimeout(r, 600));
+  return window.__lgDebug()[8] === before;
+})()`));
+
+// 2.4 重叠: 抽屉/歌词盖在卡片上时, 上面那一层模糊要比基准重一档
+const overBlur = JSON.parse(await evaluate(`(() => {
+  const d = document.getElementById('qDrawer');
+  d.classList.remove('hidden'); d.classList.add('open');
+  const cs = getComputedStyle(d);
+  const root = getComputedStyle(document.documentElement);
+  const num = s => { const m = /([0-9.]+)px/.exec(s || ''); return m ? +m[1] : 0; };
+  const out = { drawer: num(cs.backdropFilter || cs.webkitBackdropFilter),
+                base: num(root.getPropertyValue('--glass-blur')), over: num(root.getPropertyValue('--over-blur')) };
+  d.classList.add('hidden'); d.classList.remove('open');
+  return JSON.stringify(out);
+})()`));
+check('两片玻璃重叠时上面那一片自动更糊(抽屉 = 基准 + 重叠档)',
+  overBlur.over >= 6 && overBlur.drawer >= overBlur.base + overBlur.over - 0.6,
+  JSON.stringify(overBlur));
+await evaluate(`applyLook(${lgLookSnap})`);   // 把上面几条动过的外观还原, 免得污染后面的基准值
+await sleep(200);
 
 // 2.5 磨砂度可调: 拉高拉低玻璃参数真的跟着变, 而且要变够明显(不然等于没做)
 check('设置页有磨砂度滑块', await evaluate("!!document.querySelector('#setFrost')"));
@@ -259,13 +319,15 @@ const frostVars = JSON.parse(await evaluate(`(() => {
   return JSON.stringify(out);
 })()`));
 const blurNum = s => parseFloat(s);
-check('磨砂度拉高 → 虚化更重、颗粒更浓', blurNum(frostVars.high[0]) > blurNum(frostVars.low[0]) && blurNum(frostVars.high[1]) > blurNum(frostVars.low[1]), JSON.stringify(frostVars));
+check('模糊度拉高 → 高斯模糊更重, 而颗粒恒为 0(砂面已按需求取消)',
+  blurNum(frostVars.high[0]) > blurNum(frostVars.low[0]) && blurNum(frostVars.high[1]) === 0 && blurNum(frostVars.low[1]) === 0,
+  JSON.stringify(frostVars));
 const blurGap = blurNum(frostVars.high[0]) - blurNum(frostVars.low[0]);
-check('磨砂度 0→100 的虚化跨度够大(≥25px)', blurGap >= 25, `跨度 ${blurGap.toFixed(1)}px`);
-check('磨砂度 100 时颗粒够浓(≥0.25)且饱和/罩色/高光都跟着走',
-  blurNum(frostVars.high[1]) >= 0.25 && blurNum(frostVars.high[2]) >= 190 && blurNum(frostVars.high[3]) >= 0.06 && blurNum(frostVars.high[4]) <= 0.35,
+check('模糊度 0→100 的虚化跨度够大(≥25px)', blurGap >= 25, `跨度 ${blurGap.toFixed(1)}px`);
+check('模糊度 100 时饱和/罩色/高光都跟着走, 且不留颗粒',
+  blurNum(frostVars.high[1]) === 0 && blurNum(frostVars.high[2]) >= 190 && blurNum(frostVars.high[3]) >= 0.06 && blurNum(frostVars.high[4]) <= 0.35,
   `颗粒 ${frostVars.high[1]} 饱和 ${frostVars.high[2]} 罩色 ${frostVars.high[3]} 高光 ${frostVars.high[4]}`);
-check('磨砂度 0 时是干净通透的(几乎不虚化/没颗粒)',
+check('模糊度 0 时是干净通透的(几乎不虚化/没颗粒)',
   blurNum(frostVars.low[0]) <= 2.5 && blurNum(frostVars.low[1]) <= 0.001 && blurNum(frostVars.low[4]) >= 0.9,
   `虚化 ${frostVars.low[0]} 颗粒 ${frostVars.low[1]} 高光 ${frostVars.low[4]}`);
 // 同一组滑块也要真的推着 liquidGL 的镜片走(读镜片对象自己持有的参数, 不是我以为的)
@@ -277,8 +339,8 @@ const lensVars = JSON.parse(await evaluate(`(() => {
   applyLook({ glass: 100 });           out.gHigh = grab();
   return JSON.stringify(out);
 })()`));
-check('镜片参数跟着「磨砂度」走(0 → 10px 砂面)',
-  !!lensVars.low && !!lensVars.fHigh && lensVars.fHigh[2] > lensVars.low[2] && lensVars.fHigh[2] >= 8,
+check('镜片参数跟着「模糊度」走(0 → 14px 高斯模糊)',
+  !!lensVars.low && !!lensVars.fHigh && lensVars.low[2] === 0 && lensVars.fHigh[2] > lensVars.low[2] && lensVars.fHigh[2] >= 12,
   JSON.stringify(lensVars));
 check('镜片参数跟着「玻璃强度」走(折射与斜面一起拉大)',
   !!lensVars.gHigh && lensVars.gHigh[0] > lensVars.fHigh[0] && lensVars.gHigh[1] > lensVars.fHigh[1],
@@ -290,10 +352,10 @@ const frostDrag = JSON.parse(await evaluate(`(() => {
   return JSON.stringify({ grain: st.getPropertyValue('--frost-grain'), blur: st.getPropertyValue('--glass-blur'),
                           readout: (document.querySelector('#frostVal') || {}).textContent, look: (S.look || {}).frost });
 })()`));
-check('直接拖滑块也能改(并且旁边的数值跟着显示)',
-  Math.abs(blurNum(frostDrag.grain) - 0.24) < 0.005 && frostDrag.readout === '80' && Number(frostDrag.look) === 80,
+check('直接拖滑块也能改(虚化跟着动、数值跟着显示、不留颗粒)',
+  blurNum(frostDrag.blur) >= 25 && blurNum(frostDrag.grain) === 0 && frostDrag.readout === '80' && Number(frostDrag.look) === 80,
   JSON.stringify(frostDrag));
-check('磨砂度写进了设置(跟着存)', await evaluate("(async () => { applyLook({ frost: 42 }); await new Promise(r => setTimeout(r, 600)); const c = await api('/api/config'); return +((c.appearance || {}).frost) === 42; })()"));
+check('模糊度写进了设置(跟着存)', await evaluate("(async () => { applyLook({ frost: 42 }); await new Promise(r => setTimeout(r, 600)); const c = await api('/api/config'); return +((c.appearance || {}).frost) === 42; })()"));
 await evaluate(`applyLook({ frost: ${frostBefore}, glass: ${glassBefore} })`);
 
 // 2.7 场景壁纸(scene.pkg): 要能拿出来包里的原图, 而不是低清预览图
