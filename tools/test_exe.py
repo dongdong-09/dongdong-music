@@ -7,7 +7,7 @@ import sys
 import time
 import urllib.request
 
-SRC = r'D:\吴智祺\软件\冬冬音乐\build\dist\冬冬音乐'
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'dist', '冬冬音乐')
 DEST = os.path.join(os.environ['TEMP'], 'dd-exe-run')
 EXE = os.path.join(DEST, '冬冬音乐.exe')
 

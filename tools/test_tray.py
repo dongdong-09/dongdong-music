@@ -16,8 +16,8 @@ import sys
 import time
 import urllib.request
 
-PY = r'C:\Users\wzq07\AppData\Local\Python\pythoncore-3.15-64\python.exe'
-APP = r'D:\吴智祺\软件\冬冬音乐'
+PY = os.environ.get('DD_PY') or sys.executable or 'python'   # 别写死本机用户名/路径(分享包里会带出去)
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'http://127.0.0.1:8765'
 ok = []
 
