@@ -489,9 +489,24 @@ await shot('v1.3.0-播放条.png');
 
 console.log('\n================ 结果 ================');
 if (originalLook && originalLook !== '{}') {
-  await evaluate(`post('/api/config', { appearance: ${originalLook} })`);
-  await sleep(500);
-  console.log('   已把用户原来的外观设置放回去: ' + originalLook);
+  // 写回去必须复核: 这一步以前是"发出去就算成功", 有一次静默失败,
+  // 把用户的外观(玻璃强度/磨砂度)留在了测试中间态 —— 现在写完读回来逐字段比, 不一样就再写。
+  const sameLook = (a, b) => {
+    try {
+      const A = JSON.parse(a), B = JSON.parse(b);
+      const keys = new Set([...Object.keys(A), ...Object.keys(B)]);
+      for (const k of keys) if (String(A[k]) !== String(B[k])) return false;
+      return true;
+    } catch (e) { return false; }
+  };
+  let back = '';
+  for (let i = 0; i < 3; i++) {
+    await evaluate(`post('/api/config', { appearance: ${originalLook} })`);
+    await sleep(800);
+    back = await evaluate(`(async () => { const c = await api('/api/config'); return JSON.stringify(c.appearance || c.look || {}); })()`);
+    if (sameLook(back, originalLook)) break;
+  }
+  console.log((sameLook(back, originalLook) ? '   已把用户原来的外观设置放回去(复核过): ' : '   ! 外观没完全还原, 当前是: ') + back);
 }
 console.log(`  通过 ${ok.length} 项, 失败 ${bad.length} 项`);
 if (bad.length) { bad.forEach(b => console.log('   ✗ ' + b)); process.exitCode = 1; }
