@@ -3789,7 +3789,11 @@ def _we_one(path):
     if os.path.isdir(d):
         for name in ('index.html', 'index.htm'):
             if os.path.isfile(os.path.join(d, name)):
-                return out(os.path.join(d, name), 'web', '网页壁纸')
+                one = out(os.path.join(d, name), 'web', '网页壁纸')
+                # 网页壁纸是 iframe, 液态玻璃抓不到它的像素; 带上同目录的静帧,
+                # 前端会把它垫在 iframe 底下 —— 玻璃里的背景就跟着张图走, 和图片档一样。
+                one['still'] = _we_preview_path(d, prev) or ''
+                return one
         if ptype.lower() == 'web':
             for f in sorted(os.listdir(d)):
                 if os.path.splitext(f)[1].lower() in WEB_EXTS:
@@ -3797,7 +3801,7 @@ def _we_one(path):
 
     # 3. 文件夹里翻真材实料 (很多"场景"其实带着一段真视频)
     if os.path.isdir(d):
-        hits = _scan_dir(d)
+        hits = [f for f in _scan_dir(d) if not _we_is_asset_inner(f, d)]
         for f in hits:
             e = os.path.splitext(f)[1].lower()
             if e in VIDEO_EXTS:
@@ -3837,7 +3841,7 @@ def _we_one(path):
 
 
 def we_item_dirs():
-    """所有该出现在列表里的壁纸目录: 创意工坊 content\431960\* + 我的项目 + 内置项目"""
+    """所有该出现在列表里的壁纸目录: 创意工坊 content\\431960\\* + 我的项目 + 内置项目"""
     out, seen = [], set()
     for r in we_roots():
         bases = []
@@ -3865,6 +3869,23 @@ def we_item_dirs():
     return out
 
 
+_WE_MATERIAL_DIRS = {'materials', 'shaders', 'particles', 'models', 'scripts', 'effects',
+                     'scenes', 'fonts', 'sounds', 'audio', 'textures', 'images'}
+
+
+def _we_is_asset_inner(p, root):
+    """这个文件是不是躺在工程的素材目录里(贴图/蒙版/着色器) —— 那种不是整幅画面, 不能当壁纸。
+
+    例: defaultprojects\\arsenal\\materials\\pistols\\goldmetal.png 是枪的金属贴图,
+    grid.png / flowmask.png / grad.png 是网格/遮罩/渐变, 铺满屏幕就是一片糊。
+    """
+    try:
+        rel = os.path.relpath(p, root).replace('\\', '/').lower().split('/')[:-1]
+    except Exception:
+        return False
+    return any(part in _WE_MATERIAL_DIRS for part in rel)
+
+
 def we_dir_entry(d):
     """给一个壁纸目录挑出"入口文件"交给 _we_one: 视频 > scene.pkg > 网页 > 图片 > project.json"""
     try:
@@ -3883,7 +3904,9 @@ def we_dir_entry(d):
     for cand in sorted(low):
         e = os.path.splitext(cand)[1].lower()
         if e in IMG_EXTS and not cand.startswith(('preview', 'thumb')):
-            return os.path.join(d, low[cand])
+            _p = os.path.join(d, low[cand])
+            if not _we_is_asset_inner(_p, d):
+                return _p
     if 'project.json' in low:
         return os.path.join(d, low['project.json'])
     return None

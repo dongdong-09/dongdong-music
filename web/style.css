@@ -1047,7 +1047,10 @@ input.pick::-webkit-color-swatch-wrapper { padding: 2px; }
 input.pick::-webkit-color-swatch { border: 0; border-radius: 5px; }
 
 /* ---- 背景：网页壁纸整页搬进来 / 静态预览图慢慢推 ---- */
-.bg-pic > iframe { width: 100%; height: 100%; border: 0; display: block; background: #05060a; }
+.bg-pic > iframe { position: relative; z-index: 1; width: 100%; height: 100%; border: 0; display: block; background: #05060a; }
+/* [本地补丁] 网页壁纸底下那张静帧: 只供液态玻璃取样, 被 iframe 完全盖住 */
+.bg-pic > img.bg-still { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.bg-pic.fit-contain > img.bg-still { object-fit: contain; }
 .bg-pic.drift > img { animation: bgDrift 42s ease-in-out infinite alternate; will-change: transform; }
 @keyframes bgDrift {
   from { transform: scale(1.08) translate3d(-1.2%, -1%, 0); }

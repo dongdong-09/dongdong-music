@@ -2979,7 +2979,7 @@ function applyBackground() {
   document.documentElement.style.setProperty('--bg-blur', blur + 'px');
   document.body.classList.toggle('bg-blur', blur > 0);
   bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
-  let src = '', video = false, key = '', webDir = '', live = true, how = '';
+  let src = '', video = false, key = '', webDir = '', live = true, how = '', stillSrc = '';
   if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); how = '自己的文件'; }
   else if (l.bg_kind === 'wallpaper') {
     const w = pickWallpaper();
@@ -2988,7 +2988,7 @@ function applyBackground() {
       how = w.how || '';
       live = w.live !== false;
       video = w.kind === 'video';
-      if (w.kind === 'web') webDir = w.dir || '';
+      if (w.kind === 'web') { webDir = w.dir || ''; if (w.still) stillSrc = mediaUrl(w.still); }
       else src = mediaUrl(key);
     }
   }
@@ -2999,6 +2999,13 @@ function applyBackground() {
   bgPic.classList.remove('drift');
   if (!key) return;
   if (webDir) {
+    // [本地补丁] 先垫一张静帧: 液态玻璃的快照抓不到 iframe 的像素, 没有它玻璃里是空的
+    // (和图片壁纸一比就看得出"模糊不一样")。iframe 盖在上面, 肉眼还是看得到会动的网页。
+    if (stillSrc) {
+      const st = document.createElement('img');
+      st.className = 'bg-still'; st.alt = ''; st.src = stillSrc;
+      bgPic.appendChild(st);
+    }
     // 网页壁纸: 整页搬进来 —— 它自己会动
     const fr = document.createElement('iframe');
     fr.src = wewebUrl(webDir);
