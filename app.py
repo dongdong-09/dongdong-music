@@ -3836,6 +3836,80 @@ def _we_one(path):
     return None
 
 
+def we_item_dirs():
+    """所有该出现在列表里的壁纸目录: 创意工坊 content\431960\* + 我的项目 + 内置项目"""
+    out, seen = [], set()
+    for r in we_roots():
+        bases = []
+        if os.path.basename(os.path.normpath(r)).lower() == 'workshop':
+            bases.append(os.path.join(r, 'content', '431960'))
+        else:
+            for sub in ('myprojects', 'subscribed', 'defaultprojects'):
+                bases.append(os.path.join(r, 'projects', sub))
+        for b in bases:
+            if not os.path.isdir(b):
+                continue
+            try:
+                names = sorted(os.listdir(b))
+            except Exception:
+                continue
+            for name in names:
+                d = os.path.join(b, name)
+                if not os.path.isdir(d):
+                    continue
+                k = os.path.normcase(d)
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append(d)
+    return out
+
+
+def we_dir_entry(d):
+    """给一个壁纸目录挑出"入口文件"交给 _we_one: 视频 > scene.pkg > 网页 > 图片 > project.json"""
+    try:
+        names = sorted(os.listdir(d))
+    except Exception:
+        return None
+    low = {n.lower(): n for n in names}
+    for cand in sorted(low):
+        if os.path.splitext(cand)[1].lower() in VIDEO_EXTS:
+            return os.path.join(d, low[cand])
+    if 'scene.pkg' in low:
+        return os.path.join(d, low['scene.pkg'])
+    for cand in ('index.html', 'index.htm'):
+        if cand in low:
+            return os.path.join(d, low[cand])
+    for cand in sorted(low):
+        e = os.path.splitext(cand)[1].lower()
+        if e in IMG_EXTS and not cand.startswith(('preview', 'thumb')):
+            return os.path.join(d, low[cand])
+    if 'project.json' in low:
+        return os.path.join(d, low['project.json'])
+    return None
+
+
+def we_scan_items(seen_ids):
+    """把 we_item_dirs() 里的每一张解析成可选的背景; 按目录名(id)去重"""
+    items = []
+    for d in we_item_dirs():
+        wid = os.path.basename(os.path.normpath(d))
+        if wid in seen_ids:
+            continue
+        entry = we_dir_entry(d)
+        if not entry:
+            continue
+        one = _we_one(entry)
+        if not one:
+            continue
+        if one.get('id') in seen_ids:
+            continue
+        seen_ids.add(wid)
+        seen_ids.add(one.get('id'))
+        items.append(one)
+    return items
+
+
 def we_info():
     '''Wallpaper Engine: 当前壁纸 + 最近用过的, 都解析成能当背景的媒体'''
     out = {'ok': False, 'engine': None, 'current': None, 'items': [], 'error': ''}
@@ -3904,6 +3978,21 @@ def we_info():
         one['title'] = str(r.get('title') or one.get('title') or '')
         out['items'].append(one)
         add_alts(one)
+    # 上面只拿到"当前 + 最近用过"; 再把机器上装着的壁纸全扫一遍, 不然换一张里看不到它们
+    try:
+        seen_ids = set()
+        for one in ([cur] if cur else []):
+            seen_ids.add(one.get('id'))
+        for one in list(out['items']):
+            seen_ids.add(one.get('id'))
+        scanned = we_scan_items(seen_ids)
+        for one in scanned:
+            out['items'].append(one)
+            add_alts(one)
+        out['scanned'] = len(scanned)
+    except Exception as err:
+        log('we scan failed: %r' % (err,))
+        out['scanned'] = 0
     out['ok'] = True
     return out
 
