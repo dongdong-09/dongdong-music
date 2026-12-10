@@ -8052,7 +8052,11 @@ fn fs() -> @location(0) vec4<f32> {
       this.originalOpacity = this.el.style.opacity;
       this.originalTransition = this.el.style.transition;
       this.el.style.transition = "none";
-      this.el.style.opacity = 0;
+      // [本地补丁] 不再把镜片元素自己按到 opacity 0 等淡入。
+      // 卡片自带那层 CSS 玻璃(和快照层同一个模糊刻度)在镜片就位之前顶着, 观感是连续的;
+      // 按到 0 就变成"打开一次, 玻璃先消失一秒多再淡入" —— 也就是"每次都要重新加载玻璃效果"。
+      // this.el.style.opacity = 0;   ← 原样: 等第一张快照上传后由 _reveal() 拉回来
+      this.el.style.opacity = this.originalOpacity || "";
 
       this.el.style.position =
         this.el.style.position === "static"
@@ -8439,7 +8443,8 @@ fn fs() -> @location(0) vec4<f32> {
 
       this.renderer._revealAnimating = true;
 
-      const dur = 1000;
+      const dur = 340;   // [本地补丁] 交叉淡入用不着 1 秒
+
       const start = performance.now();
 
       const renderer = this.renderer;
@@ -8449,7 +8454,10 @@ fn fs() -> @location(0) vec4<f32> {
 
         renderer.lenses.forEach((ln) => {
           ln._revealProgress = progress;
-          ln.el.style.opacity = (ln.originalOpacity || 1) * progress;
+          // [本地补丁] 只淡入镜片画布, 不动卡片自己的 opacity —— 卡片那层 CSS 玻璃一直亮着,
+          // 镜片是"渐显盖上去"。原来连卡片一起淡, 就变成"打开一次玻璃消失一秒多"。
+          // ln.el.style.opacity = (ln.originalOpacity || 1) * progress;   ← 原样
+          void ln.originalOpacity;
           if (ln._shadowEl) {
             ln._shadowEl.style.opacity = progress;
           }

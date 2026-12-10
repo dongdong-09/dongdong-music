@@ -2555,7 +2555,7 @@ function lgOptsFor(el) {
     aberration: 0.010 + g * 0.022,
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
-    tilt: false, reveal: 'fade',
+    tilt: false, reveal: 'fade',      // 交叉淡入: 卡片自带 CSS 玻璃一直亮着, 镜片画布渐显盖上去
     tint: edge ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)',
   };
 }
@@ -2613,6 +2613,8 @@ function lgOverlap() {
   lgOverlapCount = blurred;
 }
 let lgOverlapCount = 0;
+let lgFirstCapDone = false;   // 启动补抓只做一次(切页面不算)
+
 function lgOverlapSoon(ms) {
   clearTimeout(lgOvlTimer);
   lgOvlTimer = setTimeout(lgOverlap, ms == null ? 150 : ms);
@@ -2625,6 +2627,15 @@ function lgSync() {
   for (const el of [...lgMap.keys()]) {
     const keep = el.isConnected && el.matches(LG_KEEP);
     if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
+  }
+  // [本地补丁] 建镜片之前先把磨砂半径交给快照层 —— 否则第一张快照是锐的, 要等 180ms 防抖后
+  // 再重抓一次才对, 那一来一回在启动时看得见("玻璃又加载了一遍")。
+  try { if (window.liquidGL && window.liquidGL.setSnapshotBlur) window.liquidGL.setSnapshotBlur(lgFrostPx(), { silent: true }); } catch (e) { }
+  // 库的首次抓取发生在布局稳定之前, 常常抓到一张尺寸不对的小图(实测 580x240, 正常应 1092x651 ——
+  // 小图上按 CSS px 糊会显得过糊)。所以启动时补抓一次; 这时候画布/元素都不动, 观感上什么也看不见。
+  if (!lgFirstCapDone) {
+    lgFirstCapDone = true;
+    setTimeout(() => { try { if (window.liquidGL && window.liquidGL.recapture) window.liquidGL.recapture(); } catch (e) { } }, 900);
   }
   for (const el of want) lgAdd(el);
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
@@ -2656,9 +2667,22 @@ function lgEnsureRes() {
 /* 换了背景(壁纸/图片/视频)之后必须重抓快照: 库把整页抓成一张纹理给镜片采样,
    不重抓的话卡片里还是上一个背景(而且新壁纸常常是异步加载, 抓早了也白抓, 所以抓两次)。 */
 let lgCapTimers = [];
+function lgBgSig() {
+  try {
+    const el = document.querySelector('.bg-pic, .bg img, .bg video, #bgLayer, .bg');
+    if (!el) return '';
+    const cs = getComputedStyle(el);
+    return (cs.backgroundImage || '') + '|' + (el.currentSrc || el.src || '') + '|' + cs.backgroundSize;
+  } catch (e) { return ''; }
+}
 function lgRecaptureSoon(delays) {
   lgCapTimers.forEach(clearTimeout); lgCapTimers = [];
-  (delays || [280, 1100]).forEach(ms => lgCapTimers.push(setTimeout(() => {
+  let sig = '';
+  (delays || [260, 1100]).forEach(ms => lgCapTimers.push(setTimeout(() => {
+    // 第二次只在背景真的又变了的时候才抓: 固定抓两次会让卡片里闪两下("玻璃重新加载")
+    const now = lgBgSig();
+    if (ms > 300 && now === sig) return;
+    sig = now;
     try {
       lgHealReveal();
       if (window.liquidGL && window.liquidGL.rescanVideos) window.liquidGL.rescanVideos();
