@@ -259,8 +259,11 @@ body.liquid-on .pl-top {
 .view.enter > * { animation: riseIn .58s var(--ease) both; animation-delay: calc(var(--i, 0) * 42ms); }
 .view.enter[data-dir=up] > * { animation-name: riseInUp; }
 .view.enter[data-dir=down] > * { animation-name: riseIn; }
-@keyframes riseIn { from { opacity: 0; transform: translate3d(0, 26px, 0) scale(.975); filter: blur(7px); } to { opacity: 1; transform: none; filter: none; } }
-@keyframes riseInUp { from { opacity: 0; transform: translate3d(0, -24px, 0) scale(.975); filter: blur(7px); } to { opacity: 1; transform: none; filter: none; } }
+/* 注意: 这里绝对不能动 filter —— 祖先一旦有 filter 就会新建 backdrop root,
+   里面的 .topic/.row 的 backdrop-filter 会失效(模糊在计算值里还在, 渲染不出来)。
+   上浮 + 淡入就够了。 */
+@keyframes riseIn { from { opacity: 0; transform: translate3d(0, 26px, 0) scale(.975); } to { opacity: 1; transform: none; } }
+@keyframes riseInUp { from { opacity: 0; transform: translate3d(0, -24px, 0) scale(.975); } to { opacity: 1; transform: none; } }
 .view::-webkit-scrollbar, .list::-webkit-scrollbar, .lyrics-body::-webkit-scrollbar { width: 9px; }
 .view::-webkit-scrollbar-thumb, .list::-webkit-scrollbar-thumb, .lyrics-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); border-radius: 9px; }
 .view::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .26); }

@@ -212,6 +212,7 @@ function showView(v) {
       el.dataset.dir = dir;
       [...el.children].forEach((c, i) => c.style.setProperty('--i', Math.min(i, 8)));  // 逐块错峰进场
       el.classList.remove('enter'); void el.offsetWidth; el.classList.add('enter');
+      clearTimeout(el._enterT); el._enterT = setTimeout(() => el.classList.remove('enter'), 1400);  // 放完就摘, 别让 fill:both 一直挂着(会连带 backdrop root 一起坏掉)
     }
   });
   if (v === 'reco') loadReco();
