@@ -962,13 +962,13 @@ body.liquid-on select {
    按同一个刻度糊过了。小条再叠一层 backdrop-filter, 它边界上就会出现一条硬分界线 —— 块里条纹
    被糊没、块外还看得见, 横穿整张卡片。层次改用原本就有的底色/描边表达(它们自带
    rgba(255,255,255,.07) 的膜和描边), 观感才连成一片。 */
-body.liquid-on .lensed .row,
-body.liquid-on .lensed .we-item,
-body.liquid-on .lensed .filter-input,
-body.liquid-on .lensed .num,
-body.liquid-on .lensed input,
-body.liquid-on .lensed select,
-body.liquid-on .lensed textarea {
+body.liquid-on .glass .row,
+body.liquid-on .glass .we-item,
+body.liquid-on .glass .filter-input,
+body.liquid-on .glass .num,
+body.liquid-on .glass input,
+body.liquid-on .glass select,
+body.liquid-on .glass textarea {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }

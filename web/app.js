@@ -2690,7 +2690,8 @@ function lgNavPill(instant) {
 /* [本地补丁] 进视图时让列表整列错峰入场: 行是在隐藏的视图里建好的, 动画早就放完了,
    所以切进来要重放一次(否则"播放列表完全没有动画")。 */
 function lgRowsIn(view) {
-  const map = { plone: ['#plSongs'], pl: ['#plGrid'], reco: ['#tasteList'], search: ['#results'], library: ['#libList'], q: ['#qList'] };
+  // 只接管行列表; 卡片(#plGrid)有自己的入场动画, 不抢
+  const map = { plone: ['#plSongs'], reco: ['#tasteList'], search: ['#results'], library: ['#libList'], q: ['#qList'] };
   (map[view] || []).forEach(sel => {
     const box = document.querySelector(sel);
     if (!box) return;
