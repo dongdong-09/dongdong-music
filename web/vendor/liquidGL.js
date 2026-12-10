@@ -3111,15 +3111,16 @@
                   float dist = rho * radius;
                   vec2 foff = vec2(cos(angle), sin(angle)) * texel * dist;
                   if (u_aberration > 0.0) {
-                      sum.r += sampleSource(sampleUV + foff - chroma).r * w;
-                      sum.g += sampleSource(sampleUV + foff).g * w;
-                      sum.b += sampleSource(sampleUV + foff + chroma).b;
-                      sum.a += sampleSource(sampleUV + foff).a * w;
+                      sum.r += sampleSource(mapped + foff - chroma).r * w;
+                      sum.g += sampleSource(mapped + foff).g * w;
+                      sum.b += sampleSource(mapped + foff + chroma).b * w;   // [本地补丁] 补上漏掉的权重
+                      sum.a += sampleSource(mapped + foff).a * w;
                   } else {
-                      sum += sampleSource(sampleUV + foff);
+                      sum += sampleSource(mapped + foff) * w;   // [本地补丁] 补上漏掉的权重
                   }
               }
               refrCol = sum / max(wsum, 0.0001);
+              refrCol.a = sampleSource(mapped).a;   // [本地补丁] 透明度取真实采样点, 别让权重和的误差触发兜底
           } else {
               refrCol = sampleSource(sampleUV);
               refrCol += sampleSource(sampleUV + vec2( texel.x, 0.0));
@@ -3896,12 +3897,12 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
       let dist = rho * radius;
       let foff = vec2<f32>(cos(angle), sin(angle)) * texel * dist;
       if (u.aberration > 0.0) {
-        let c0 = sampleSource(sampleUV + foff - chroma);
-        let c1 = sampleSource(sampleUV + foff);
-        let c2 = sampleSource(sampleUV + foff + chroma);
-        sum = sum + vec4<f32>(c0.r, c1.g, c2.b, c1.a);
+        let c0 = sampleSource(mapped + foff - chroma);
+        let c1 = sampleSource(mapped + foff);
+        let c2 = sampleSource(mapped + foff + chroma);
+        sum = sum + vec4<f32>(c0.r, c1.g, c2.b, c1.a) * w;   // [本地补丁] 补上漏掉的权重
       } else {
-        sum = sum + sampleSource(sampleUV + foff);
+        sum = sum + sampleSource(mapped + foff) * w;   // [本地补丁] 补上漏掉的权重
       }
     }
     refrCol = sum / max(wsum, 0.0001);

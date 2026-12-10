@@ -2498,7 +2498,9 @@ const LG_OVER_BLUR = 7;         // 两片玻璃重叠时, 上面那一片多糊�
    静态图和纯色背景可以用高分辨率。lgResOverride 给探针比较用。 */
 function lgWantRes() {
   if (lgResOverride) return lgResOverride;
-  const dyn = document.querySelector('#bgPic video, #bgPic canvas, #bgPic iframe');
+  // 注意: 这里的容器是 class="bg-pic"(不是 id #bgPic) —— 之前那个选择器一个都匹配不上,
+  // 于是用着视频壁纸也按静态图给 1.5 倍快照, 每帧重传放大后的纹理, 白白四倍开销。
+  const dyn = document.querySelector('.bg-pic video, .bg-pic canvas, .bg-pic iframe, .bg video, .bg canvas');
   return dyn ? 0.75 : 1.5;
 }
 
@@ -2539,7 +2541,7 @@ function lgOptsFor(el) {
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: 0,                            // 模糊交给 CSS 的 backdrop-filter(真高斯, 保均值), 镜片只做折射
+    frost: lgBlurPx(),                   // 模糊在镜片内部做: 先把采样糊掉再折射 —— 两者叠加才像玻璃; 外面另套一层 CSS 模糊会把折射画布糊平
     aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
@@ -2593,7 +2595,9 @@ function lgOverlap() {
       const za = lgZ(a), zb = lgZ(items[j]);
       onTop = za !== zb ? za > zb : !!(items[j].compareDocumentPosition(a) & 4);  // 4 = FOLLOWING
     }
-    o.frost = 0;                       // 同上: 重叠也不让库来模糊
+    // 这里绝对不能写 o.frost = 0: 那会把 lgLive() 刚设好的磨砂度抹掉, 镜片永远不糊。
+    // 重叠时只给压在上面那一片再加一小档。
+    o.frost = onTop ? base + Math.min(6, base * 0.45) : base;
     if (onTop) blurred++;
   }
   lgOverlapCount = blurred;
@@ -2622,7 +2626,10 @@ function lgAdd(el) {
   try {
     const r = window.liquidGL(lgOptsFor(el));
     const lens = Array.isArray(r) ? r[0] : r;
-    if (lens && lens.options) { lgMap.set(el, lens); lgCreated++; }
+    if (lens && lens.options) {
+      lgMap.set(el, lens); lgCreated++;
+      lens.options.frost = lgBlurPx();   // 库建镜片时不认 frost 选项(默认 0), 建完必须亲手补
+    }
   } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
 }
 /* 背景换档(动态↔静态)会改快照分辨率, 那是建渲染器时定死的, 只有这种时候才真的重建 */

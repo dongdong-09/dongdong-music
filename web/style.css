@@ -104,8 +104,8 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
   position: relative;
   isolation: isolate;                     /* 颗粒层用 z-index:-1 压在内容下面, 得有自己的层叠上下文 */
   background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28)));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat));
   border: 1px solid var(--line);
   box-shadow:
     inset 0 0 0 var(--lg-rim) rgba(255, 255, 255, .10),
@@ -113,7 +113,7 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
     inset 0 -1px 0 rgba(255, 255, 255, .07),
     inset 0 -14px 26px -18px rgba(255, 255, 255, .16),
     0 18px 44px rgba(0, 0, 0, .38);
-}
+
 /* 罩色：一团散开的柔光，磨砂越重它越淡（磨砂面本来就吃不出镜面反光） */
 .glass::before {
   content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
@@ -136,15 +136,14 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
 .lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
 /* ---------------- liquidGL 接管之后: 上面那四层要让位 ----------------
-   真折射由上游库(github.com/naughtyduk/liquidGL)渲染在元素背后, 模糊交给 CSS 的
-   backdrop-filter(真高斯, 保均值 —— 库里的采样平均会把卡片提亮 130%+), 所以两个都做。
+   真折射由上游库(github.com/naughtyduk/liquidGL)渲染在元素背后; 模糊也交给镜片内部做
+   (先糊采样再折射), 两者叠加才像玻璃 —— 外面再套 CSS 模糊会把折射画布糊平,
+   边缘不再被掰弯。没镜片的地方(歌词面板/右键菜单/歌单行)才由 CSS backdrop-filter 出模糊。
    投影也留着 CSS 补 —— 库自带的投影对十几个镜片太贵, 初始化时 shadow: false。 */
 body.liquid-on .glass {
   /* 玻璃是四层(见上面 .glass 的配方): 库只顶了"光学"那一层的折射,
      底子/罩色/高光还得 CSS 出 —— 让掉的话侧栏和播放栏就只剩一圈边框了。 */
   background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28))) !important;
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   box-shadow:
     inset 0 0 0 var(--lg-rim) rgba(255, 255, 255, .10),
     inset 0 1px 0 rgba(255, 255, 255, .30),
@@ -176,17 +175,17 @@ body.liquid-on #qDrawer.glass::before { opacity: var(--frost-glow); }
    .topic 自带的那团彩色 ::before 保留 —— 主题频道的颜色识别就靠它) */
 body.liquid-on .topic {
   background: transparent;                 /* 卡片自带彩色 ::before, 再压一层白会脏 */
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
 }
 /* 歌单/搜索结果的每一行: 原本只有 backdrop-filter 没有底子, 糊了也看不出来 ——
    这里按 .glass 的配方给它一层白 + 上沿高光。同样要 !important(库内联了 background: transparent)。 */
-body.liquid-on .row,
+/* 歌单/搜索的每一行: 没有镜片, 模糊照旧由 CSS 出 */
+body.liquid-on .row {
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+}
 body.liquid-on .pl-item,
 body.liquid-on .pl-top {
   background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28))) !important;
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10), inset 0 -1px 0 rgba(255, 255, 255, .04);
 }
 /* 关键: liquidGL 会把目标元素设成 pointer-events: none(它以为镜片盖在上面),
