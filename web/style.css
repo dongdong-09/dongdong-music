@@ -142,7 +142,7 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
 body.liquid-on .glass {
   /* 玻璃是四层(见上面 .glass 的配方): 库只顶了"光学"那一层的折射,
      底子/罩色/高光还得 CSS 出 —— 让掉的话侧栏和播放栏就只剩一圈边框了。 */
-  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28)));
+  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28))) !important;
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   box-shadow:
@@ -174,13 +174,20 @@ body.liquid-on #qDrawer.glass::before { opacity: var(--frost-glow); }
 
 /* 主内容区的卡片/行也交给镜片(它们的底色照旧挡住折射, 得让出背景;
    .topic 自带的那团彩色 ::before 保留 —— 主题频道的颜色识别就靠它) */
-body.liquid-on .topic,
+body.liquid-on .topic {
+  background: transparent;                 /* 卡片自带彩色 ::before, 再压一层白会脏 */
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+}
+/* 歌单/搜索结果的每一行: 原本只有 backdrop-filter 没有底子, 糊了也看不出来 ——
+   这里按 .glass 的配方给它一层白 + 上沿高光。同样要 !important(库内联了 background: transparent)。 */
 body.liquid-on .row,
 body.liquid-on .pl-item,
 body.liquid-on .pl-top {
-  background: transparent;
+  background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28))) !important;
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10), inset 0 -1px 0 rgba(255, 255, 255, .04);
 }
 /* 关键: liquidGL 会把目标元素设成 pointer-events: none(它以为镜片盖在上面),
    它自己的 canvas 也是 pointer-events: none —— 于是点击直接穿透到容器, 卡片就点不动了。
