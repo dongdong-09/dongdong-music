@@ -145,6 +145,15 @@
     return state.frame;
   };
   const videoImages = new Map();
+  // [本地补丁] 快照模糊半径(CSS px)。0 = 不糊。由 window.liquidGL.setSnapshotBlur 设置。
+  let snapshotBlurPx = 0;
+  // [探针] 两个计数器: 糊了几次快照 / 糊了几次视频帧
+  let snapshotBlurSnapshotCalls = 0;
+  let snapshotBlurVideoCalls = 0;
+  let snapshotBlurVideoEnabled = true;   // 每帧视频帧模糊的开关(排障用)
+  let snapshotBlurEnableSnapshot = false; // 快照模糊总开关: 实测无效, 默认关
+  let snapshotBlurFailCalls = 0;         // 取像素失败了几次(失败就退回原图, 会看着像"没糊")
+  let snapshotBlurFailLast = '';
   const videoImage = (video) => {
     const previous = videoImages.get(video);
     if (video.seeking || video.readyState < 2) {
@@ -5742,6 +5751,107 @@ fn fs() -> @location(0) vec4<f32> {
     }
 
     /* ----------------------------- */
+    // [本地补丁] 快照模糊: 自己写的高斯(3 次 box 模糊 ≈ 高斯)。
+    // 不用 ctx.filter —— 这个内核里 canvas 的 filter 是空转的(画了等于没画)。
+    // 半径与标准差的关系: box 宽 w=2r+1 的方差是 (w²-1)/12, 三次叠加 → σ = sqrt((w²-1)/4),
+    // 反解 r = (sqrt(4σ²+1)-1)/2。于是这里的 σ 就是 CSS blur(Npx) 里的那个 N —— 同一个刻度。
+    _boxRadiusFor(sigma) {
+      return Math.max(1, Math.round((Math.sqrt(4 * sigma * sigma + 1) - 1) / 2));
+    }
+    // 一趟 box 模糊(横向或纵向), 滑窗 O(1)/像素, 边缘用钳制索引 —— 不用给画布留边,
+    // 也就不会把画布外的透明渗进来(屏幕边缘那圈发黑就是这么来的)。
+    _boxPass(src, dst, w, h, r, horiz) {
+      const iw = 1 / (2 * r + 1);
+      const n = horiz ? w : h;
+      const m = horiz ? h : w;
+      const stride = horiz ? 4 : w * 4;
+      const lead = r * stride;
+      for (let j = 0; j < m; j++) {
+        const base = horiz ? j * w * 4 : j * 4;
+        const last = base + (n - 1) * stride;
+        let s0 = 0, s1 = 0, s2 = 0;
+        for (let k = -r; k <= r; k++) {
+          const i = k < 0 ? base : (k >= n ? last : base + k * stride);
+          s0 += src[i]; s1 += src[i + 1]; s2 += src[i + 2];
+        }
+        let pi = base;                       // 滑出窗口的旧值
+        for (let x = 0; x < n; x++) {
+          const o = base + x * stride;
+          dst[o] = s0 * iw; dst[o + 1] = s1 * iw; dst[o + 2] = s2 * iw; dst[o + 3] = 255;
+          const ai = x + r + 1 >= n ? last : o + stride * (r + 1);
+          s0 += src[ai] - src[pi]; s1 += src[ai + 1] - src[pi + 1]; s2 += src[ai + 2] - src[pi + 2];
+          if (x >= r) pi += stride;           // 前 r 个像素还在左边缘的钳制段里
+        }
+      }
+    }
+    _blurImageData(data, w, h, sigma) {
+      const r = this._boxRadiusFor(sigma);
+      let work = data;
+      let tmp = (this._blurTmp && this._blurTmp.length === data.length)
+        ? this._blurTmp : (this._blurTmp = new Uint8ClampedArray(data.length));
+      for (let pass = 0; pass < 3; pass++) {
+        this._boxPass(work, tmp, w, h, r, true);
+        this._boxPass(tmp, work, w, h, r, false);
+      }
+      return work;
+    }
+    // slot: 哪个画布槽。快照那张要被库留着(staticSnapshotCanvas), 所以和视频帧分开两槽。
+    _blurCanvasOf(src, blurPx, outW, outH, slot) {
+      const w = (outW | 0) || (src.width | 0);
+      const h = (outH | 0) || (src.height | 0);
+      if (!(blurPx > 0.2) || w < 3 || h < 3) return src;
+      if (w * h > 3600000) return src;                    // 太大就不糊, 别把页面拖死
+      const key = slot || "_blurSnapshotOut";
+      let work = this[key];
+      if (!work) work = this[key] = document.createElement("canvas");
+      if (work.width !== w) work.width = w;
+      if (work.height !== h) work.height = h;
+      try {
+        const ctx = work.getContext("2d", { willReadFrequently: true });
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(src, 0, 0, w, h);
+        const img = ctx.getImageData(0, 0, w, h);
+        this._blurImageData(img.data, w, h, blurPx);
+        ctx.putImageData(img, 0, 0);
+      } catch (e) {
+        snapshotBlurFailCalls++;
+        snapshotBlurFailLast = String((e && e.message) || e).slice(0, 120);
+        return src;                                       // 取不到像素(污染/内存): 原图返回, 不崩
+      }
+      return work;
+    }
+
+    // 实测(2026-12): 镜片虽然拿到的是这张纹理, 但糊了它画面不变(导出的画布确认已糊) ——
+    // 也就是说镜片显示的锐利内容不来自这里, 所以默认关掉, 别白花 CPU。留着代码待查。
+    _blurSnapshotCanvas(src) {
+      if (!snapshotBlurEnableSnapshot) return src;
+      const px = snapshotBlurPx * (this.scaleFactor || 1);
+      if (!(px > 0.2)) return src;
+      snapshotBlurSnapshotCalls++;
+      return this._blurCanvasOf(src, px, 0, 0, "_blurSnapshotOut");
+    }
+
+    // 视频帧: 视频就是整屏壁纸, 不糊的话镜片里糊、视频那块是锐的。
+    // 半分辨率糊(模糊的东西放大一点看不出来), 并限到 ~35fps —— 它每帧都要跑。
+    _blurVideoFrame(vid, src) {
+      const px = snapshotBlurPx * (this.scaleFactor || 1);
+      if (!(px > 0.2) || !src || !snapshotBlurVideoEnabled) return src;
+      const now = performance.now ? performance.now() : Date.now();
+      if (this._vidBlurAt && now - this._vidBlurAt < 28) return this._vidBlurLast || src;
+      const half = 0.5;
+      const sc = (this.scaleFactor || 1) * half;
+      const rect = vid.getBoundingClientRect ? vid.getBoundingClientRect() : null;
+      const w = Math.max(3, Math.round((rect && rect.width ? rect.width : vid.videoWidth) * sc));
+      const h = Math.max(3, Math.round((rect && rect.height ? rect.height : vid.videoHeight) * sc));
+      const out = this._blurCanvasOf(src, px * half, w, h, "_blurVideoOut");
+      snapshotBlurVideoCalls++;
+      this._vidBlurAt = now;
+      this._vidBlurLast = out;
+      return out;
+    }
+
+    /* ----------------------------- */
     async captureSnapshot() {
       if (this._destroyed || this._capturing) return;
       this._capturing = true;
@@ -5835,7 +5945,7 @@ fn fs() -> @location(0) vec4<f32> {
 
           if (this._destroyed || generation !== (this._captureGeneration || 0))
             return false;
-          if (!this._uploadTexture(snapCanvas, !!backgroundColor)) {
+          if (!this._uploadTexture(this._blurSnapshotCanvas(snapCanvas), !!backgroundColor)) {
             throw new Error("liquidGL: snapshot could not be uploaded.");
           }
           return true;
@@ -7049,8 +7159,9 @@ fn fs() -> @location(0) vec4<f32> {
 
         const rect = vid.getBoundingClientRect();
         if (!this._videoRelevant(rect)) return;
-        const image = videoImage(vid);
-        if (!image) return;
+        const rawImage = videoImage(vid);
+        if (!rawImage) return;
+        const image = this._blurVideoFrame(vid, rawImage);
         const texX = (rect.left - snapRect.left) * this.scaleFactor;
         const texY = (rect.top - snapRect.top) * this.scaleFactor;
         const texW = rect.width * this.scaleFactor;
@@ -8902,9 +9013,72 @@ fn fs() -> @location(0) vec4<f32> {
   /* --------------------------------------------------
    *  Public helper: Universal smooth scroll / animation sync
    * ------------------------------------------------*/
+  // [本地补丁] 快照模糊: 交给 canvas 2D 的 filter(= CSS 的 blur), 和壁纸那条 blur(px)
+  // 是同一套实现、同一个 px 刻度。改了值要重抓快照才看得到。
+  window.liquidGL.setSnapshotBlur = function (px, opts) {
+    const v = Math.max(0, Math.min(120, Number(px) || 0));
+    const changed = Math.abs(v - snapshotBlurPx) > 0.01;
+    snapshotBlurPx = v;
+    if (changed && !(opts && opts.silent)) {
+      for (const r of renderers) { try { r.captureSnapshot(); } catch (e) { } }
+    }
+    return snapshotBlurPx;
+  };
+  window.liquidGL.getSnapshotBlur = function () { return snapshotBlurPx; };
+  // [探针] 库内部状态: 糊了几次、镜片采样的是哪张纹理、视频登记了几个
+  window.liquidGL.setVideoFrameBlur = function (on) { snapshotBlurVideoEnabled = !!on; return snapshotBlurVideoEnabled; };
+  // [探针] 把我最后糊出来的那张画布导成小图, 看它到底糊了没有
+  window.liquidGL.__blurPreview = function () {
+    const r = [...renderers][0];
+    const c = r && r._blurSnapshotOut;
+    if (!c || !c.width) return '';
+    const t = document.createElement('canvas');
+    t.width = 200;
+    t.height = Math.max(1, Math.round(200 * c.height / c.width));
+    t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+    return t.toDataURL('image/png');
+  };
+  window.liquidGL.__blurDebug = function () {
+    const r = [...renderers][0];
+    if (!r) return { none: true };
+    return {
+      snapshotBlurPx: snapshotBlurPx,
+      糊快照次数: snapshotBlurSnapshotCalls,
+      糊视频帧次数: snapshotBlurVideoCalls,
+      糊失败次数: snapshotBlurFailCalls,
+      糊失败原因: snapshotBlurFailLast,
+      scaleFactor: r.scaleFactor,
+      hasTexture: !!r.hasTexture,
+      staticSnapshotCanvas: !!r.staticSnapshotCanvas,
+      textureW: r.textureWidth, textureH: r.textureHeight,
+      videoNodes: (r._videoNodes || []).length,
+      dynamicNodes: (r._dynamicNodes || []).length,
+      contentLayers: (r._contentLayers || []).length,
+      镜片数: (r.lenses || []).length,
+      snapshotTarget: r.snapshotTarget && (r.snapshotTarget.tagName + '.' + (r.snapshotTarget.className || '')),
+    };
+  };
+
+  // [本地补丁] 视频壁纸是开了之后才创建的, 库只在初始化扫过一次 <video>, 所以卡片里的
+  // 画面是冻住的。这里重扫一遍; 库自己每帧会把 _videoNodes 的视频帧合成进快照。
+  window.liquidGL.rescanVideos = function () {
+    let n = 0;
+    for (const renderer of renderers) {
+      try {
+        if (!renderer.snapshotTarget || typeof renderer._isIgnored !== "function") continue;
+        const vids = Array.from(renderer.snapshotTarget.querySelectorAll("video"))
+          .filter((v) => !renderer._isIgnored(v));
+        renderer._videoNodes = vids;
+        n += vids.length;
+      } catch (e) { }
+    }
+    return n;
+  };
+
   // [本地补丁] 换了背景(壁纸/图片/视频)之后, 已经挂上的镜片还在用旧快照, 必须重抓一次。
   // 抄自 removeLens() 收尾那三行 —— 那是库自己重抓的正规路径。页面在壁纸画出来后调一次即可。
   window.liquidGL.recapture = function () {
+    try { window.liquidGL.rescanVideos(); } catch (e) { }
     try { renderAll(); } catch (e) { }
     let n = 0;
     for (const renderer of renderers) {

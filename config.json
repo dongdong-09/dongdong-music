@@ -31,7 +31,7 @@
   "update_check": true,
   "appearance": {
     "accent": 265,
-    "glass": 100,
+    "glass": 1,
     "wave": true,
     "motion": true,
     "bg_kind": "wallpaper",
@@ -40,7 +40,7 @@
     "bg_blur": 0,
     "bg_fit": "cover",
     "we_mode": "pick",
-    "we_pick": "D:\\吴智祺\\软件\\冬冬音乐\\runtime\\wecache\\3300441256.png",
+    "we_pick": "D:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960\\3444146669\\胡桃-旅途风花【长裙版】-4k.mp4",
     "viz_on": true,
     "viz_color": "theme",
     "viz_c1": "#ff5c8a",
@@ -48,6 +48,6 @@
     "viz_h": 44,
     "viz_gain": 260,
     "viz_alpha": 100,
-    "frost": 0
+    "frost": 100
   }
 }

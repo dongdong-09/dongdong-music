@@ -1355,7 +1355,7 @@ $('#openFolder').onclick = () => post('/api/reveal', {});
 $('#openConfig').onclick = () => post('/api/openconfig');
 $('#shutdownBtn').onclick = async () => { if (!confirm('关闭后台服务？窗口会断开，下次点快捷方式会重新启动。')) return; try { await post('/api/shutdown'); } catch (e) { } toast('后台服务已关闭'); };
 $('#setGlass').oninput = e => applyLook({ glass: +e.target.value });
-$('#setFrost').oninput = e => applyLook({ frost: +e.target.value });
+$('#setFrost').oninput = e => { applyLook({ frost: +e.target.value }); lgSnapshotBlurSoon(); };
 $('#setWave').onchange = e => applyLook({ wave: e.target.checked });
 $('#setMotion').onchange = e => applyLook({ motion: e.target.checked });
 function applyLook(o) {
@@ -2522,17 +2522,20 @@ function lgSelFor(el) {                 // 一次只加一个元素, 得给它�
   if (!el.dataset.lgid) el.dataset.lgid = String(++lgSeq);
   return '[data-lgid="' + el.dataset.lgid + '"]';
 }
-/* 模糊度: 和壁纸那张滑块同一套 —— 都是归一化高斯, 单位都是 CSS px。
-   壁纸是 filter: blur(--bg-blur px)(CSS 的 radius 就是高斯标准差), 镜片是着色器里同一族
-   高斯权重, 半径 = u_frost * 4 个纹素。所以这里把 px 换算成纹素: 纹素 = 1/(CSS 像素 * 快照倍率),
-   反推 u_frost = px * 2.236(把半径换算成标准差) * 倍率 / 4。两个滑块同样的数字 ≈ 同样的模糊尺度。 */
-const LG_FROST_SIGMA = 2.236;      // 我们那圈高斯权重的等效半径/标准差之比 exp(-2.5ρ²) → σ=ρ/sqrt(5)
-function lgBlurPx() {
+/* 模糊度: 一个刻度, 两个用法 ——
+   ① lgFrostPx(): CSS px(0..40), 和「壁纸模糊」那张滑块同量程同量纲(CSS 的 blur(Npx) 里 N 就是
+      高斯标准差)。给 .row/.we-item 这些不是镜片的小块用, 也报给快照层。
+   ② lgBlurPx(): 同样的 px 换算成镜片着色器要的纹素半径。σ = sqrt((w²-1)/4)(三次 box ≈ 高斯),
+      镜片那圈 exp(-2.5ρ²) 的等效半径/标准差 ≈ 2.236, 半径 = u_frost*4 个纹素, 所以要
+      u_frost = px * 2.236 * 倍率 / 4。于是两个滑块同样的数字 ≈ 同样的模糊尺度。 */
+const LG_FROST_SIGMA = 2.236;
+function lgFrostPx() {
   const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
-  const px = Math.pow(fr, 1.3) * 40;                     // 与 --bg-blur 同量程: 0..40px
+  return Math.pow(fr, 1.3) * 40;                         // 与 --bg-blur 同量程: 0..40px
+}
+function lgBlurPx() {
   const scale = (lgRes || 1) * (window.devicePixelRatio || 1);
-
-  return px * LG_FROST_SIGMA * scale / 4;
+  return lgFrostPx() * LG_FROST_SIGMA * scale / 4;
 }
 function lgGlassStrength() {
   return Math.max(0, Math.min(100, +((S.look || {}).glass) || 0)) / 100;
@@ -2546,7 +2549,7 @@ function lgOptsFor(el) {
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: lgBlurPx(),                   // 模糊在镜片内部做: 先把采样糊掉再折射 —— 两者叠加才像玻璃; 外面另套一层 CSS 模糊会把折射画布糊平
+    frost: lgBlurPx(),                   // 镜片内部先糊再折射, 两者叠加才像玻璃
     // 一点点色散, 更像真玻璃。注意 offset 是屏幕 UV 比例(玻璃拉满时边缘约 5% 屏宽),
     // 所以系数要按 px 量级给: 0.05~0.11 会让每个通道错开 4~8px, 边缘糊成一条条彩虹。
     aberration: 0.010 + g * 0.022,
@@ -2566,7 +2569,7 @@ function lgLive(skipBlur) {
     o.bevelWidth = 0.120 + g * 0.100;
     o.aberration = 0.010 + g * 0.022;
     o.specular = true;
-    if (!skipBlur) o.frost = blur;       // 重叠那档由 lgOverlap 再加
+    if (!skipBlur) o.frost = lgBlurPx();
   }
 }
 /* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
@@ -2655,8 +2658,21 @@ let lgCapTimers = [];
 function lgRecaptureSoon(delays) {
   lgCapTimers.forEach(clearTimeout); lgCapTimers = [];
   (delays || [280, 1100]).forEach(ms => lgCapTimers.push(setTimeout(() => {
-    try { window.liquidGL && window.liquidGL.recapture && window.liquidGL.recapture(); } catch (e) { }
+    try {
+      if (window.liquidGL && window.liquidGL.rescanVideos) window.liquidGL.rescanVideos();
+      if (window.liquidGL && window.liquidGL.recapture) window.liquidGL.recapture();
+    } catch (e) { }
   }, ms)));
+}
+// [本地补丁] 把新的磨砂半径交给快照层。滑块是连续拖的, 防抖一下再重抓快照(重抓一次约十几毫秒)。
+let lgBlurTimer = 0;
+function lgSnapshotBlurSoon() {
+  clearTimeout(lgBlurTimer);
+  lgBlurTimer = setTimeout(() => {
+    try {
+      if (window.liquidGL && window.liquidGL.setSnapshotBlur) window.liquidGL.setSnapshotBlur(lgFrostPx());
+    } catch (e) { }
+  }, 180);
 }
 function lgSyncSoon(ms) {
   clearTimeout(lgTimer);
@@ -2675,7 +2691,7 @@ window.__lgDebug = () => {
   const sel = lgTargets();
   return [o.refraction, o.bevelDepth, o.frost, lgMap.size,
           document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes,
-          lgCreated, lgOverlapCount, lgBlurPx()];
+          lgCreated, lgOverlapCount, lgFrostPx()];
 };
 /* 探针专用: 换分辨率重建, 用来量帧率 */
 window.__lgRes = r => { lgResOverride = r || 0; lgEnsureRes(); lgSync(); };
@@ -2760,7 +2776,10 @@ function applyLook(patch) {
   // 走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
   const frB = Math.pow(fr, 1.3);
-  st.setProperty('--glass-blur', (fr * 28).toFixed(1) + 'px');   // 按要求: 模糊只由「磨砂度」决定, 0 → 28px
+  // [本地补丁] 和「壁纸模糊」同一个刻度: 同一个 0..40px。设置页那些不是镜片的小条
+  // (.row/.we-item) 也吃这个变量, 于是卡片内外、镜片内外全是一个量纲。
+  st.setProperty('--glass-blur', lgFrostPx().toFixed(1) + 'px');
+  try { if (window.liquidGL && window.liquidGL.setSnapshotBlur) window.liquidGL.setSnapshotBlur(lgFrostPx(), { silent: true }); } catch (e) { }
   st.setProperty('--frost-sat', '105%');        // 按要求: 模糊不再改饱和(钉在模糊=0 的取值)
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
@@ -2856,6 +2875,10 @@ function applyBackground() {
     bgPic.appendChild(fr);
   } else if (video) {
     const v = document.createElement('video');
+  // [本地补丁] 视频壁纸是挂上之后才创建的, 库只在初始化扫过 <video>; 开播后重扫一次,
+  // 库才会每帧把视频帧合成进快照 —— 卡片里的画面才会跟着动。
+  v.addEventListener('playing', () => { lgRecaptureSoon(); });
+  v.addEventListener('loadeddata', () => { lgRecaptureSoon(); });
     v.src = src; v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
     bgPic.appendChild(v);
     const pr = v.play();
