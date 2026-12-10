@@ -228,7 +228,21 @@ body.liquid-on .pl-top {
 }
 .nav-item svg { width: 19px; height: 19px; flex: 0 0 19px; }
 .nav-item:hover { color: var(--ink); background: rgba(255, 255, 255, .05); transform: translateX(3px); }
-.nav-item.active { color: #fff; background: linear-gradient(100deg, rgba(139, 92, 246, .32), rgba(236, 72, 153, .18)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 8px 22px rgba(139, 92, 246, .22); }
+/* [本地补丁] 选中态交给一条会滑动的底(原来每个按钮各自带背景 ⇒ 切换瞬切, 一点过渡都没有) */
+.nav-pill {
+  position: absolute; left: 0; right: 0; top: 0; height: 44px; border-radius: 12px; z-index: 0;
+  background: linear-gradient(100deg, rgba(139, 92, 246, .32), rgba(236, 72, 153, .18));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 8px 22px rgba(139, 92, 246, .22);
+  transition: transform .46s cubic-bezier(.46, .03, .2, 1.05), height .34s var(--ease), opacity .3s var(--ease);
+  pointer-events: none; opacity: 0;
+}
+.nav-pill.on { opacity: 1; }
+.nav-pill::before {
+  content: ''; position: absolute; left: -6px; top: 50%; width: 3px; height: 22px; margin-top: -11px;
+  border-radius: 3px; background: linear-gradient(180deg, #67e8f9, var(--accent));
+}
+.nav-item { z-index: 1; }
+.nav-item.active { color: #fff; background: none; box-shadow: none; animation: none; }
 .nav-item.active::before {
   content: ''; position: absolute; left: -12px; top: 50%; width: 3px; height: 22px; margin-top: -11px;
   border-radius: 3px; background: linear-gradient(180deg, var(--accent), var(--accent2));
@@ -257,6 +271,11 @@ body.liquid-on .pl-top {
 .view { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 12px; padding-right: 4px; }
 .view > * { flex: 0 0 auto; }   /* 关键: 否则列布局会把内容压扁并裁掉 */
 .view.enter > * { animation: riseIn .58s var(--ease) both; animation-delay: calc(var(--i, 0) * 42ms); }
+/* [本地补丁] 列表容器自己不参与入场动画 —— 祖先只要带 transform/filter 就会新建 backdrop root,
+   里面每一行的 backdrop-filter 就渲染不出来(计算值还在, 画面没有), 也就是
+   "为你推荐的歌曲列表没有模糊"。行自己的 rowIn 已经够了, 列表整块不用再上浮。 */
+.view.enter > .list { animation: none !important; }
+#tasteList, #results, #plSongs { transform: none !important; will-change: auto !important; }
 .view.enter[data-dir=up] > * { animation-name: riseInUp; }
 .view.enter[data-dir=down] > * { animation-name: riseIn; }
 /* 注意: 这里绝对不能动 filter —— 祖先一旦有 filter 就会新建 backdrop root,
@@ -317,10 +336,13 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
   position: relative;
   display: grid; align-items: center; gap: 12px; padding: 8px 12px; border-radius: 14px;
   background: rgba(255, 255, 255, .035); border: 1px solid transparent;
-  animation: rowIn .55s var(--ease) both; animation-delay: calc(var(--i, 0) * 16ms);
+  animation: rowIn .55s var(--ease) backwards; animation-delay: calc(var(--i, 0) * 16ms);
   transition: background .25s var(--ease), transform .28s var(--spring), border-color .25s, box-shadow .3s;
 }
 @keyframes rowIn { from { opacity: 0; transform: translate3d(-14px, 8px, 0) scale(.97); } to { opacity: 1; transform: none; } }
+/* [本地补丁] 切进来时整列错峰入场(行是在隐藏视图里建好的, 那时候动画已经放完了) */
+.rows-in > * { animation: rowIn .46s cubic-bezier(.22, 1, .3, 1) backwards !important; animation-delay: calc(var(--i, 0) * 22ms) !important; }
+body.no-motion .rows-in > * { animation: none !important; }
 .row::before {
   content: ''; position: absolute; left: 3px; top: 0; bottom: 0; width: 3px; height: 0; margin: auto 0;
   border-radius: 3px; background: linear-gradient(180deg, var(--accent), var(--accent2));
@@ -429,7 +451,11 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
 .hero.fold .hero-txt b { font-size: 15px; }
 .hero.fold.open { padding: 16px 20px; }
 .hero.fold.open .hero-txt b { font-size: 19px; }
-#tasteList { animation: riseIn .4s cubic-bezier(.22, .9, .24, 1) both; }
+/* [本地补丁] 这里原来用 both —— 放完动画列表容器会一直带着 transform, 而祖先带 transform
+   就会新建 backdrop root, 里面每一行的 backdrop-filter 就算得出来也渲染不出来
+   (就是"为你推荐的歌曲列表没有模糊")。改成只有透明度淡入, 且放完不留状态。 */
+#tasteList { animation: fadeInOnly .36s var(--ease) backwards; }
+@keyframes fadeInOnly { from { opacity: 0; } to { opacity: 1; } }
 .topic .tq { position: relative; font-size: 11px; color: #b9a7ff; margin-top: 5px; opacity: .85; }
 
 /* ---------------- 关于 ---------------- */
@@ -483,7 +509,11 @@ input[type=range]:hover::-webkit-slider-thumb { transform: scale(1.25); }
 #vol { width: 88px; }
 
 /* ---------------- 歌词侧栏 ---------------- */
-.lyrics { width: 268px; border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden; animation: slideIn .45s var(--ease) both; }
+.lyrics { width: 268px; border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden; }
+/* [本地补丁] 原来只靠创建时那一次 slideIn —— 关掉是瞬切(没有弹出动画)。改成按需播进出。 */
+.lyrics.pane-in { animation: slideIn .44s cubic-bezier(.22, 1, .3, 1) both; }
+.lyrics.pane-out { animation: slideOut .3s cubic-bezier(.4, 0, .65, .5) both; }
+@keyframes slideOut { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(24px) scale(.97); } }
 @keyframes slideIn { from { opacity: 0; transform: translateX(26px) scale(.96); } to { opacity: 1; transform: none; } }
 .lyrics-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
 /* 歌词滚动: 用 transform 平移整条"歌词轨"(GPU 合成, 被打断也顺), 不再用 scrollTop 逐帧写 —— 
@@ -932,13 +962,13 @@ body.liquid-on select {
    按同一个刻度糊过了。小条再叠一层 backdrop-filter, 它边界上就会出现一条硬分界线 —— 块里条纹
    被糊没、块外还看得见, 横穿整张卡片。层次改用原本就有的底色/描边表达(它们自带
    rgba(255,255,255,.07) 的膜和描边), 观感才连成一片。 */
-body.liquid-on .glass .row,
-body.liquid-on .glass .we-item,
-body.liquid-on .glass .filter-input,
-body.liquid-on .glass .num,
-body.liquid-on .glass input,
-body.liquid-on .glass select,
-body.liquid-on .glass textarea {
+body.liquid-on .lensed .row,
+body.liquid-on .lensed .we-item,
+body.liquid-on .lensed .filter-input,
+body.liquid-on .lensed .num,
+body.liquid-on .lensed input,
+body.liquid-on .lensed select,
+body.liquid-on .lensed textarea {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }

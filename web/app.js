@@ -122,6 +122,8 @@ let lastVis = 0;
 /* ---------------- 音乐律动条: 单独一层, 跟背景模式无关 ---------------- */
 const vizCv = $('#vizBar'), vizCtx = vizCv ? vizCv.getContext('2d') : null;
 const vizPeak = new Float32Array(220);      // 每一格的慢落峰值, 用来算"这一下有多响"
+const vizLive = new Float32Array(220);      // [本地补丁] 最后一帧的真实高度, 暂停时从这里往下落
+let vizMix = 1;                             // [本地补丁] 0=跟音乐 1=静息; 缓动变化 ⇒ 暂停不再瞬切
 function drawVizBar(ts, playing) {
   if (!vizCtx || !S.look || !S.look.viz_on) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -144,6 +146,7 @@ function drawVizBar(ts, playing) {
   const bw = w / n;
   for (let i = 0; i < n; i++) {
     let v;
+    let vLive = 0;                                // [本地补丁] 这一格的真实高度(暂停时从它往下落)
     if (analyser && playing && freqData) {
       const t = i / n;
       const from = Math.floor(Math.pow(t, 1.7) * 460) + 1;
@@ -155,10 +158,15 @@ function drawVizBar(ts, playing) {
       const rel = pk > .004 ? v / pk : 0;
       v = Math.pow(v, 1.52) * (.20 + .80 * Math.pow(rel, 1.15));
       if (v > .015) v = Math.max(v, .04);           // 有声音就留一小截, 别整格消失
+      vLive = v;
+      vizLive[i] = v;
     } else {
-      v = .03 + .09 * Math.pow((Math.sin(ts / 1100 + i * .32) + 1) / 2, 1.7);
+      vLive = vizLive[i] || 0;                      // 暂停: 从最后一帧的真实高度开始落
     }
-    const bh = Math.max(2, Math.min(h, v * h));
+    // [本地补丁] 真实高度与静息波形按 vizMix 混合: 暂停时是"收住", 不是"一帧跳到底"
+    const vRest = .03 + .09 * Math.pow((Math.sin(ts / 1100 + i * .32) + 1) / 2, 1.7);
+    const vOut = vLive * (1 - vizMix) + vRest * vizMix;
+    const bh = Math.max(2, Math.min(h, vOut * h));
     const x = i * bw;
     vizCtx.fillRect(x + bw * .18, h - bh, Math.max(1, bw * .64), bh);
   }
@@ -180,6 +188,10 @@ function visLoop(ts) {
   V.mid += (mT - V.mid) * (mT > V.mid ? k : .07);
   V.high += (hT - V.high) * (hT > V.high ? k : .07);
   V.rms += (rT - V.rms) * (rT > V.rms ? k : .07);
+  // [本地补丁] vizMix 缓动: 暂停约 0.6s 化到静息, 重新播放再化回来(原来硬切)
+  const mixTarget = (analyser && playing) ? 0 : 1;
+  vizMix += (mixTarget - vizMix) * .075;
+  if (Math.abs(vizMix - mixTarget) < .002) vizMix = mixTarget;
   const st = document.body.style;
   st.setProperty('--bass', V.bass.toFixed(3));
   st.setProperty('--mid', V.mid.toFixed(3));
@@ -204,6 +216,8 @@ function showView(v) {
     if (location.hash !== hash) history.replaceState(null, '', hash);
   } catch (e) { }
   $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === v || (v === 'plone' && b.dataset.view === 'pl')));
+  lgNavPill();                                   // [本地补丁] 让选中底滑过去, 不是瞬切
+  lgRowsIn(v);                                   // [本地补丁] 切进歌单/推荐时列表整列错峰入场
   ['reco', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'].forEach(k => {
     const el = $('#view-' + k);
     const on = k === v;
@@ -441,6 +455,7 @@ function setTasteFold(on) {
   try { localStorage.setItem('dd.tasteOpen', on ? '1' : '0'); } catch (e) { }
   $('#tasteBox').classList.toggle('open', !!on);
   $('#tasteList').classList.toggle('hidden', !on);
+  if (on) setTimeout(() => lgRowsIn('reco'), 30);   // [本地补丁] 展开时让列表错峰入场(行是收起时建好的)
   if (on && !S.taste.length && !S.tasteJob) tasteBatch();
   if (!on) $('#tasteEmpty').classList.add('hidden');
 }
@@ -1235,18 +1250,40 @@ function syncLyrics(t) {
     centerLyric(box, idx, center);
   });
 }
+let lyrPaneT = 0;
+function setLyricsPane(open) {
+  const pane = $('#lyricsPane');
+  if (!pane) return;
+  clearTimeout(lyrPaneT);
+  const app = $('#app');
+  if (open) {
+    pane.classList.remove('hidden', 'pane-out');
+    app.style.gridTemplateColumns = '244px minmax(0, 1fr) 268px';
+    void pane.offsetWidth;                       // 让动画从第 0 帧重新开始
+    pane.classList.add('pane-in');
+    lyrPaneT = setTimeout(() => pane.classList.remove('pane-in'), 480);
+    $('#btnLyric').classList.add('on');
+    // 面板刚显示时高度才有效, 重新算一次居中留白并对齐当前行
+    requestAnimationFrame(() => {
+      const box = $('#lyricsBody');
+      padLyricTrack(box);
+      centerLyric(box, box._idx, box._center === undefined ? .5 : box._center, true);
+    });
+  } else {
+    // [本地补丁] 先滑出去, 滑完再隐藏并把内容区放宽 —— 原来是"啪"一下没了
+    pane.classList.remove('pane-in');
+    pane.classList.add('pane-out');
+    $('#btnLyric').classList.remove('on');
+    lyrPaneT = setTimeout(() => {
+      pane.classList.add('hidden');
+      pane.classList.remove('pane-out');
+      app.style.gridTemplateColumns = '244px minmax(0, 1fr) 0px';
+    }, 300);
+  }
+}
 $('#btnLyric').onclick = () => {
   const pane = $('#lyricsPane');
-  const open = pane.classList.contains('hidden');
-  pane.classList.toggle('hidden', !open);
-  $('#app').style.gridTemplateColumns = open ? '244px minmax(0, 1fr) 268px' : '244px minmax(0, 1fr) auto';
-  $('#btnLyric').classList.toggle('on', open);
-  // 面板刚显示时高度才有效, 重新算一次居中留白并对齐当前行
-  requestAnimationFrame(() => {
-    const box = $('#lyricsBody');
-    padLyricTrack(box);
-    centerLyric(box, box._idx, box._center === undefined ? .5 : box._center, true);
-  });
+  setLyricsPane(pane.classList.contains('hidden') || pane.classList.contains('pane-out'));
 };
 $('#lyricsClose').onclick = () => $('#btnLyric').click();
 
@@ -2093,7 +2130,7 @@ function toggleQueue(force) {
   d.classList.toggle('hidden', !on);
   d.classList.toggle('open', on);
   $('#btnQueue').classList.toggle('on', on);
-  if (on) renderQueue();
+  if (on) { renderQueue(); lgRowsIn('q'); }   // [本地补丁] 打开队列抽屉时整列错峰入场(原来一行动画都没有)
 }
 $('#btnQueue').onclick = e => { e.stopPropagation(); toggleQueue(); };
 $('#qClose').onclick = () => toggleQueue(false);
@@ -2113,9 +2150,29 @@ $('#qSave').onclick = async () => {
     loadPlGrid();
   } catch (err) { toast('存歌单失败: ' + err.message); }
 };
-function renderQueue() {
+let qSig = '';
+let qLen = 0;
+function queueSig() {
+  return S.queue.map(t => trackKey(t)).join('\u0001') + '\u0002' + trackKey(S.cur);
+}
+function renderQueue(force) {
   const box = $('#qList');
   if (!box) return;
+  // [本地补丁] 队列没真变就不重建 —— 原来每次调用都整列重建, 滚动位置回到顶部、序号整列重排,
+  // 看着就是"数字乱跳"。签名一样时只更新计数和当前曲高亮。
+  const sig = queueSig();
+  if (!force && sig === qSig) {
+    $('#qCount').textContent = `${S.queue.length} 首`;
+    const badge0 = $('#qBadge');
+    if (badge0) { badge0.textContent = S.queue.length > 99 ? '99+' : String(S.queue.length); badge0.classList.toggle('hidden', !S.queue.length); }
+    const curK0 = trackKey(S.cur);
+    [...box.children].forEach((el, i) => el.classList.toggle('cur', !!curK0 && curK0 === trackKey(S.queue[i])));
+    return;
+  }
+  qSig = sig;
+  const qGrew = S.queue.length > qLen;          // [本地补丁] 只有"变多了"才播入场动画(删一首不该整列重跳)
+  qLen = S.queue.length;
+  const keepScroll = box.scrollTop;
   $('#qCount').textContent = `${S.queue.length} 首`;
   const badge = $('#qBadge');
   if (badge) {
@@ -2176,6 +2233,8 @@ function renderQueue() {
     frag.appendChild(el);
   });
   box.appendChild(frag);
+  box.scrollTop = keepScroll;                 // [本地补丁] 重建也把滚动位置放回去(否则看队列时会被顶回顶部)
+  if (qGrew) lgRowsIn('q');
 }
 
 /* ---- 右键菜单 ---- */
@@ -2614,6 +2673,34 @@ function lgOverlap() {
 }
 let lgOverlapCount = 0;
 let lgFirstCapDone = false;   // 启动补抓只做一次(切页面不算)
+/* [本地补丁] 侧栏那条选中底: 量出当前按钮的位置用 transform 滑过去(末段带一点回弹 = 非线性)。
+   原来每个按钮自己带背景, 切换是一帧跳完, 完全没有"滑过去"的过程。 */
+function lgNavPill(instant) {
+  const pill = document.getElementById('navPill');
+  const nav = pill && pill.parentElement;
+  if (!pill || !nav) return;
+  const act = nav.querySelector('.nav-item.active');
+  if (!act) { pill.classList.remove('on'); return; }
+  if (instant) pill.style.transition = 'none';
+  pill.style.transform = 'translateY(' + act.offsetTop + 'px)';
+  pill.style.height = act.offsetHeight + 'px';
+  pill.classList.add('on');
+  if (instant) { void pill.offsetHeight; pill.style.transition = ''; }
+}
+/* [本地补丁] 进视图时让列表整列错峰入场: 行是在隐藏的视图里建好的, 动画早就放完了,
+   所以切进来要重放一次(否则"播放列表完全没有动画")。 */
+function lgRowsIn(view) {
+  const map = { plone: ['#plSongs'], pl: ['#plGrid'], reco: ['#tasteList'], search: ['#results'], library: ['#libList'], q: ['#qList'] };
+  (map[view] || []).forEach(sel => {
+    const box = document.querySelector(sel);
+    if (!box) return;
+    [...box.children].forEach((el, i) => el.style.setProperty('--i', Math.min(i, 16)));
+    box.classList.remove('rows-in'); void box.offsetWidth; box.classList.add('rows-in');
+    clearTimeout(box._rowsInT);
+    box._rowsInT = setTimeout(() => box.classList.remove('rows-in'), 1200);
+  });
+}
+window.addEventListener('resize', () => lgNavPill(true));
 
 function lgOverlapSoon(ms) {
   clearTimeout(lgOvlTimer);
@@ -2648,6 +2735,7 @@ function lgAdd(el) {
     const r = window.liquidGL(lgOptsFor(el));
     const lens = Array.isArray(r) ? r[0] : r;
     if (lens && lens.options) {
+      el.classList.add('lensed');          // [本地补丁] 只有真挂上镜片的块才关掉内部二次糊
       lgMap.set(el, lens); lgCreated++;
       lens.options.frost = 0;            // 模糊在快照层, 镜片只折射
       setTimeout(lgHealReveal, 500);     // 露出动画可能卡住(见 lgHealReveal), 建完兜一次
