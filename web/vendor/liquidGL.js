@@ -3110,17 +3110,26 @@
                   wsum += w;
                   float dist = rho * radius;
                   vec2 foff = vec2(cos(angle), sin(angle)) * texel * dist;
-                  if (u_aberration > 0.0) {
-                      sum.r += sampleSource(mapped + foff - chroma).r * w;
-                      sum.g += sampleSource(mapped + foff).g * w;
-                      sum.b += sampleSource(mapped + foff + chroma).b * w;   // [本地补丁] 补上漏掉的权重
-                      sum.a += sampleSource(mapped + foff).a * w;
-                  } else {
-                      sum += sampleSource(mapped + foff) * w;   // [本地补丁] 补上漏掉的权重
-                  }
+                  // [本地补丁] 糊的那一圈不做色散: 半径一大, 红绿蓝三个通道就各从几十像素外
+                  // 取色, 卡片内部会糊成一条条彩虹。色散只留给边缘那圈清晰采样。
+                  sum += sampleSource(sampleUV + foff) * w;
               }
-              refrCol = sum / max(wsum, 0.0001);
-              refrCol.a = sampleSource(mapped).a;   // [本地补丁] 透明度取真实采样点, 别让权重和的误差触发兜底
+              vec4 frosted = sum / max(wsum, 0.0001);
+
+              // [本地补丁] 边缘一圈不糊: 掰弯只发生在 edge>0 的那条斜面上, 糊掉就等于没有折射。
+              // 按"离边远近"在 清晰采样 与 磨砂平均 之间混合 —— 里头糊、边上锐。
+              vec4 sharpCol = sampleSource(sampleUV)
+                  + sampleSource(sampleUV + vec2( texel.x, 0.0))
+                  + sampleSource(sampleUV + vec2(-texel.x, 0.0))
+                  + sampleSource(sampleUV + vec2(0.0,  texel.y))
+                  + sampleSource(sampleUV + vec2(0.0, -texel.y));
+              sharpCol /= 5.0;
+              if (u_aberration > 0.0) {
+                  sharpCol.r = sampleSource(sampleUV - chroma).r;
+                  sharpCol.b = sampleSource(sampleUV + chroma).b;
+              }
+              float frostMix = 1.0 - edge;      // 边缘 0(锐) → 内部 1(糊)
+              refrCol = mix(sharpCol, vec4(frosted.rgb, sharpCol.a), frostMix);
           } else {
               refrCol = sampleSource(sampleUV);
               refrCol += sampleSource(sampleUV + vec2( texel.x, 0.0));
@@ -3896,16 +3905,25 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
       wsum = wsum + w;
       let dist = rho * radius;
       let foff = vec2<f32>(cos(angle), sin(angle)) * texel * dist;
-      if (u.aberration > 0.0) {
-        let c0 = sampleSource(mapped + foff - chroma);
-        let c1 = sampleSource(mapped + foff);
-        let c2 = sampleSource(mapped + foff + chroma);
-        sum = sum + vec4<f32>(c0.r, c1.g, c2.b, c1.a) * w;   // [本地补丁] 补上漏掉的权重
-      } else {
-        sum = sum + sampleSource(mapped + foff) * w;   // [本地补丁] 补上漏掉的权重
-      }
+      // [本地补丁] 同 GLSL: 糊的那一圈不做色散, 色散只留给边缘清晰采样, 否则卡片内部是彩虹
+      sum = sum + sampleSource(sampleUV + foff) * w;
     }
-    refrCol = sum / max(wsum, 0.0001);
+    let frosted = sum / max(wsum, 0.0001);
+
+    // [本地补丁] 同 GLSL: 边缘保锐, 内部才糊
+    var sharpCol = sampleSource(sampleUV);
+    sharpCol = sharpCol + sampleSource(sampleUV + vec2<f32>(texel.x, 0.0));
+    sharpCol = sharpCol + sampleSource(sampleUV + vec2<f32>(-texel.x, 0.0));
+    sharpCol = sharpCol + sampleSource(sampleUV + vec2<f32>(0.0, texel.y));
+    sharpCol = sharpCol + sampleSource(sampleUV + vec2<f32>(0.0, -texel.y));
+    sharpCol = sharpCol / 5.0;
+    if (u.aberration > 0.0) {
+      let chromaR2 = sampleSource(sampleUV - chroma).r;
+      let chromaB2 = sampleSource(sampleUV + chroma).b;
+      sharpCol = vec4<f32>(chromaR2, sharpCol.g, chromaB2, sharpCol.a);
+    }
+    let frostMix = 1.0 - edge;
+    refrCol = mix(vec4<f32>(sharpCol.rgb, sharpCol.a), vec4<f32>(frosted.rgb, sharpCol.a), frostMix);
   } else {
     refrCol = sampleSource(sampleUV);
     refrCol = refrCol + sampleSource(sampleUV + vec2<f32>(texel.x, 0.0));
@@ -8884,6 +8902,18 @@ fn fs() -> @location(0) vec4<f32> {
   /* --------------------------------------------------
    *  Public helper: Universal smooth scroll / animation sync
    * ------------------------------------------------*/
+  // [本地补丁] 换了背景(壁纸/图片/视频)之后, 已经挂上的镜片还在用旧快照, 必须重抓一次。
+  // 抄自 removeLens() 收尾那三行 —— 那是库自己重抓的正规路径。页面在壁纸画出来后调一次即可。
+  window.liquidGL.recapture = function () {
+    try { renderAll(); } catch (e) { }
+    let n = 0;
+    for (const renderer of renderers) {
+      renderer._captureGeneration = (renderer._captureGeneration || 0) + 1;
+      for (const layer of (renderer._contentLayers || [])) { try { layer.invalidate(); } catch (e) { } }
+      try { renderer.captureSnapshot(); n++; } catch (e) { }
+    }
+    return n;
+  };
   window.liquidGL.syncWith = function (config = {}) {
     const renderer = window.__liquidGLRenderer__;
     if (!renderer) {

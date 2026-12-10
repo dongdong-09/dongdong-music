@@ -2522,12 +2522,17 @@ function lgSelFor(el) {                 // 一次只加一个元素, 得给它�
   if (!el.dataset.lgid) el.dataset.lgid = String(++lgSeq);
   return '[data-lgid="' + el.dataset.lgid + '"]';
 }
-/* 模糊度: 库的 frost 就是高斯模糊(着色器里 radius = u_frost * 4), 不是颗粒。
-   磨砂度那个滑块现在直接当"高斯模糊"用, 0 → 14px。 */
+/* 模糊度: 和壁纸那张滑块同一套 —— 都是归一化高斯, 单位都是 CSS px。
+   壁纸是 filter: blur(--bg-blur px)(CSS 的 radius 就是高斯标准差), 镜片是着色器里同一族
+   高斯权重, 半径 = u_frost * 4 个纹素。所以这里把 px 换算成纹素: 纹素 = 1/(CSS 像素 * 快照倍率),
+   反推 u_frost = px * 2.236(把半径换算成标准差) * 倍率 / 4。两个滑块同样的数字 ≈ 同样的模糊尺度。 */
+const LG_FROST_SIGMA = 2.236;      // 我们那圈高斯权重的等效半径/标准差之比 exp(-2.5ρ²) → σ=ρ/sqrt(5)
 function lgBlurPx() {
   const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
+  const px = Math.pow(fr, 1.3) * 40;                     // 与 --bg-blur 同量程: 0..40px
+  const scale = (lgRes || 1) * (window.devicePixelRatio || 1);
 
-  return Math.pow(fr, 1.3) * 14;
+  return px * LG_FROST_SIGMA * scale / 4;
 }
 function lgGlassStrength() {
   return Math.max(0, Math.min(100, +((S.look || {}).glass) || 0)) / 100;
@@ -2542,7 +2547,9 @@ function lgOptsFor(el) {
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
     frost: lgBlurPx(),                   // 模糊在镜片内部做: 先把采样糊掉再折射 —— 两者叠加才像玻璃; 外面另套一层 CSS 模糊会把折射画布糊平
-    aberration: 0.05 + g * 0.06,         // 一点点色散, 更像真玻璃
+    // 一点点色散, 更像真玻璃。注意 offset 是屏幕 UV 比例(玻璃拉满时边缘约 5% 屏宽),
+    // 所以系数要按 px 量级给: 0.05~0.11 会让每个通道错开 4~8px, 边缘糊成一条条彩虹。
+    aberration: 0.010 + g * 0.022,
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
     tilt: false, reveal: 'fade',
@@ -2557,7 +2564,7 @@ function lgLive(skipBlur) {
     o.refraction = 0.004 + g * 0.046;
     o.bevelDepth = 0.030 + g * 0.120;
     o.bevelWidth = 0.120 + g * 0.100;
-    o.aberration = 0.05 + g * 0.06;
+    o.aberration = 0.010 + g * 0.022;
     o.specular = true;
     if (!skipBlur) o.frost = blur;       // 重叠那档由 lgOverlap 再加
   }
@@ -2641,6 +2648,15 @@ function lgEnsureRes() {
   lgMap.clear(); lgRes = want;
   if (old) lgSync();
   return true;
+}
+/* 换了背景(壁纸/图片/视频)之后必须重抓快照: 库把整页抓成一张纹理给镜片采样,
+   不重抓的话卡片里还是上一个背景(而且新壁纸常常是异步加载, 抓早了也白抓, 所以抓两次)。 */
+let lgCapTimers = [];
+function lgRecaptureSoon(delays) {
+  lgCapTimers.forEach(clearTimeout); lgCapTimers = [];
+  (delays || [280, 1100]).forEach(ms => lgCapTimers.push(setTimeout(() => {
+    try { window.liquidGL && window.liquidGL.recapture && window.liquidGL.recapture(); } catch (e) { }
+  }, ms)));
 }
 function lgSyncSoon(ms) {
   clearTimeout(lgTimer);
@@ -2752,7 +2768,10 @@ function applyLook(patch) {
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
   lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
   lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
-  if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) lgSyncSoon(60);
+  if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) {
+    lgSyncSoon(60);
+    lgRecaptureSoon();                        // 镜片里的背景也得跟着换, 不然还停在上一个壁纸
+  }
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);
