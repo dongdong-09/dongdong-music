@@ -151,7 +151,7 @@
   let snapshotBlurSnapshotCalls = 0;
   let snapshotBlurVideoCalls = 0;
   let snapshotBlurVideoEnabled = true;   // 每帧视频帧模糊的开关(排障用)
-  let snapshotBlurEnableSnapshot = false; // 快照模糊总开关: 实测无效, 默认关
+  let snapshotBlurEnableSnapshot = true;  // 快照模糊总开关: 2026-12 实测有效(镜片采样到糊图)
   let snapshotBlurFailCalls = 0;         // 取像素失败了几次(失败就退回原图, 会看着像"没糊")
   let snapshotBlurFailLast = '';
   const videoImage = (video) => {
@@ -5822,8 +5822,9 @@ fn fs() -> @location(0) vec4<f32> {
       return work;
     }
 
-    // 实测(2026-12): 镜片虽然拿到的是这张纹理, 但糊了它画面不变(导出的画布确认已糊) ——
-    // 也就是说镜片显示的锐利内容不来自这里, 所以默认关掉, 别白花 CPU。留着代码待查。
+    // 整页快照先按 CSS 的 blur(Npx) 糊一遍再上传: 镜片采样的就是糊图, 于是镜片里那层模糊
+    // 和「壁纸模糊」是同一套实现、同一个刻度(0..40 CSS px)。
+    // 走查记录: 曾以为它无效 —— 那是探针窗口被遮挡、浏览器停掉 RAF、镜片一帧都没渲染导致的假象。
     _blurSnapshotCanvas(src) {
       if (!snapshotBlurEnableSnapshot) return src;
       const px = snapshotBlurPx * (this.scaleFactor || 1);
@@ -9026,6 +9027,40 @@ fn fs() -> @location(0) vec4<f32> {
   };
   window.liquidGL.getSnapshotBlur = function () { return snapshotBlurPx; };
   // [探针] 库内部状态: 糊了几次、镜片采样的是哪张纹理、视频登记了几个
+  // [探针/修复原型] 玻璃不显示时的自愈: 库把镜片元素和画布都设成 opacity 0, 等 _reveal() 的
+  // 动画拉起来 —— 这个动画一旦被打断, _revealAnimating 就永远 true, 之后所有 _reveal() 直接
+  // return, 玻璃一辈子不显示(着色器还会拿 u_revealProgress=0 把颜色乘成透明)。
+  // 清掉卡住的状态, 重放一次; 再核对, 不行就直接赋到位。
+  window.liquidGL.__revealFix = function (force) {
+    const report = [];
+    for (const r of renderers) {
+      try {
+        if (r._revealAnimating) { r._revealAnimating = false; report.push('清掉卡住的动画'); }
+        for (const ln of r.lenses || []) {
+          if (force || !(ln._revealProgress > 0.95)) ln._reveal();
+        }
+      } catch (e) { report.push('e:' + e.message); }
+    }
+    if (force) {
+      for (const r of renderers) {
+        try {
+          for (const ln of r.lenses || []) {
+            ln._revealProgress = 1;
+            ln.el.style.opacity = ln.originalOpacity || 1;
+          }
+          if (r.canvas) r.canvas.style.opacity = "1";
+          r._revealAnimating = false;
+          r._revealRaf && cancelAnimationFrame(r._revealRaf);
+          try { r.render(); } catch (e) { }
+        } catch (e) { report.push('e:' + e.message); }
+      }
+    }
+    return report.join(' / ') || 'ok';
+  };
+  // [探针] 运行时开关快照级模糊
+  // 正经名字: 露出状态自愈(见 __revealFix 注释)
+  window.liquidGL.healReveal = function (force) { return window.liquidGL.__revealFix(!!force); };
+  window.liquidGL.setSnapshotBlurEnabled = function (on) { snapshotBlurEnableSnapshot = !!on; return snapshotBlurEnableSnapshot; };
   window.liquidGL.setVideoFrameBlur = function (on) { snapshotBlurVideoEnabled = !!on; return snapshotBlurVideoEnabled; };
   // [探针] 把我最后糊出来的那张画布导成小图, 看它到底糊了没有
   window.liquidGL.__blurPreview = function () {
@@ -9054,6 +9089,12 @@ fn fs() -> @location(0) vec4<f32> {
       videoNodes: (r._videoNodes || []).length,
       dynamicNodes: (r._dynamicNodes || []).length,
       contentLayers: (r._contentLayers || []).length,
+      canvasOpacity: r.canvas && r.canvas.style.opacity,
+      revealAnimating: !!r._revealAnimating,
+      lensesReveal: (r.lenses || []).slice(0, 6).map((l) => l._revealProgress),
+      lensesElOpacity: (r.lenses || []).slice(0, 6).map((l) => l.el.style.opacity),
+      pendingReveal: (r._pendingReveal || []).length,
+      pendingActivation: (r._pendingLensActivation || []).length,
       镜片数: (r.lenses || []).length,
       snapshotTarget: r.snapshotTarget && (r.snapshotTarget.tagName + '.' + (r.snapshotTarget.className || '')),
     };

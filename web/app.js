@@ -2549,7 +2549,7 @@ function lgOptsFor(el) {
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: lgBlurPx(),                   // 镜片内部先糊再折射, 两者叠加才像玻璃
+    frost: 0,                            // 镜片自己不再糊(糊在快照层), 只负责折射
     // 一点点色散, 更像真玻璃。注意 offset 是屏幕 UV 比例(玻璃拉满时边缘约 5% 屏宽),
     // 所以系数要按 px 量级给: 0.05~0.11 会让每个通道错开 4~8px, 边缘糊成一条条彩虹。
     aberration: 0.010 + g * 0.022,
@@ -2569,7 +2569,7 @@ function lgLive(skipBlur) {
     o.bevelWidth = 0.120 + g * 0.100;
     o.aberration = 0.010 + g * 0.022;
     o.specular = true;
-    if (!skipBlur) o.frost = lgBlurPx();
+    if (!skipBlur) o.frost = 0;          // 同上: 模糊在快照层
   }
 }
 /* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
@@ -2638,7 +2638,8 @@ function lgAdd(el) {
     const lens = Array.isArray(r) ? r[0] : r;
     if (lens && lens.options) {
       lgMap.set(el, lens); lgCreated++;
-      lens.options.frost = lgBlurPx();   // 库建镜片时不认 frost 选项(默认 0), 建完必须亲手补
+      lens.options.frost = 0;            // 模糊在快照层, 镜片只折射
+      setTimeout(lgHealReveal, 500);     // 露出动画可能卡住(见 lgHealReveal), 建完兜一次
     }
   } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
 }
@@ -2659,6 +2660,7 @@ function lgRecaptureSoon(delays) {
   lgCapTimers.forEach(clearTimeout); lgCapTimers = [];
   (delays || [280, 1100]).forEach(ms => lgCapTimers.push(setTimeout(() => {
     try {
+      lgHealReveal();
       if (window.liquidGL && window.liquidGL.rescanVideos) window.liquidGL.rescanVideos();
       if (window.liquidGL && window.liquidGL.recapture) window.liquidGL.recapture();
     } catch (e) { }
@@ -2674,6 +2676,21 @@ function lgSnapshotBlurSoon() {
     } catch (e) { }
   }, 180);
 }
+/* [本地补丁] 露出动画的自愈。库把镜片元素和画布都设成 opacity 0, 靠 _reveal() 的
+   requestAnimationFrame 动画拉起来 —— 窗口一旦被遮挡/最小化, 浏览器把 RAF 停掉, 动画就卡在
+   半路, 而 renderer._revealAnimating 永远停在 true, 之后所有 _reveal() 直接 return。
+   后果: 回到前台时玻璃整块不显示, 卡片还停在 opacity 0(整张卡看不见)。
+   所以窗口重新可见/获得焦点时、以及每次换背景后都兜一次: 先重放, 700ms 后仍没到位就直接赋。 */
+function lgHealReveal() {
+  try {
+    const L = window.liquidGL;
+    if (!L || !L.healReveal) return;
+    L.healReveal(false);
+    setTimeout(() => { try { L.healReveal(true); } catch (e) { } }, 700);
+  } catch (e) { }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) lgHealReveal(); });
+window.addEventListener('focus', lgHealReveal);
 function lgSyncSoon(ms) {
   clearTimeout(lgTimer);
   lgTimer = setTimeout(() => { lgLast = Date.now(); lgEnsureRes(); lgSync(); }, ms == null ? 60 : ms);
@@ -2700,7 +2717,7 @@ window.__lgFrost = sel => {
   const el = document.querySelector(sel);
   const lens = el && lgMap.get(el);
   if (!lens || !lens.options) return null;
-  return [lens.options.frost, lgBlurPx(), lgOverlapCount, lens.options.tint];
+  return [lens.options.frost, lgFrostPx(), lgOverlapCount, lens.options.tint];
 };
 function lgWatch() {
   if (typeof MutationObserver !== 'function') return;
@@ -2779,7 +2796,9 @@ function applyLook(patch) {
   // [本地补丁] 和「壁纸模糊」同一个刻度: 同一个 0..40px。设置页那些不是镜片的小条
   // (.row/.we-item) 也吃这个变量, 于是卡片内外、镜片内外全是一个量纲。
   st.setProperty('--glass-blur', lgFrostPx().toFixed(1) + 'px');
-  try { if (window.liquidGL && window.liquidGL.setSnapshotBlur) window.liquidGL.setSnapshotBlur(lgFrostPx(), { silent: true }); } catch (e) { }
+  // 模糊交给快照层(见 lgFrostPx): 改完立刻让快照按新刻度重糊一次 —— 光 silent 设值不重抓的话,
+  // 启动/换档那第一帧镜片里还是锐的, 要等下一次重抓才对。
+  lgSnapshotBlurSoon();
   st.setProperty('--frost-sat', '105%');        // 按要求: 模糊不再改饱和(钉在模糊=0 的取值)
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
