@@ -2984,7 +2984,7 @@ function lgBackdropKick() {
     if (typeof lgLive === 'function') lgLive();
   }));
 }
-function applyBackground() {
+function applyBackground(cached) {
   const l = S.look;
   const dim = Math.max(0, Math.min(90, +l.bg_dim || 0));
   const blur = Math.max(0, Math.min(40, +l.bg_blur || 0));
@@ -2993,7 +2993,13 @@ function applyBackground() {
   document.body.classList.toggle('bg-blur', blur > 0);
   bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
   let src = '', video = false, key = '', webDir = '', live = true, how = '', stillSrc = '';
-  if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); how = '自己的文件'; }
+  if (cached && cached.key) {
+    // 开机先用上次那张把画面撑起来(见 initLook): 那一刻 /api/wallpaper 还没回来,
+    // 背景画不上玻璃后面就是空的 —— 看着就像"模糊要过一下子才生效"。
+    key = cached.key; src = cached.src || ''; video = !!cached.video;
+    webDir = cached.webDir || ''; live = cached.live !== false;
+    how = cached.how || ''; stillSrc = cached.stillSrc || '';
+  } else if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); how = '自己的文件'; }
   else if (l.bg_kind === 'wallpaper') {
     const w = pickWallpaper();
     if (w) {
@@ -3006,6 +3012,13 @@ function applyBackground() {
     }
   }
   document.body.classList.toggle('has-bg', !!key);
+  const seedEl = document.getElementById('bgSeed');   // 首帧垫的那张(见 index.html 内联脚本)
+  if (seedEl) seedEl.remove();
+  // 这次真正画的是哪张, 存一份给下次开机用。守卫提前返回时也要更新, 免得留下过期描述
+  // (比如视频壁纸刚补上 still 的那一版)。
+  try {
+    if (key) localStorage.setItem('dd-bg-last', JSON.stringify({ key, src, video, webDir, live, how, stillSrc, fit: l.bg_fit }));
+  } catch (e) { }
   if (bgPic.dataset.key === key) return;      // 同一个文件别反复重建 (视频会从头开始)
   bgPic.dataset.key = key;
   bgPic.innerHTML = '';
@@ -3074,7 +3087,9 @@ async function loadWe(force) {
   try { weCache = await api('/api/wallpaper'); }
   catch (err) { weCache = { ok: false, error: err.message }; }
   paintWe();
-  if (S.look.bg_kind === 'wallpaper') { bgPic.dataset.key = ''; applyBackground(); }
+  // 列表刚回来, 重新解析一次; 解析出来还是同一张就别重建(视频会从头开始、闪一下),
+  // 交给 applyBackground 里的 dataset.key 守卫判断。
+  if (S.look.bg_kind === 'wallpaper') applyBackground();
   return weCache;
 }
 function paintWe() {
@@ -3277,6 +3292,11 @@ if (aboutNav) aboutNav.addEventListener('click', () => { loadChangelog(); checkU
 (function initLook() {
   try { S.look = Object.assign({}, LOOK_DEFAULT, JSON.parse(localStorage.getItem('musicdl-look') || '{}')); } catch (e) { }
   applyLook({});
+  // 先用上一张背景把画面撑起来 —— 不等 /api/wallpaper(那边回来只要 key 一样就不会重建)
+  try {
+    const d = JSON.parse(localStorage.getItem('dd-bg-last') || 'null');
+    if (d && d.key) applyBackground(d);
+  } catch (e) { }
   loadWe();
   loadChangelog();
   setTimeout(async () => {

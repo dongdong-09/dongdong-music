@@ -13,6 +13,20 @@
   try {
     var m = JSON.parse(localStorage.getItem('dd-look-vars') || '{}'), r = document.documentElement.style;
     for (var k in m) { if (m[k]) r.setProperty(k, m[k]); }
+    // 顺带把上次那张壁纸也垫上: 背景元素是 app.js 建的, 那之前玻璃后面只有暗色光斑 ——
+    // 看着就是"打开后过一下子模糊才生效"。这里先挂一张, app.js 画好真背景后会把 #bgSeed 删掉。
+    var d = JSON.parse(localStorage.getItem('dd-bg-last') || 'null');
+    var src = d && d.key ? (d.video ? (d.stillSrc || '') : (d.src || '')) : '';
+    if (src) {
+      var seed = document.createElement('div');
+      seed.id = 'bgSeed';
+      seed.className = 'bg-pic fit-' + (/^(cover|contain|tile)$/.test(d.fit) ? d.fit : 'cover');
+      seed.setAttribute('aria-hidden', 'true');
+      var sIm = document.createElement('img');
+      sIm.alt = ''; sIm.src = src;
+      seed.appendChild(sIm);
+      document.documentElement.appendChild(seed);
+    }
   } catch (e) { }
 })();</script>
 </head>
