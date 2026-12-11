@@ -978,6 +978,31 @@ body.liquid-on select {
    按同一个刻度糊过了。小条再叠一层 backdrop-filter, 它边界上就会出现一条硬分界线 —— 块里条纹
    被糊没、块外还看得见, 横穿整张卡片。层次改用原本就有的底色/描边表达(它们自带
    rgba(255,255,255,.07) 的膜和描边), 观感才连成一片。 */
+/* [本地补丁] 入场动画不能加在**带 backdrop-filter 的元素自己身上**。
+   元素带 opacity/transform 动画时, Chromium 会把它放进独立的 backdrop root 里单独合成, 它背后
+   那层模糊在这段时间里取不到东西 —— 表现就是"卡片先出来, 卡片后面的背景过一下子才变糊"
+   (探针实测: 切一次视图同时有 188 个动画在跑, 其中就有这些卡片的 riseIn 错峰入场)。
+   注意"计算样式"看不出来: backdrop-filter 的计算值从第一帧就是 blur(20.6px), 差的是渲染。
+   所以: 玻璃卡片/列表行自己瞬现(它们本来就是画面主体, 不需要"飘进来"), 入场只留给里面的内容。 */
+.view.enter > .glass,
+.view.enter > .card,
+.view.enter > [class*="glass"],
+.view.enter > .hero,
+.rows-in > *,
+.rows-in > .row,
+.rows-in > .glass {
+  animation: none !important;
+}
+/* 里面那层还能错峰上浮: 它没有 backdrop-filter, 动它不影响卡片的背景模糊 */
+.view.enter > .glass > *,
+.rows-in > .row > * {
+  animation: riseIn .5s var(--ease) backwards;
+  animation-delay: calc(var(--i, 0) * 26ms);
+}
+body.no-motion .view.enter > .glass > *,
+body.no-motion .rows-in > .row > * {
+  animation: none !important;
+}
 /* [本地补丁] 去掉镜片自己的"渐显"。
    上游库给每块**新建**镜片的 canvas 做了一段 opacity 0.26 → 0.44 → 1 的缓动(约 0.5 秒, 探针实测
    canvasOpacity/revealAnimating)。首次打开时它被"窗口画好才露面"盖住了, 但切视图、第二次回主页
