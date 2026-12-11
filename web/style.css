@@ -978,6 +978,23 @@ body.liquid-on select {
    按同一个刻度糊过了。小条再叠一层 backdrop-filter, 它边界上就会出现一条硬分界线 —— 块里条纹
    被糊没、块外还看得见, 横穿整张卡片。层次改用原本就有的底色/描边表达(它们自带
    rgba(255,255,255,.07) 的膜和描边), 观感才连成一片。 */
+/* [本地补丁] 去掉镜片自己的"渐显"。
+   上游库给每块**新建**镜片的 canvas 做了一段 opacity 0.26 → 0.44 → 1 的缓动(约 0.5 秒, 探针实测
+   canvasOpacity/revealAnimating)。首次打开时它被"窗口画好才露面"盖住了, 但切视图、第二次回主页
+   都会新建镜片 —— 于是每次都能看到"卡片先出来, 玻璃过一下子才变好看"。
+   这里把镜片的透明度钉死成 1、并关掉它自己的过渡/动画: 镜片挂上的那一帧就是最终观感。
+   排除律动条那两个 canvas(#cvMain / #cvFs), 它们有自己的淡入, 不动。 */
+body.liquid-on canvas:not(#cvMain):not(#cvFs) {
+  opacity: 1 !important;
+  transition: none !important;
+  animation: none !important;
+  -webkit-transition: none !important;
+}
+body.liquid-on [class*="liquid" i]:not(#cvMain):not(#cvFs) {
+  opacity: 1 !important;
+  transition: none !important;
+  animation: none !important;
+}
 body.liquid-on .glass .row,
 body.liquid-on .glass .we-item,
 body.liquid-on .glass .filter-input,

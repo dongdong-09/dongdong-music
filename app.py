@@ -2875,6 +2875,15 @@ class Handler(BaseHTTPRequestHandler):
                     pls = dict(ST.history.get('topic_playlists') or {})
                 return self._json({'topics': RECO_TOPICS, 'charts': RECO_CHARTS, 'seeds': reco_seeds(6),
                                    'playlists': pls, 'libCount': len(ST.lib_items)})
+            if route == '/api/dbg':
+                # [本地补丁] 页面探针(?dbg=1 时才有)把"切视图之后某一刻"的镜片数、还在跑的
+                # 动画数、卡片的 backdrop-filter 计算值回传过来, 直接写进 app.log ——
+                # 毫秒级的事情录屏看不清, 得让页面自己报。
+                try:
+                    log('DBG', unquote(q.get('d', [''])[0])[:500])
+                except Exception as _e:
+                    log('DBG failed:', _e)
+                return self._json({'ok': True})
             if route == '/api/about':
                 return self._json(about_info())
             if route == '/api/changelog':
@@ -4547,6 +4556,8 @@ def find_browser():
 
 def open_window(port):
     url = f'http://{HOST}:{port}/'
+    if os.environ.get('DD_DBG'):
+        url += '?dbg=1'          # 临时探针: DD_DBG=1 启动时页面会把切视图的毫秒级数据回传(量完就撤)
     browser = find_browser()
     if browser:
         profile = os.path.join(RUNTIME_DIR, 'webprofile')

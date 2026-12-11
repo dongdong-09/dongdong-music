@@ -235,6 +235,25 @@ function showView(v) {
   if (v === 'pl') loadPlGrid();
   if (v === 'settings') { loadConfig(); loadCache(); loadTray(); }
   if (v === 'about') loadAbout();
+  // [本地补丁·探针] 只在地址带 ?dbg 的窗口里工作(你自己的窗口不会跑它): 切视图之后, 把每一刻的
+  // 镜片数 / 还在跑的动画数 / 卡的 backdrop-filter 计算值回传服务端记进 app.log。
+  // 为什么要这个: "过一下子才糊"是毫秒级的事, 录屏只能看出"变了", 看不出"是谁在什么时候变的"。
+  if (String(location.search).indexOf('dbg') >= 0) {
+    const _v = v, _t0 = performance.now();
+    const _snap = (tag) => {
+      let anim = -1; try { anim = document.getAnimations().filter(a => a.playState === 'running').length; } catch (e) { }
+      let nl = -1; try { nl = lgMap.size; } catch (e) { }
+      let bf = ''; try {
+        const c = document.querySelector('#view-' + _v + ' .glass') || document.querySelector('#view-' + _v + ' > *');
+        bf = c ? getComputedStyle(c).backdropFilter : 'no-el';
+      } catch (e) { }
+      let bd = ''; try { bd = (window.liquidGL && window.liquidGL.__blurDebug) ? JSON.stringify(window.liquidGL.__blurDebug()) : ''; } catch (e) { }
+      const msg = ['view=' + _v, 'ms=' + Math.round(performance.now() - _t0), tag, 'lenses=' + nl,
+        'anim=' + anim, 'backdrop=' + bf, 'bgSeed=' + (document.getElementById('bgSeed') ? 1 : 0), bd].join(' | ');
+      try { fetch('/api/dbg?d=' + encodeURIComponent(msg)).catch(() => { }); } catch (e) { }
+    };
+    ['0', '30', '90', '200', '500', '900', '1500'].forEach(ms => setTimeout(() => _snap('t' + ms), +ms));
+  }
   lgSyncSoon(40);                    // 换了视图 → 同步镜片(只加新的, 老的原地留着, 所以看不到重载)
 }
 $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));

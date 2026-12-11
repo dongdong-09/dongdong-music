@@ -8441,45 +8441,27 @@ fn fs() -> @location(0) vec4<f32> {
 
       if (this.renderer._revealAnimating) return;
 
+      // [本地补丁] 这里原来是 340ms 的镜片渐显(canvas 的 opacity 从 0 涨到 1)。
+      // 问题是切视图、第二次回主页都会**新建**镜片, 于是每次都能看到"卡片先出来、玻璃过一下子
+      // 才变好看"; 而且这个动画一旦被打断(比如连着切两次), _revealAnimating 会一直挂在 true,
+      // 后面的 _reveal() 全部直接 return —— 那几块镜片就永远不亮。
+      // 现在直接给终值: 镜片挂上的那一帧就是最终观感, 没有中间态可看。
       this.renderer._revealAnimating = true;
-
-      const dur = 340;   // [本地补丁] 交叉淡入用不着 1 秒
-
-      const start = performance.now();
-
       const renderer = this.renderer;
-      const animate = () => {
-        if (renderer._destroyed) return;
-        const progress = Math.min(1, (performance.now() - start) / dur);
-
-        renderer.lenses.forEach((ln) => {
-          ln._revealProgress = progress;
-          // [本地补丁] 只淡入镜片画布, 不动卡片自己的 opacity —— 卡片那层 CSS 玻璃一直亮着,
-          // 镜片是"渐显盖上去"。原来连卡片一起淡, 就变成"打开一次玻璃消失一秒多"。
-          // ln.el.style.opacity = (ln.originalOpacity || 1) * progress;   ← 原样
-          void ln.originalOpacity;
-          if (ln._shadowEl) {
-            ln._shadowEl.style.opacity = progress;
-          }
-        });
-
-        renderer.canvas.style.opacity = String(progress);
-
-        renderer.render();
-
-        if (progress < 1) {
-          renderer._revealRaf = requestAnimationFrame(animate);
-        } else {
-          renderer._revealAnimating = false;
-          renderer.lenses.slice().forEach((ln) => {
-            if (ln._destroyed) return;
-            ln.el.style.transition = ln.originalTransition || "";
-            ln._TriggerInit();
-          });
-        }
-      };
-
-      renderer._revealRaf = requestAnimationFrame(animate);
+      renderer.lenses.forEach((ln) => {
+        if (ln._destroyed) return;
+        ln._revealProgress = 1;
+        if (ln._shadowEl) ln._shadowEl.style.opacity = "1";
+        ln.el.style.transition = ln.originalTransition || "";
+      });
+      renderer.canvas.style.opacity = "1";
+      renderer.render();
+      renderer.lenses.slice().forEach((ln) => {
+        if (ln._destroyed) return;
+        ln._TriggerInit();
+      });
+      this.renderer._revealAnimating = false;
+      return;
     }
 
     /* ----------------------------- */
