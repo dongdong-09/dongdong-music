@@ -2969,6 +2969,21 @@ function pickWallpaper() {
   if (S.look.we_mode === 'recent' && (weCache.items || []).length) return weCache.items[0];
   return weCache.current || all[0] || null;
 }
+/* [本地补丁] 背景刚上屏时玻璃可能先合成一帧"没糊上"的(backdrop-filter 用的背景还没就绪),
+   要等下一次重绘才正常 —— 用户看到的就是"打开后过一下子模糊才生效"。背景到位时把模糊量
+   轻轻拨动一下再拨回去, 逼浏览器按新背景重糊一次(0.3px, 肉眼看不出来)。 */
+function lgBackdropKick() {
+  const st = document.documentElement.style;
+  const cur = st.getPropertyValue('--glass-blur').trim();
+  if (!cur) return;
+  const n = parseFloat(cur);
+  if (!isFinite(n)) return;
+  st.setProperty('--glass-blur', (n + 0.3).toFixed(1) + 'px');
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    st.setProperty('--glass-blur', cur);
+    if (typeof lgLive === 'function') lgLive();
+  }));
+}
 function applyBackground() {
   const l = S.look;
   const dim = Math.max(0, Math.min(90, +l.bg_dim || 0));
@@ -2987,7 +3002,7 @@ function applyBackground() {
       live = w.live !== false;
       video = w.kind === 'video';
       if (w.kind === 'web') { webDir = w.dir || ''; if (w.still) stillSrc = mediaUrl(w.still); }
-      else src = mediaUrl(key);
+      else { src = mediaUrl(key); if (w.still) stillSrc = mediaUrl(w.still); }   // 视频壁纸也垫预览图
     }
   }
   document.body.classList.toggle('has-bg', !!key);
@@ -3009,14 +3024,24 @@ function applyBackground() {
     fr.src = wewebUrl(webDir);
     fr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
     fr.allow = 'autoplay; fullscreen';
+    fr.addEventListener('load', () => lgBackdropKick(), { once: true });
     bgPic.appendChild(fr);
   } else if (video) {
+    // [本地补丁] 视频解码出第一帧之前元素是空的, 玻璃后面就没东西 —— 同目录的预览图
+    // 先垫在下面并当 poster, 背景从第一帧起就有画面(否则看着像"模糊过一下子才生效")。
+    if (stillSrc) {
+      const st = document.createElement('img');
+      st.className = 'bg-still'; st.alt = ''; st.src = stillSrc;
+      bgPic.appendChild(st);
+    }
     const v = document.createElement('video');
   // [本地补丁] 视频壁纸是挂上之后才创建的, 库只在初始化扫过 <video>; 开播后重扫一次,
   // 库才会每帧把视频帧合成进快照 —— 卡片里的画面才会跟着动。
   v.addEventListener('playing', () => { lgRecaptureSoon(); });
   v.addEventListener('loadeddata', () => { lgRecaptureSoon(); });
     v.src = src; v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
+    if (stillSrc) v.poster = stillSrc;
+    v.addEventListener('loadeddata', () => lgBackdropKick(), { once: true });
     bgPic.appendChild(v);
     const pr = v.play();
     if (pr && pr.catch) pr.catch(() => { });
@@ -3024,6 +3049,7 @@ function applyBackground() {
     const im = document.createElement('img');
     im.alt = '';
     im.onerror = () => toast('背景读不出来：' + key);
+    im.addEventListener('load', () => lgBackdropKick(), { once: true });
     im.src = src;
     bgPic.appendChild(im);
     // 静态预览图(纯场景壁纸)不会动, 给它一点缓慢推移, 免得看着像张死图

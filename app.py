@@ -3682,7 +3682,7 @@ def _we_preview_path(d, prev):
     p = os.path.join(d, prev) if prev else ''
     if not (p and os.path.isfile(p)) and os.path.isdir(d):
         for f in sorted(os.listdir(d)):
-            if f.lower().startswith('preview') and os.path.splitext(f)[1].lower() in MEDIA_EXTS:
+            if f.lower().startswith('preview') and os.path.splitext(f)[1].lower() in (MEDIA_EXTS | IMG_EXTS):
                 p = os.path.join(d, f)
                 break
     return p if (p and os.path.isfile(p)) else ''
@@ -3783,7 +3783,12 @@ def _we_one(path):
 
     # 1. 原文件本身就是能播的媒体
     if ext in MEDIA_EXTS and os.path.isfile(p):
-        return out(p, 'video' if ext in VIDEO_EXTS else 'image', '原文件')
+        one = out(p, 'video' if ext in VIDEO_EXTS else 'image', '原文件')
+        if one['kind'] == 'video':
+            # 视频要解码出第一帧才有画面 —— 带上下载目录里的预览图, 前端垫在下面当海报,
+            # 背景从第一帧就有东西可糊(否则打开时会"过一下子模糊才生效")。
+            one['still'] = _we_preview_path(d, prev) or ''
+        return one
 
     # 2. 网页壁纸: 真有 index.html 就把整页搬进来 (WE 里大量壁纸是这种)
     if os.path.isdir(d):
@@ -3805,7 +3810,9 @@ def _we_one(path):
         for f in hits:
             e = os.path.splitext(f)[1].lower()
             if e in VIDEO_EXTS:
-                return out(f, 'video', '文件夹里的视频')
+                one = out(f, 'video', '文件夹里的视频')
+                one['still'] = _we_preview_path(d, prev) or ''
+                return one
         for f in hits:
             e = os.path.splitext(f)[1].lower()
             if e in IMG_EXTS:
