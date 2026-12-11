@@ -2619,6 +2619,37 @@ function lgOptsFor(el) {
   };
 }
 /* 滑块动了: 直接改镜片字段。库每帧都从 lens.options 读一次 → 下一帧就变, 不用重建 */
+/* [本地补丁] 玻璃定稿了才让窗口露面 -------------------------------------------
+   窗口是先在屏幕外起的(app.py: open_window / reveal_app_window), 由页面喊一声
+   POST /api/boot-ok 才挪进来。原来一建好镜片就喊 —— 那会儿壁纸还是 index.html 首帧垫的
+   那张, 液态镜片也才刚建立, 人被看见之后还会再看到玻璃"变一次"(用户的话: 界面出来了,
+   但玻璃过一会儿才糊/才变好看)。所以改成三件事都齐了才喊:
+     ① 镜片建好(body 有 liquid-on)  ② 首帧垫片 bgSeed 已撤  ③ 之后 450ms 背景没再换过
+   再多等两帧。最多重试到 3.2 秒, 到点就认输直接喊(服务端 open_window 里还有 4.5 秒兜底)。 */
+const ddBootT0 = (window.performance && performance.now) ? performance.now() : Date.now();
+let ddGlassAt = 0;
+function ddGlassSettled() {
+  ddGlassAt = (window.performance && performance.now) ? performance.now() : Date.now();
+}
+function ddNow() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
+function ddTryBootOk() {
+  if (window.__ddBootOk) return;
+  const lensOn = document.body.classList.contains('liquid-on');
+  const seeded = !!document.getElementById('bgSeed');
+  const settled = ddGlassAt > 0 && (ddNow() - ddGlassAt >= 450);
+  if (!(lensOn && !seeded && settled) && (ddNow() - ddBootT0) < 3200) {
+    setTimeout(ddTryBootOk, 120);
+    return;
+  }
+  window.__ddBootOk = 1;
+  requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+    try { fetch('/api/boot-ok', { method: 'POST' }).catch(() => { }); } catch (e) { }
+    // 露面之后再把动画时长归零摘掉, 之后滑块/切页的过渡照旧(见 index.html 里的 dd-boot)
+    setTimeout(() => { try { document.documentElement.classList.remove('dd-boot'); } catch (e) { } }, 1200);
+  }, 140)));
+}
+
+
 function lgLive(skipBlur) {
   const g = lgGlassStrength(), blur = lgBlurPx();
   for (const lens of lgMap.values()) {
@@ -2728,14 +2759,8 @@ function lgSync() {
   for (const el of want) lgAdd(el);
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
-  // [本地补丁] 镜片建好了 —— 告诉服务端可以把窗口从屏幕外挪回来了(app.py: reveal_app_window)。
-  // 这样人被看见的第一帧就是成品, 不会先看到一个"玻璃还没上"的空壳。
-  if (lgMap.size > 0 && !window.__ddBootOk) {
-    window.__ddBootOk = 1;
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      try { fetch('/api/boot-ok', { method: 'POST' }).catch(() => { }); } catch (e) { }
-    }));
-  }
+  // [本地补丁] 镜片建好了, 但还要等玻璃定稿(见 ddTryBootOk)才让窗口从屏幕外挪回来
+  ddTryBootOk();
   return lgMap.size > 0;
 }
 function lgAdd(el) {
@@ -2993,6 +3018,7 @@ function lgBackdropKick() {
   }));
 }
 function applyBackground(cached) {
+  ddGlassSettled();          // [本地补丁] 背景又换了一次, 定稿计时重来(见 ddTryBootOk)
   const l = S.look;
   const dim = Math.max(0, Math.min(90, +l.bg_dim || 0));
   const blur = Math.max(0, Math.min(40, +l.bg_blur || 0));

@@ -4204,10 +4204,82 @@ def pick_file(kind='media'):
 
 
 _BOOT_REVEALED = {'done': False}
+_BOOT_GHOST = {'hooked': False, 'alpha0': False}
+
+
+def _ghost_hook(timeout=4.0):
+    '''[本地补丁] 窗口一出现就把它变透明并挪到最终位置。
+
+    为什么要这样: 页面的入场动画(CSS animation, .view.enter > * / .rows-in > *)是在窗口
+    第一次被合成时才起跑的 —— 窗口放在屏幕外, Chromium 压根不算它"可见", 动画不跑,
+    于是"等它定稿再露面"永远等不到, 人看见的还是"出来之后玻璃再变一次"。
+    设成 layer alpha=0 则窗口在屏幕内正常合成、动画正常跑, 但人看不见; 等页面说定稿了
+    再把 alpha 调回 255 —— 出现的第一帧就是最终样子。'''
+    import threading
+    import time as _time
+
+    def worker():
+        import ctypes
+        t0 = _time.time()
+        user32 = ctypes.windll.user32
+        while _time.time() - t0 < timeout:
+            wins = find_app_window()
+            if wins:
+                hwnd = wins[0]
+                try:
+                    GWL_EXSTYLE = -20
+                    WS_EX_LAYERED = 0x00080000
+                    LWA_ALPHA = 2
+                    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+                    if not user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA):
+                        # 这条路走不通(某些机器上 Chromium 不吃): 还原样式, 退回"就绪了再挪进来"
+                        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+                        log('ghost: SetLayeredWindowAttributes 不可用, 退回等就绪再挪窗口')
+                        return
+                    _BOOT_GHOST['alpha0'] = True
+                    try:
+                        # 关掉 DWM 的开窗转场: 不然 alpha 调回 255 时窗口还会自己淡入 ~0.3 秒
+                        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 3, ctypes.byref(ctypes.c_int(1)), 4)
+                    except Exception:
+                        pass
+                    user32.SetWindowPos(hwnd, 0, 15, 15, 0, 0, 0x0001 | 0x0004 | 0x0040)
+                    _BOOT_GHOST['hooked'] = True
+                    log('ghost: 窗口已透明合成(alpha=0)并就位, 等页面定稿')
+                except Exception as err:
+                    log('ghost hook failed:', err)
+                return
+            _time.sleep(0.04)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+
+
+def _ghost_show(hwnd, user32):
+    '''把透明窗口显出来(alpha=0 -> 255)'''
+    try:
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        LWA_ALPHA = 2
+        try:
+            # 露面这一步同样别让 DWM 做开窗淡入(那是"露面后还要 0.3 秒才定下来"的最后一段)
+            import ctypes as _ct
+            _ct.windll.dwmapi.DwmSetWindowAttribute(hwnd, 3, _ct.byref(_ct.c_int(1)), 4)
+        except Exception:
+            pass
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if not (ex & WS_EX_LAYERED):
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+        user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+    except Exception as err:
+        log('ghost show failed:', err)
 
 
 def reveal_app_window(reason=''):
-    '''[本地补丁] 把播放器窗口从屏幕外挪回屏幕里(位置就是 Windows 原来给它的 15,15)。
+    '''[本地补丁] 让播放器窗口露面(位置就是 Windows 原来给它的 15,15)。
+
+    两条路都通到这里: ①_ghost_hook 已经把窗口设成透明并挪到位 —— 这时调 alpha 就是露面
+    (第一帧即为成品); ②透明这条路不可用(或页面没喊) —— 那就把它从屏幕外挪进来。
 
     窗口是先在屏幕外起的 —— 页面首帧之前是白的, 玻璃/镜片也要过一会儿才画完, 让人在这时候
     看见它, 看到的就是"打开后过一下子模糊才生效"。页面画到镜片就绪会 POST /api/boot-ok,
@@ -4221,6 +4293,8 @@ def reveal_app_window(reason=''):
         user32 = ctypes.windll.user32
         wins = find_app_window()
         for hwnd in wins:
+            if _BOOT_GHOST['alpha0']:
+                _ghost_show(hwnd, user32)          # 透明合成的那条路: 调 alpha 就是露面
             # SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW —— 尺寸不动(那是 --window-size 的事)
             user32.SetWindowPos(hwnd, 0, 15, 15, 0, 0, 0x0001 | 0x0004 | 0x0040)
             try:
@@ -4439,8 +4513,9 @@ def open_window(port):
         try:
             subprocess.Popen(args, close_fds=True)
             log('opened app window (off-screen):', browser)
+            _ghost_hook()          # [本地补丁] 窗口一出现就透明合成就位(见 _ghost_hook)
             try:
-                _t = threading.Timer(3.0, lambda: reveal_app_window('兜底超时'))
+                _t = threading.Timer(4.5, lambda: reveal_app_window('兜底超时'))
                 _t.daemon = True
                 _t.start()
             except Exception as _e:

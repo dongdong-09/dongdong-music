@@ -1,12 +1,26 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html class="dd-boot" lang="zh-CN">
 <head>
 <meta name="color-scheme" content="dark">
   <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>冬冬音乐</title>
 <link rel="icon" href="/favicon.ico">
-<style>html,body{background:#05060a;color-scheme:dark}</style>
+<style>html,body{background:#05060a;color-scheme:dark}
+  /* [本地补丁] 开机期间把动画/过渡时长压成 0: 页面有入场动画(.view.enter > *, .rows-in > *
+     等)和错峰延迟, 它们是在窗口第一次被合成时起跑的 —— 窗口是先在屏幕外/透明合成的,
+     等定稿根本等不到, 人看到的就是出来之后玻璃再变一次。时长设 0 会让它们立刻播完
+     (注意不能用 animation:none —— 那样动画从没播过, 去掉这个类之后反而会再播一遍)。
+     app.js 在露面之后 ~1.2 秒摘下这个类, 之后滑块的过渡照旧。 */
+  html.dd-boot *, html.dd-boot *::before, html.dd-boot *::after {
+    animation-duration: 0s !important; animation-delay: 0s !important;
+    /* 无限循环的装饰动画(那几个背景光斑)也先按 1 次收住 —— 0s + infinite 在有的浏览器里会空转 */
+    animation-iteration-count: 1 !important;
+    transition-duration: 0s !important; transition-delay: 0s !important; }
+</style>
+<!-- [本地补丁] 上面那些动画此刻已经"即刻播完"了, 3 秒后把类摘掉: 之后滑块/切页的过渡照旧。
+     放这里(而不是 app.js 里)是为了跟"窗口什么时候露面"解耦 —— 慢机器上也一定摘得掉。 -->
+<script>setTimeout(function () { try { document.documentElement.classList.remove('dd-boot'); } catch (e) { } }, 3000);</script>
   <link rel="stylesheet" href="/web/style.css">
 <!-- 首帧之前先把上次用的外观设上。外观要等 /api/config 回来(实测第 0 帧还是 CSS 里的默认
      22px, 到 430ms 才变成用户的档位), 不预置的话打开时玻璃的模糊会"慢半拍"才到位。
