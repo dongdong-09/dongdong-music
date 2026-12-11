@@ -179,6 +179,16 @@ body.liquid-on .topic {
      那会吃爆显存。 */
   will-change: backdrop-filter;
 }
+/* [本地补丁] 挂了镜片的块, CSS 的 backdrop-filter 关掉 —— 它的糊由镜片采样"库内那张糊好的
+   常驻纹理"出(见 app.js lgOptsFor 的 frost / lgSync 里的 setSnapshotBlur)。
+   为什么非要换来源: CSS backdrop-filter 是**每次重新挂载都要异步重新采样**的, 重采样没落地之前
+   卡片后面就是清晰的 —— 用户看到的就是"卡片在、透过它看到的背景先是清晰的, 过一下子(约一秒)才糊"。
+   库那张纹理是**开机糊一次、换壁纸才重糊**, 切视图只换镜片、纹理不动 ⇒ 不会有清晰期。
+   没挂镜片的玻璃(侧栏/播放条/歌词面板/右键菜单)照旧走 CSS。 */
+body.liquid-on .lensed {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
 /* 几块不当镜片的玻璃(歌词面板 / 队列抽屉 / 右键菜单)盖在别的玻璃上面,
    恢复 CSS 玻璃并让模糊重一档 —— 这就是"两片重叠时上面那片自动更糊"的 CSS 侧。 */
 body.liquid-on #lyricsPane.glass,

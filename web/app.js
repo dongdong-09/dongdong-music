@@ -2624,10 +2624,15 @@ function lgOptsFor(el) {
   const edge = el.classList.contains('sidebar') || el.tagName === 'FOOTER';
   return {
     target: lgSelFor(el), snapshot: 'body', engine: 'auto', resolution: lgRes,
-    refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
-    bevelDepth: 0.030 + g * 0.120,       // 斜面深度
+    refraction: 0.004 + g * 0.016,       // 玻璃强度 → 把背景掰弯的力度(压低了, 见下面 frost 的说明)
+    bevelDepth: 0.030 + g * 0.090,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: 0,                            // 镜片自己不再糊(模糊归 CSS backdrop-filter), 只折射
+    // [本地补丁] 镜片自己出糊, 糊的是"库内那张已经糊好的常驻纹理"(app.js lgSync 里 setSnapshotBlur)。
+    // 原来 frost:0 + CSS backdrop-filter 那套: CSS 的采样是每次重新挂载就丢、异步补的 ——
+    // 切视图/回主页时卡片后面会先清晰、过一下子才糊(用户报的"一秒左右")。换成镜片采样常驻纹理,
+    // 纹理开机糊一次、只有换壁纸才重糊, 切视图时不动 ⇒ 第一帧就是最终观感。
+    // 折射压到 0.004~0.02: 糊过的纹理再被折射放大, 会扭成一条条彩带(库里记过这个坑), 轻一点就看不出来。
+    frost: 0,                            // 镜片不再自己糊: 糊由"库内那张按滑块值糊好的常驻纹理"出(见 lgSync)
     // 一点点色散, 更像真玻璃。注意 offset 是屏幕 UV 比例(玻璃拉满时边缘约 5% 屏宽),
     // 所以系数要按 px 量级给: 0.05~0.11 会让每个通道错开 4~8px, 边缘糊成一条条彩虹。
     aberration: 0.010 + g * 0.022,
@@ -2678,7 +2683,7 @@ function lgLive(skipBlur) {
     o.bevelWidth = 0.120 + g * 0.100;
     o.aberration = 0.010 + g * 0.022;
     o.specular = true;
-    if (!skipBlur) o.frost = 0;          // 模糊由 CSS 出, 镜片只折射(见 lgOverlap 里的说明)
+    if (!skipBlur) o.frost = 0;          // 糊在那张常驻纹理上(见 lgSync 里的 setSnapshotBlur)
   }
 }
 /* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
@@ -2778,6 +2783,7 @@ function lgSync() {
   for (const el of want) lgAdd(el);
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
+  lgSnapshotBlur();       // [本地补丁] 镜片的糊来自这张常驻纹理, 数值没变就是空转(切视图时不动它)
   // [本地补丁] 镜片建好了, 但还要等玻璃定稿(见 ddTryBootOk)才让窗口从屏幕外挪回来
   ddTryBootOk();
   return lgMap.size > 0;
@@ -2790,7 +2796,7 @@ function lgAdd(el) {
     if (lens && lens.options) {
       el.classList.add('lensed');          // [本地补丁] 只有真挂上镜片的块才关掉内部二次糊
       lgMap.set(el, lens); lgCreated++;
-      lens.options.frost = 0;            // 模糊由 CSS 出, 镜片只折射
+      lens.options.frost = 0;            // 糊在那张常驻纹理上, 镜片只折射(见 lgSync 里的 setSnapshotBlur)
       setTimeout(lgHealReveal, 500);     // 露出动画可能卡住(见 lgHealReveal), 建完兜一次
     }
   } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
@@ -2815,6 +2821,21 @@ function lgBgSig() {
     const cs = getComputedStyle(el);
     return (cs.backgroundImage || '') + '|' + (el.currentSrc || el.src || '') + '|' + cs.backgroundSize;
   } catch (e) { return ''; }
+}
+/* [本地补丁] 把"糊"这件事交给库内那张快照纹理(镜片的 frost 采样它, 见 lgOptsFor)。
+   只在数值真的变了的时候调一次: 它内部会重抓整页 + 重糊一遍(CPU 糊, 慢机器上接近一秒) ——
+   那是开机和换壁纸该干的活, 绝不能切视图时干。数值没变就什么都不做(切视图时这一步是空转)。 */
+let lgSnapBlurDone = -1;
+function lgSnapshotBlur() {
+  try {
+    const L = window.liquidGL;
+    if (!L) return;
+    const px = Math.round(lgFrostPx() * 10) / 10;   // 滑块那个 CSS px(库内部自己乘 scaleFactor)
+    if (px === lgSnapBlurDone) return;
+    lgSnapBlurDone = px;
+    if (L.setSnapshotBlur) L.setSnapshotBlur(px);
+    if (L.setSnapshotBlurEnabled) L.setSnapshotBlurEnabled(px > 0.2);
+  } catch (e) { }
 }
 function lgRecaptureSoon(delays) {
   lgCapTimers.forEach(clearTimeout); lgCapTimers = [];
@@ -2981,6 +3002,7 @@ function applyLook(patch) {
   } catch (e) { }
   lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
   lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
+  lgSnapshotBlur();                            // [本地补丁] 模糊量变了: 重糊那张常驻纹理(切视图时不会走到这)
   if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) {
     lgSyncSoon(60);
     lgRecaptureSoon();                        // 镜片里的背景也得跟着换, 不然还停在上一个壁纸
