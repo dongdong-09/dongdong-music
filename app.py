@@ -4205,6 +4205,7 @@ def pick_file(kind='media'):
 
 _BOOT_REVEALED = {'done': False}
 _BOOT_GHOST = {'hooked': False, 'alpha0': False}
+_WATCHDOG_STARTED = {'ok': False}
 
 
 def _ghost_hook(timeout=4.0):
@@ -4255,6 +4256,54 @@ def _ghost_hook(timeout=4.0):
     t.start()
 
 
+def _window_watchdog():
+    '''[本地补丁] 兜底: 播放器窗口不许长时间待在屏幕外(或透明)。
+
+    为什么要有它: "先在屏幕外起、画好再挪进来"这条路, 一旦"露面"那一步没跑到(端口被旧进程
+    占着、页面没喊就绪、标志位被上一次启动用掉……), 结果就是窗口永远看不见 —— 用户只会看到
+    "打不开"。这个线程每 1.5 秒看一遍, 连续 4 次(约 6 秒)发现窗口在虚拟屏幕之外就强行挪回来;
+    顺带把层叠 alpha 清成不透明。任何异常都不往外抛, 它只是兜底, 不许反过来把程序弄坏。'''
+    import threading
+    import time as _time
+
+    def worker():
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        strikes = {}
+        while True:
+            try:
+                _time.sleep(1.5)
+                for hwnd in find_app_window():
+                    r = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(r))
+                    vs = (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
+                          user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))   # 虚拟屏幕 x/y/w/h
+                    inside = (r.right > vs[0] + 40 and r.left < vs[0] + vs[2] - 40 and
+                              r.bottom > vs[1] + 40 and r.top < vs[1] + vs[3] - 40)
+                    if inside:
+                        strikes.pop(hwnd, None)
+                        continue
+                    strikes[hwnd] = strikes.get(hwnd, 0) + 1
+                    if strikes[hwnd] >= 4:
+                        strikes.pop(hwnd, None)
+                        try:
+                            GWL_EXSTYLE = -20
+                            WS_EX_LAYERED = 0x00080000
+                            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                            if ex & WS_EX_LAYERED:
+                                user32.SetLayeredWindowAttributes(hwnd, 0, 255, 2)
+                        except Exception:
+                            pass
+                        user32.SetWindowPos(hwnd, 0, 15, 15, 0, 0, 0x0001 | 0x0004 | 0x0040 | 0x0010)
+                        log('watchdog: 窗口在屏幕外太久, 强行拉回 (hwnd=0x%X)' % hwnd)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+
+
 def _ghost_show(hwnd, user32):
     '''把透明窗口显出来(alpha=0 -> 255)'''
     try:
@@ -4286,8 +4335,9 @@ def reveal_app_window(reason=''):
     这里负责挪回来(只挪一次); open_window 里另有 4 秒兜底, 保证不会一直看不见。'''
     if os.name != 'nt':
         return False
-    if _BOOT_REVEALED['done']:
-        return True
+    # 注意: 这里**不能**因为"这个进程已经露面过一次"就提前返回 —— 关掉窗口再双击一次会新开一个
+    # 窗口, 那个窗口同样得被挪进来(2026-12-11 的事故: 用户关窗再双击, 两个新窗口都留在屏幕外,
+    # 表现为"打不开")。所以本函数任何时候都尽力露面, 幂等。
     try:
         import ctypes
         user32 = ctypes.windll.user32
@@ -4513,7 +4563,12 @@ def open_window(port):
         try:
             subprocess.Popen(args, close_fds=True)
             log('opened app window (off-screen):', browser)
-            _ghost_hook()          # [本地补丁] 窗口一出现就透明合成就位(见 _ghost_hook)
+            # [本地补丁] 每次开窗都是新的一轮: 本轮的"露面"标志必须清零, 否则新窗口永远不露面。
+            _BOOT_REVEALED['done'] = False
+            _BOOT_GHOST['alpha0'] = False
+            if not _WATCHDOG_STARTED['ok']:
+                _WATCHDOG_STARTED['ok'] = True
+                _window_watchdog()      # 兜底: 6 秒还没露面就强行拉回屏幕(见 _window_watchdog)
             try:
                 _t = threading.Timer(4.5, lambda: reveal_app_window('兜底超时'))
                 _t.daemon = True
