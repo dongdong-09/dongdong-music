@@ -2828,12 +2828,19 @@ function lgBgSig() {
    (它逐帧跟着视频走, 本来就不失真)。 */
 function lgWallLive() {
   try {
+    // ① 首选程序解析壁纸时钉下的那个类(applyBackground 里挂) —— 它是事实, 不会飘
+    if (document.body.classList.contains('wall-live')) return true;
+    // ② 其次看库自己: 它扫到视频/动态节点, 就一定会每帧糊快照 —— 必须跟它保持一致
+    try {
+      const d = (window.liquidGL && window.liquidGL.__blurDebug) ? window.liquidGL.__blurDebug() : null;
+      if (d && ((+d.videoNodes || 0) > 0 || (+d.dynamicNodes || 0) > 0)) return true;
+    } catch (e) { }
+    // ③ 兜底: 现场查(启动早期元素还没建起来时只有这条能用)
     const L = S.look || {};
     if (L.bg_kind === 'image' && isVideoExt(L.bg_image || '')) return true;
     const el = document.querySelector('.bg-pic');
     if (!el) return false;
-    const src = el.getAttribute('data-src') || el.dataset.src || '';
-    if (isVideoExt(src)) return true;
+    if (isVideoExt(el.getAttribute('data-src') || '')) return true;
     return !!el.querySelector('video, iframe, .bg-web, [data-live="1"]');
   } catch (e) { return false; }
 }
@@ -3158,8 +3165,8 @@ function applyBackground(cached) {
     const v = document.createElement('video');
   // [本地补丁] 视频壁纸是挂上之后才创建的, 库只在初始化扫过 <video>; 开播后重扫一次,
   // 库才会每帧把视频帧合成进快照 —— 卡片里的画面才会跟着动。
-  v.addEventListener('playing', () => { lgRecaptureSoon(); });
-  v.addEventListener('loadeddata', () => { lgRecaptureSoon(); });
+  v.addEventListener('playing', () => { lgSnapshotBlur(); lgRecaptureSoon(); });
+  v.addEventListener('loadeddata', () => { lgSnapshotBlur(); lgRecaptureSoon(); });
     v.src = src; v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
     if (stillSrc) v.poster = stillSrc;
     v.addEventListener('loadeddata', () => lgBackdropKick(), { once: true });
@@ -3176,6 +3183,13 @@ function applyBackground(cached) {
     // 静态预览图(纯场景壁纸)不会动, 给它一点缓慢推移, 免得看着像张死图
     bgPic.classList.toggle('drift', !live);
   }
+  // [本地补丁] 把"这片壁纸是动的还是静的"钉在 body 上, 别现场查 DOM。
+  // 为什么: 视频元素是挂上之后才创建的, 库自己的扫描也只在初始化跑一次 —— 现场查会飘
+  // (实测同一个视频壁纸, 一次判成 videoNodes:1, 一次判成 0, 于是糊的来源在两条路之间乱跳,
+  //  跳到"静态"那条就会对视频逐帧 CPU 糊 = 失真)。这里 video/webDir/live 是解析出来的事实。
+  const wallLive = !!(video || webDir || live);
+  document.body.classList.toggle('wall-live', wallLive);
+  lgSnapshotBlur();                 // 动的: 关掉快照糊 + 让 .lensed 用回 CSS 糊(见 lgWallLive 上面)
   const tag = $('#weState');
   if (tag && key && l.bg_kind === 'wallpaper' && !live) {
     tag.title = '这张是纯场景壁纸，Wallpaper Engine 里才真会动；这里用它的预览图 + 缓慢推移';
