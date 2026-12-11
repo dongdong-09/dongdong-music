@@ -2827,7 +2827,15 @@ function lgHealReveal() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) lgHealReveal(); });
 window.addEventListener('focus', lgHealReveal);
-function lgSyncSoon(ms) {
+function lgSyncSoon(ms, immediate) {
+  // [本地补丁] 默认**当场**先同步一次, 再安排延迟那次。
+  // 原来只安排 ms 毫秒后再同步 —— 这段时间里新画出来的卡片是"平玻璃"(只有 CSS 磨砂、没有
+  // 镜片折射), 切视图 / 第二次回主页时看着就是"过一下子才变好看"。现在就同步, 新内容的
+  // 第一帧就已经挂好镜片; 延迟那次保留, 兜住异步到货的内容。
+  // 传 immediate=false 则只安排不立即(给"冷却期内补挂"用)。
+  if (immediate !== false) {
+    try { lgEnsureRes(); lgSync(); lgLast = Date.now(); } catch (e) { }
+  }
   clearTimeout(lgTimer);
   lgTimer = setTimeout(() => { lgLast = Date.now(); lgEnsureRes(); lgSync(); }, ms == null ? 60 : ms);
 }
@@ -2861,8 +2869,12 @@ function lgWatch() {
     // 库自己往里插 canvas(镜片本体), 这种变动不算内容变动, 不然会无限同步
     const onlyCanvas = muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeName === 'CANVAS'));
     if (onlyCanvas) return;
-    if (Date.now() - lgLast < 400) return;
-    lgSyncSoon(120);
+    // [本地补丁] 原来这里 `if (Date.now() - lgLast < 400) return;` 会把这次同步**丢掉** ——
+    // 快速切视图(内容在上一次同步后 400ms 内到货)时新卡片就一直保持"平玻璃", 得等下一次交互
+    // 才补上, 这正是"切回来还是过一下子才有模糊"。现在不丢: 当场同步一次(见 lgSyncSoon),
+    // 只把兜底那次往后排一点, 别和刚才那下打架。
+    const since = Date.now() - lgLast;
+    lgSyncSoon(since < 200 ? 200 : 60);
   });
   for (const sel of ['.main', '.sidebar', 'footer.player']) {
     const el = document.querySelector(sel);
