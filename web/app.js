@@ -2906,6 +2906,15 @@ function applyLook(patch) {
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
   st.setProperty('--frost-glow', '0.98');       // 按要求: 模糊不再改高光(斜面高光不随模糊变淡)
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
+  // 存一份给下次的首帧用(见 index.html 里那段内联脚本): 外观要等 /api/config 回来才能算,
+  // 那之前浏览器只能用 CSS 里的默认值 —— 打开时就会看见模糊"慢半拍"才变成自己的档位。
+  try {
+    const keep = ['--accent', '--accent2', '--glass-alpha', '--glass-blur',
+      '--frost-sat', '--frost-veil', '--frost-glow', '--frost-grain'];
+    const vars = {};
+    for (const k of keep) { const v = st.getPropertyValue(k).trim(); if (v) vars[k] = v; }
+    localStorage.setItem('dd-look-vars', JSON.stringify(vars));
+  } catch (e) { }
   lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
   lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
   if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) {
