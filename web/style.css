@@ -184,8 +184,11 @@ body.liquid-on .topic {
    为什么非要换来源: CSS backdrop-filter 是**每次重新挂载都要异步重新采样**的, 重采样没落地之前
    卡片后面就是清晰的 —— 用户看到的就是"卡片在、透过它看到的背景先是清晰的, 过一下子(约一秒)才糊"。
    库那张纹理是**开机糊一次、换壁纸才重糊**, 切视图只换镜片、纹理不动 ⇒ 不会有清晰期。
-   没挂镜片的玻璃(侧栏/播放条/歌词面板/右键菜单)照旧走 CSS。 */
-body.liquid-on .lensed {
+   没挂镜片的玻璃(侧栏/播放条/歌词面板/右键菜单)照旧走 CSS。
+   只在 snap-frost 这个身体类下生效 —— 它是"静态壁纸"的意思(app.js lgSnapshotBlur 里按壁纸类型挂):
+   视频/网页这类**动的壁纸**不能走近那常驻纹理那条路(每帧 CPU 糊会失真), 那时这个类不挂,
+   .lensed 保留 CSS 糊, 逐帧跟着视频走。 */
+body.liquid-on.snap-frost .lensed {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }

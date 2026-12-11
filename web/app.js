@@ -2822,17 +2822,38 @@ function lgBgSig() {
     return (cs.backgroundImage || '') + '|' + (el.currentSrc || el.src || '') + '|' + cs.backgroundSize;
   } catch (e) { return ''; }
 }
+/* [本地补丁] 当前壁纸是不是"动的"(视频 / 网页 / 动态)。
+   动的壁纸不能走"常驻纹理"那条路: 库对视频会把每一帧都 CPU 糊一遍, 糊过的那帧是卡住的旧帧,
+   透过卡片看就是错位/失真, 而且每帧糊一遍也撑不住。所以动的壁纸回退到 CSS backdrop-filter
+   (它逐帧跟着视频走, 本来就不失真)。 */
+function lgWallLive() {
+  try {
+    const L = S.look || {};
+    if (L.bg_kind === 'image' && isVideoExt(L.bg_image || '')) return true;
+    const el = document.querySelector('.bg-pic');
+    if (!el) return false;
+    const src = el.getAttribute('data-src') || el.dataset.src || '';
+    if (isVideoExt(src)) return true;
+    return !!el.querySelector('video, iframe, .bg-web, [data-live="1"]');
+  } catch (e) { return false; }
+}
 /* [本地补丁] 把"糊"这件事交给库内那张快照纹理(镜片的 frost 采样它, 见 lgOptsFor)。
    只在数值真的变了的时候调一次: 它内部会重抓整页 + 重糊一遍(CPU 糊, 慢机器上接近一秒) ——
-   那是开机和换壁纸该干的活, 绝不能切视图时干。数值没变就什么都不做(切视图时这一步是空转)。 */
-let lgSnapBlurDone = -1;
+   那是开机和换壁纸该干的活, 绝不能切视图时干。数值没变就什么都不做(切视图时这一步是空转)。
+   动的壁纸(视频/网页)一律用 0 关掉, 并把 CSS 那条路让回来: 见 lgWallLive() 上面的说明。 */
+let lgSnapBlurDone = '';
 function lgSnapshotBlur() {
   try {
     const L = window.liquidGL;
     if (!L) return;
-    const px = Math.round(lgFrostPx() * 10) / 10;   // 滑块那个 CSS px(库内部自己乘 scaleFactor)
-    if (px === lgSnapBlurDone) return;
-    lgSnapBlurDone = px;
+    const live = lgWallLive();
+    const px = live ? 0 : Math.round(lgFrostPx() * 10) / 10;   // 滑块那个 CSS px(库内部自己乘 scaleFactor)
+    const key = (live ? 'live' : 'still') + ':' + px;
+    if (key === lgSnapBlurDone) return;
+    lgSnapBlurDone = key;
+    // 静态壁纸: 挂了镜片的块关掉 CSS 糊(糊来自常驻纹理, 切视图零延迟)
+    // 动的壁纸: 必须留着 CSS 糊 —— 它逐帧跟着视频走, 换来的代价是切视图时那点延迟, 但不会失真
+    document.body.classList.toggle('snap-frost', !live && px > 0.2);
     if (L.setSnapshotBlur) L.setSnapshotBlur(px);
     if (L.setSnapshotBlurEnabled) L.setSnapshotBlurEnabled(px > 0.2);
   } catch (e) { }
