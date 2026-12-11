@@ -171,6 +171,13 @@ body.liquid-on .glass,
 body.liquid-on .topic {
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  /* [本地补丁] 让这两类"卡片"常驻一块自己的合成层, 提前备好 backdrop 的采样面。
+     切视图时整棵界面是 display:none → 重新挂载的(见 app.js showView): 重挂上来之后,
+     backdrop-filter 的采样是异步补的 —— 卡片已经在画面上了, 但它后面那层糊要过一下子才出现
+     (慢机器上约一秒: 卡片在、透过卡片看到的背景先是清晰的, 然后才糊)。
+     只给这两类卡片加(几到几十个, 每个一两百像素见方); 不给 .row 加 —— 列表可能上百行,
+     那会吃爆显存。 */
+  will-change: backdrop-filter;
 }
 /* 几块不当镜片的玻璃(歌词面板 / 队列抽屉 / 右键菜单)盖在别的玻璃上面,
    恢复 CSS 玻璃并让模糊重一档 —— 这就是"两片重叠时上面那片自动更糊"的 CSS 侧。 */
