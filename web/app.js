@@ -1392,7 +1392,7 @@ $('#openFolder').onclick = () => post('/api/reveal', {});
 $('#openConfig').onclick = () => post('/api/openconfig');
 $('#shutdownBtn').onclick = async () => { if (!confirm('关闭后台服务？窗口会断开，下次点快捷方式会重新启动。')) return; try { await post('/api/shutdown'); } catch (e) { } toast('后台服务已关闭'); };
 $('#setGlass').oninput = e => applyLook({ glass: +e.target.value });
-$('#setFrost').oninput = e => { applyLook({ frost: +e.target.value }); lgSnapshotBlurSoon(); };
+$('#setFrost').oninput = e => { applyLook({ frost: +e.target.value }); };
 $('#setWave').onchange = e => applyLook({ wave: e.target.checked });
 $('#setMotion').onchange = e => applyLook({ motion: e.target.checked });
 function applyLook(o) {
@@ -2716,9 +2716,8 @@ function lgSync() {
     const keep = el.isConnected && el.matches(LG_KEEP);
     if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
   }
-  // [本地补丁] 建镜片之前先把磨砂半径交给快照层 —— 否则第一张快照是锐的, 要等 180ms 防抖后
-  // 再重抓一次才对, 那一来一回在启动时看得见("玻璃又加载了一遍")。
-  try { if (window.liquidGL && window.liquidGL.setSnapshotBlur) window.liquidGL.setSnapshotBlur(lgFrostPx(), { silent: true }); } catch (e) { }
+  // 模糊由 CSS backdrop-filter 出(见 style.css 里 body.liquid-on .glass 那条),
+  // 快照层不再糊 —— 镜片只负责折射。原来那套"糊在快照层"已停用。
   // 库的首次抓取发生在布局稳定之前, 常常抓到一张尺寸不对的小图(实测 580x240, 正常应 1092x651 ——
   // 小图上按 CSS px 糊会显得过糊)。所以启动时补抓一次; 这时候画布/元素都不动, 观感上什么也看不见。
   if (!lgFirstCapDone) {
@@ -2778,16 +2777,6 @@ function lgRecaptureSoon(delays) {
       if (window.liquidGL && window.liquidGL.recapture) window.liquidGL.recapture();
     } catch (e) { }
   }, ms)));
-}
-// [本地补丁] 把新的磨砂半径交给快照层。滑块是连续拖的, 防抖一下再重抓快照(重抓一次约十几毫秒)。
-let lgBlurTimer = 0;
-function lgSnapshotBlurSoon() {
-  clearTimeout(lgBlurTimer);
-  lgBlurTimer = setTimeout(() => {
-    try {
-      if (window.liquidGL && window.liquidGL.setSnapshotBlur) window.liquidGL.setSnapshotBlur(lgFrostPx());
-    } catch (e) { }
-  }, 180);
 }
 /* [本地补丁] 露出动画的自愈。库把镜片元素和画布都设成 opacity 0, 靠 _reveal() 的
    requestAnimationFrame 动画拉起来 —— 窗口一旦被遮挡/最小化, 浏览器把 RAF 停掉, 动画就卡在
@@ -2909,9 +2898,8 @@ function applyLook(patch) {
   // [本地补丁] 和「壁纸模糊」同一个刻度: 同一个 0..40px。设置页那些不是镜片的小条
   // (.row/.we-item) 也吃这个变量, 于是卡片内外、镜片内外全是一个量纲。
   st.setProperty('--glass-blur', lgFrostPx().toFixed(1) + 'px');
-  // 模糊交给快照层(见 lgFrostPx): 改完立刻让快照按新刻度重糊一次 —— 光 silent 设值不重抓的话,
-  // 启动/换档那第一帧镜片里还是锐的, 要等下一次重抓才对。
-  lgSnapshotBlurSoon();
+  // 模糊由 CSS backdrop-filter 出(style.css: body.liquid-on .glass/.topic), 改完这个变量,
+  // 浏览器下一帧就按新刻度重糊 —— 不需要再重抓什么快照。
   st.setProperty('--frost-sat', '105%');        // 按要求: 模糊不再改饱和(钉在模糊=0 的取值)
   st.setProperty('--frost-grain', '0');         // 颗粒层关闭(以前是 fr*0.30 的砂面噪点)
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)

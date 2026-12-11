@@ -159,6 +159,16 @@ body.liquid-on .glass > .frost { opacity: 0; }
 /* 注意: 库会在镜片目标上内联写 backdrop-filter: none(liquidGL.js:7943),
    普通内联声明压不过样式表里的 !important —— 所以下面这几条都带 !important,
    否则卡片/侧栏上拖「磨砂度」不会糊。 */
+/* 原来的途径(重构回来了): 模糊 = 浏览器的高斯 backdrop-filter, 镜片只做折射/斜面高光。
+   之前有段时间把模糊挪进了"全页 JS 快照层"(setSnapshotBlur), 那是把整页抓成一张低分辨率
+   纹理先糊一遍; 镜片再对这层糊图做折射 —— 糊过的高频被折射放大, 卡片/侧栏里的网格会扭成
+   一条条彩带(实测 frost40/glass60 下非常明显)。所以快照层停用, 模糊回 CSS:
+   同一条刻度(--glass-blur = lgFrostPx(), 0..40px), 视频壁纸和图片壁纸走的是同一条路。 */
+body.liquid-on .glass,
+body.liquid-on .topic {
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+}
 /* 几块不当镜片的玻璃(歌词面板 / 队列抽屉 / 右键菜单)盖在别的玻璃上面,
    恢复 CSS 玻璃并让模糊重一档 —— 这就是"两片重叠时上面那片自动更糊"的 CSS 侧。 */
 body.liquid-on #lyricsPane.glass,
