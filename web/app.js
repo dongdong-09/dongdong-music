@@ -2728,6 +2728,14 @@ function lgSync() {
   for (const el of want) lgAdd(el);
   document.body.classList.toggle('liquid-on', lgMap.size > 0);
   lgLive(); lgOverlap();
+  // [本地补丁] 镜片建好了 —— 告诉服务端可以把窗口从屏幕外挪回来了(app.py: reveal_app_window)。
+  // 这样人被看见的第一帧就是成品, 不会先看到一个"玻璃还没上"的空壳。
+  if (lgMap.size > 0 && !window.__ddBootOk) {
+    window.__ddBootOk = 1;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      try { fetch('/api/boot-ok', { method: 'POST' }).catch(() => { }); } catch (e) { }
+    }));
+  }
   return lgMap.size > 0;
 }
 function lgAdd(el) {

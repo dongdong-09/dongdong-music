@@ -3165,6 +3165,10 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/history':
                 note_play(body.get('name') or '', body.get('artist') or '')
                 return self._json({'ok': True})
+            if route == '/api/boot-ok':
+                # 页面画好了(镜片已就绪): 可以把屏幕外的窗口挪进来了
+                reveal_app_window('页面已就绪')
+                return self._json({'ok': True})
             if route == '/api/config':
                 for k in ('save_dir', 'source_subfolder', 'search_size_per_source', 'download_concurrency',
                           'music_sources', 'suspend_to_tray', 'frameless', 'update_check'):
@@ -4199,6 +4203,39 @@ def pick_file(kind='media'):
         return {'ok': False, 'error': str(err)}
 
 
+_BOOT_REVEALED = {'done': False}
+
+
+def reveal_app_window(reason=''):
+    '''[本地补丁] 把播放器窗口从屏幕外挪回屏幕里(位置就是 Windows 原来给它的 15,15)。
+
+    窗口是先在屏幕外起的 —— 页面首帧之前是白的, 玻璃/镜片也要过一会儿才画完, 让人在这时候
+    看见它, 看到的就是"打开后过一下子模糊才生效"。页面画到镜片就绪会 POST /api/boot-ok,
+    这里负责挪回来(只挪一次); open_window 里另有 4 秒兜底, 保证不会一直看不见。'''
+    if os.name != 'nt':
+        return False
+    if _BOOT_REVEALED['done']:
+        return True
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        wins = find_app_window()
+        for hwnd in wins:
+            # SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW —— 尺寸不动(那是 --window-size 的事)
+            user32.SetWindowPos(hwnd, 0, 15, 15, 0, 0, 0x0001 | 0x0004 | 0x0040)
+            try:
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        if wins:
+            _BOOT_REVEALED['done'] = True
+            log('reveal app window x%d (%s)' % (len(wins), reason))
+        return bool(wins)
+    except Exception as err:
+        log('reveal_app_window failed:', err)
+        return False
+
+
 def find_app_window():
     '''找播放器窗口(Edge/Chrome 的 --app 窗口), 返回 hwnd 列表'''
     if os.name != 'nt':
@@ -4389,11 +4426,25 @@ def open_window(port):
     browser = find_browser()
     if browser:
         profile = os.path.join(RUNTIME_DIR, 'webprofile')
+        # [本地补丁] 先在屏幕外起: 页面首帧之前是白的、玻璃/镜片也要过一会儿才画完,
+        # 让它在这时候就被看见, 就是"打开后过一下子(模糊)才有效果"。页面就绪后由
+        # /api/boot-ok 把窗口挪回来(见 reveal_app_window), 另有兜底超时。
         args = [browser, f'--app={url}', f'--user-data-dir={profile}', '--window-size=1360,900',
-                '--no-first-run', '--no-default-browser-check', '--disable-features=Translate']
+                '--window-position=-32000,-32000',
+                '--no-first-run', '--no-default-browser-check',
+                # 屏幕外的窗口 Chromium 会当"被遮挡/不活跃", 不关掉这些它连镜片都懒得建
+                '--disable-features=Translate,CalculateNativeWinOcclusion',
+                '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+                '--disable-background-timer-throttling']
         try:
             subprocess.Popen(args, close_fds=True)
-            log('opened app window:', browser)
+            log('opened app window (off-screen):', browser)
+            try:
+                _t = threading.Timer(3.0, lambda: reveal_app_window('兜底超时'))
+                _t.daemon = True
+                _t.start()
+            except Exception as _e:
+                log('reveal fallback timer failed:', _e)
             return True
         except Exception as err:
             log('browser launch failed:', err)
