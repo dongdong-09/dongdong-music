@@ -5835,9 +5835,29 @@ fn fs() -> @location(0) vec4<f32> {
 
     // 视频帧: 视频就是整屏壁纸, 不糊的话镜片里糊、视频那块是锐的。
     // 半分辨率糊(模糊的东西放大一点看不出来), 并限到 ~35fps —— 它每帧都要跑。
+    // [本地补丁 2026-12] videoImage() 返回的是状态对象 {source, heldSource, frame, …},
+    // 不是可绘制对象。上游把它直接交给 ctx.drawImage, 于是每一次视频帧模糊都抛
+    // "The provided value is not of type (CSSImageValue or HTMLCanvasElement…)" ——
+    // 视频帧一次都没糊上, 镜片里那块视频区域保持锐利, 和图片壁纸的糊对不上(用户截图里的差异)。
+    // 这里先从状态对象里取真正的可绘制来源: vid 元素 / heldSource(VideoFrame) / source。
+    _blurVideoDrawable(src, vid) {
+      const isDrawable = (o) => !!o && (
+        o instanceof HTMLVideoElement || o instanceof HTMLCanvasElement ||
+        o instanceof HTMLImageElement ||
+        (typeof VideoFrame !== 'undefined' && o instanceof VideoFrame) ||
+        (typeof ImageBitmap !== 'undefined' && o instanceof ImageBitmap));
+      if (isDrawable(src)) return src;
+      if (src && isDrawable(src.source)) return src.source;
+      if (src && isDrawable(src.heldSource)) return src.heldSource;
+      return isDrawable(vid) ? vid : null;
+    }
+
     _blurVideoFrame(vid, src) {
       const px = snapshotBlurPx * (this.scaleFactor || 1);
       if (!(px > 0.2) || !src || !snapshotBlurVideoEnabled) return src;
+      const drawable = this._blurVideoDrawable(src, vid);
+      if (!drawable) return src;
+      if (drawable.readyState != null && drawable.readyState < 2) return src;
       const now = performance.now ? performance.now() : Date.now();
       if (this._vidBlurAt && now - this._vidBlurAt < 28) return this._vidBlurLast || src;
       const half = 0.5;
@@ -5845,7 +5865,7 @@ fn fs() -> @location(0) vec4<f32> {
       const rect = vid.getBoundingClientRect ? vid.getBoundingClientRect() : null;
       const w = Math.max(3, Math.round((rect && rect.width ? rect.width : vid.videoWidth) * sc));
       const h = Math.max(3, Math.round((rect && rect.height ? rect.height : vid.videoHeight) * sc));
-      const out = this._blurCanvasOf(src, px * half, w, h, "_blurVideoOut");
+      const out = this._blurCanvasOf(drawable, px * half, w, h, "_blurVideoOut");
       snapshotBlurVideoCalls++;
       this._vidBlurAt = now;
       this._vidBlurLast = out;
