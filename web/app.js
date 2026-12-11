@@ -2608,7 +2608,7 @@ function lgOptsFor(el) {
     refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
     bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    frost: 0,                            // 镜片自己不再糊(糊在快照层), 只负责折射
+    frost: 0,                            // 镜片自己不再糊(模糊归 CSS backdrop-filter), 只折射
     // 一点点色散, 更像真玻璃。注意 offset 是屏幕 UV 比例(玻璃拉满时边缘约 5% 屏宽),
     // 所以系数要按 px 量级给: 0.05~0.11 会让每个通道错开 4~8px, 边缘糊成一条条彩虹。
     aberration: 0.010 + g * 0.022,
@@ -2628,7 +2628,7 @@ function lgLive(skipBlur) {
     o.bevelWidth = 0.120 + g * 0.100;
     o.aberration = 0.010 + g * 0.022;
     o.specular = true;
-    if (!skipBlur) o.frost = 0;          // 同上: 模糊在快照层
+    if (!skipBlur) o.frost = 0;          // 模糊由 CSS 出, 镜片只折射(见 lgOverlap 里的说明)
   }
 }
 /* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
@@ -2648,7 +2648,6 @@ function lgOverlap() {
   const items = [...lgMap.keys()].filter(el => el.isConnected);
   if (items.length < 2) return;
   const boxes = items.map(el => el.getBoundingClientRect());
-  const base = lgBlurPx();
   let blurred = 0;
   for (let i = 0; i < items.length; i++) {
     const a = items[i], ra = boxes[i];
@@ -2664,9 +2663,11 @@ function lgOverlap() {
       const za = lgZ(a), zb = lgZ(items[j]);
       onTop = za !== zb ? za > zb : !!(items[j].compareDocumentPosition(a) & 4);  // 4 = FOLLOWING
     }
-    // 这里绝对不能写 o.frost = 0: 那会把 lgLive() 刚设好的磨砂度抹掉, 镜片永远不糊。
-    // 重叠时只给压在上面那一片再加一小档。
-    o.frost = onTop ? base + Math.min(6, base * 0.45) : base;
+    // 模糊统一由 CSS backdrop-filter 出(见 style.css 里 body.liquid-on .glass/.topic),
+    // 镜片只负责折射 —— 所以这里恒为 0。
+    // 以前是"压在上面那一片再加一小档"(base 或 base+6), 和 CSS 那层各糊各的: 每次重叠关系
+    // 变化(切页面/开抽屉/滚动/进歌单)磨砂度就在 0 和 base 之间跳一次 —— 两种纹理的突变。
+    o.frost = 0;
     if (onTop) blurred++;
   }
   lgOverlapCount = blurred;
@@ -2737,7 +2738,7 @@ function lgAdd(el) {
     if (lens && lens.options) {
       el.classList.add('lensed');          // [本地补丁] 只有真挂上镜片的块才关掉内部二次糊
       lgMap.set(el, lens); lgCreated++;
-      lens.options.frost = 0;            // 模糊在快照层, 镜片只折射
+      lens.options.frost = 0;            // 模糊由 CSS 出, 镜片只折射
       setTimeout(lgHealReveal, 500);     // 露出动画可能卡住(见 lgHealReveal), 建完兜一次
     }
   } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
