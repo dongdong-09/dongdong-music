@@ -229,11 +229,15 @@ function showView(v) {
       clearTimeout(el._enterT); el._enterT = setTimeout(() => el.classList.remove('enter'), 1400);  // 放完就摘, 别让 fill:both 一直挂着(会连带 backdrop root 一起坏掉)
     }
   });
+  lgSync();
   if (v === 'reco') loadReco();
   if (v === 'tasks') pollTasks(true);
   if (v === 'library') loadLibrary();
   if (v === 'pl') loadPlGrid();
-  if (v === 'settings') { loadConfig(); loadCache(); loadTray(); }
+  if (v === 'settings') {
+    if (S.inited) { loadConfig(); loadWindowInfo(); }
+    loadCache(); loadTray();
+  }
   if (v === 'about') loadAbout();
   // [本地补丁·探针] 只在地址带 ?dbg 的窗口里工作(你自己的窗口不会跑它): 切视图之后, 把每一刻的
   // 镜片数 / 还在跑的动画数 / 卡的 backdrop-filter 计算值回传服务端记进 app.log。
@@ -254,7 +258,6 @@ function showView(v) {
     };
     ['0', '30', '90', '200', '500', '900', '1500'].forEach(ms => setTimeout(() => _snap('t' + ms), +ms));
   }
-  lgSyncSoon(40);                    // 换了视图 → 同步镜片(只加新的, 老的原地留着, 所以看不到重载)
 }
 $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
 
@@ -463,6 +466,7 @@ async function loadReco() {
     tc.innerHTML = ''; cc.innerHTML = '';
     (d.topics || []).forEach((t, i) => tc.appendChild(topicCard(t, i, d.playlists || {})));
     (d.charts || []).forEach((c, i) => cc.appendChild(chartCard(c, i)));
+    if (S.view === 'reco') lgSync();
     $('#heroSub').textContent = (d.seeds && d.seeds.length)
       ? '口味种子：' + d.seeds.join('、') + `　（本地库 ${d.libCount || 0} 首）`
       : '按你的本地库和搜索偏好挑种子';
@@ -474,7 +478,7 @@ function setTasteFold(on) {
   try { localStorage.setItem('dd.tasteOpen', on ? '1' : '0'); } catch (e) { }
   $('#tasteBox').classList.toggle('open', !!on);
   $('#tasteList').classList.toggle('hidden', !on);
-  if (on) setTimeout(() => lgRowsIn('reco'), 30);   // [本地补丁] 展开时让列表错峰入场(行是收起时建好的)
+  if (on) lgRowsIn('reco');   // [本地补丁] 展开时让列表错峰入场(行是收起时建好的)
   if (on && !S.taste.length && !S.tasteJob) tasteBatch();
   if (!on) $('#tasteEmpty').classList.add('hidden');
 }
@@ -1380,6 +1384,7 @@ $('#abDir').onclick = () => post('/api/reveal', { what: 'app' }).catch(() => { }
 
 /* ---------------------------------------------------------------- 设置 */
 async function loadConfig() {
+  const revision = lookRevision;
   try {
     const c = await api('/api/config');
     S.cfg = c;
@@ -1388,14 +1393,19 @@ async function loadConfig() {
     $('#setConc').value = c.download_concurrency || 3;
     $('#setSub').checked = !!c.source_subfolder;
     $('#cfgPath').textContent = 'config.json';
+    if (revision === lookRevision) applyAppearance(c.appearance || {});
+  } catch (err) { toast('设置读取失败: ' + err.message); }
+}
+async function loadWindowInfo() {
+  try {
     const h = await api('/api/health');
     $('#healthText').textContent = `musicdl ${h.musicdl} · 已注册音源 ${h.sources} 个 · 进程 ${h.pid} · 下载目录 ${h.save_dir}`;
     $('#sideHint').textContent = h.save_dir || '';
-    document.body.classList.toggle('frameless', !!h.frameless);      // 无边框时顶栏右上角出现窗口按钮
+    document.body.classList.toggle('frameless', !!h.frameless);
     if ($('#winCard')) $('#winCard').classList.toggle('hidden', !h.frameless);
-    applyAppearance(c.appearance || {});                             // 主题色 / 玻璃 / 背景 / 律动条
     $('#setFrameless').checked = !!h.frameless;
-  } catch (err) { toast('设置读取失败: ' + err.message); }
+    if (S.view === 'settings') lgSync();
+  } catch (err) { toast('运行状态读取失败: ' + err.message); }
 }
 $('#setSave').onclick = async () => {
   await post('/api/config', {
@@ -1414,21 +1424,6 @@ $('#setGlass').oninput = e => applyLook({ glass: +e.target.value });
 $('#setFrost').oninput = e => { applyLook({ frost: +e.target.value }); };
 $('#setWave').onchange = e => applyLook({ wave: e.target.checked });
 $('#setMotion').onchange = e => applyLook({ motion: e.target.checked });
-function applyLook(o) {
-  const cur = JSON.parse(localStorage.getItem('musicdl-look') || '{}');
-  const next = Object.assign({ glass: 100, wave: true, motion: true }, cur, o);
-  localStorage.setItem('musicdl-look', JSON.stringify(next));
-  const g = next.glass / 100;
-  document.documentElement.style.setProperty('--glass-alpha', (0.03 + g * 0.11).toFixed(3));
-  document.documentElement.style.setProperty('--glass-blur',
-    (Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100 * 28).toFixed(1) + 'px');
-  document.body.classList.toggle('no-wave', !next.wave);
-  document.body.classList.toggle('no-motion', !next.motion);
-  $('#setGlass').value = next.glass;
-  $('#setWave').checked = next.wave;
-  $('#setMotion').checked = next.motion;
-}
-
 /* ---------------------------------------------------------------- 缓存清理 */
 const cachePicked = new Set();
 function fmtBytes(n) {
@@ -1761,6 +1756,7 @@ document.addEventListener('click', e => {
 }, true);
 
 /* ---- 歌单列表页(卡片网格) ---- */
+let plGridSignature;
 async function loadPlGrid() {
   try {
     const d = await api('/api/pl');
@@ -1768,8 +1764,12 @@ async function loadPlGrid() {
     PL.liked = new Set(d.likedKeys || []);
     $('#plBadge').textContent = d.likedCount ? String(d.likedCount) : '';
     const box = $('#plGrid');
-    box.innerHTML = '';
-    PL.lists.forEach((l, i) => box.appendChild(plCard(l, i)));
+    const signature = JSON.stringify(PL.lists.map(l => [l.id, l.name, l.n, l.builtin, l.coverUrl]));
+    if (signature !== plGridSignature) {
+      box.replaceChildren(...PL.lists.map(plCard));
+      plGridSignature = signature;
+      lgSync();
+    }
     $('#plEmpty').classList.toggle('hidden', PL.lists.length > 0);
     repaintHearts();
   } catch (err) { toast('歌单加载失败: ' + err.message); }
@@ -2487,28 +2487,20 @@ if (dlBox) dlBox.addEventListener('contextmenu', e => {
 });
 
 /* ---------------------------------------------------------------- 启动 */
-/* 注意: 这里必须等整个脚本解析完再跑 ——
-   applyLook() 会一路走到 applyBackground(), 而背景那几张 const (bgPic / bgLayer 之类)
-   在文件后面才声明, 直接同步调用会踩到 TDZ: "Cannot access 'bgPic' before initialization",
-   整个 init 就断在半路(律动循环、窗口尺寸上报全都不执行了)。 */
-function bootInit() {
-  setTimeout(() => { init().catch(err => console.error('启动失败', err)); }, 0);
-}
 async function init() {
-  applyLook({});
-  watchFrost();                       // 每块玻璃补一层磨砂颗粒(动态加的卡片也会被兜住)
-  lgWatch();                          // 卡片重画了就重建液态玻璃镜片
-  lgSyncSoon(120);                    // 首屏渲染完再挂镜片
+  const appearanceReady = Promise.all([prepareAppearance(), loadWindowInfo()]);
+  watchFrost();
+  lgWatch();
+  showWhenReady(appearanceReady);
   requestAnimationFrame(visLoop);
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
   $('#audio').volume = .85;
   restorePrefs();
-  api('/api/about').then(a => { aboutCache = a; document.title = a.app; $('#ver').textContent = 'v' + a.version; }).catch(() => { });
+  api('/api/about').then(a => { aboutCache = a; document.title = a.app; $('#ver').textContent = 'v' + a.version + ' · R3'; }).catch(() => { });
   let fold = '0';
   try { fold = localStorage.getItem('dd.tasteOpen') || '0'; } catch (e) { }
   setTasteFold(fold === '1');
-  await loadSources();
-  await loadConfig();
+  loadSources().catch(err => toast('音源读取失败: ' + err.message));
   setStatus('就绪', 'ok');
   queueLoad();
   loadPlGrid();                       // 喜欢集合 + 歌单角标, 首屏就绪
@@ -2520,7 +2512,6 @@ async function init() {
   S.inited = true;
   if (!location.hash) $('#kw').focus();
 }
-bootInit();
 /* 前端资源改动自检: 后端 asset_version 变了(改了 app.js/style.css/index.html)就自动刷新一次,
    省得每次都让用户手动 F5。播放中不打断: 先记下来, 等这次放完/暂停时再刷 */
 let assetV = '';
@@ -2559,7 +2550,7 @@ const LOOK_DEFAULT = {
 };
 const ACCENT_PRESETS = [265, 330, 200, 160, 45, 15, 0];
 S.look = Object.assign({}, LOOK_DEFAULT);
-let lookTimer = 0, weCache = null, updCache = null;
+let lookTimer = 0, lookRevision = 0, weCache = null, updCache = null;
 
 /* ---------------- 液态玻璃：交给上游库 liquidGL（MIT · github.com/naughtyduk/liquidGL · v3.0.0） ----------------
    以前那套是自己拿 backdrop-filter + 现画 SVG 位移图拼的，观感一般，已经删掉。
@@ -2568,7 +2559,7 @@ let lookTimer = 0, weCache = null, updCache = null;
    库里的 refraction / bevelDepth / bevelWidth / frost / aberration / specular 每帧都从 lens.options 读，
    所以滑块直接改这些字段就能实时生效，不用重建镜片。 */
 let lgMap = new Map();          // 元素 → 镜片, 一一对应。切页面时绝不拆(隐藏的镜片库自己会跳过)
-let lgTimer = 0, lgLast = 0, lgOvlTimer = 0, lgSeq = 0, lgCreated = 0;
+let lgOvlTimer = 0, lgSeq = 0, lgCreated = 0;
 let lgRes = 1.25, lgResOverride = 0;
 const LG_OVER_BLUR = 7;         // 两片玻璃重叠时, 上面那一片多糊这么多 px
 
@@ -2582,19 +2573,10 @@ function lgWantRes() {
   return dyn ? 0.75 : 1.5;
 }
 
-/* 当前该有镜片的元素: 侧栏 + 播放条 + 当前视图里的玻璃/方块/歌单卡。
-   这只决定"新建", 不决定"保留" —— 切走的视图镜片留着, 切回来零成本、不闪。 */
-function lgTargets() {
-  const view = '#view-' + (S.view || 'reco');
-  // .sidebar 没有 id(是 <aside class="sidebar glass">), 之前写 '#sidebar.glass' 一个都没匹配上 ——
-  // 侧边栏因此从来没进过镜片目标, 这就是"左边侧边栏没有玻璃效果"的真因。
-  return [
-    '.sidebar.glass', 'footer.player.glass',
-    view + ' .glass:not(.hidden)',
-    view + ' .topic', view + ' .pl-item', view + ' .pl-top',
-  ].join(', ');
-}
-const LG_KEEP = '.glass, .topic, .pl-item, .pl-top';   // 还在这些里面就留着镜片
+// Keep a lens when its page is hidden. Newly inserted cards get the same
+// optical settings as existing ones, with the CSS blur active underneath.
+const LG_TARGETS = '.sidebar.glass, footer.player.glass, .view:not(.hidden) :is(.glass,.topic,.plcard):not(.hidden)';
+const lgCssFallback = new WeakSet();
 
 function lgSelFor(el) {                 // 一次只加一个元素, 得给它一个唯一选择器
   if (!el.dataset.lgid) el.dataset.lgid = String(++lgSeq);
@@ -2618,61 +2600,62 @@ function lgBlurPx() {
 function lgGlassStrength() {
   return Math.max(0, Math.min(100, +((S.look || {}).glass) || 0)) / 100;
 }
-function lgOptsFor(el) {
+function lgOptsFor(elements, edge) {
   const g = lgGlassStrength();
-  // 侧栏和播放条底下常年是壁纸边缘(常常很暗), 给一层更实的白纱, 不然"看着像没玻璃"
-  const edge = el.classList.contains('sidebar') || el.tagName === 'FOOTER';
   return {
-    target: lgSelFor(el), snapshot: 'body', engine: 'auto', resolution: lgRes,
-    refraction: 0.004 + g * 0.016,       // 玻璃强度 → 把背景掰弯的力度(压低了, 见下面 frost 的说明)
-    bevelDepth: 0.030 + g * 0.090,       // 斜面深度
+    target: elements.map(lgSelFor).join(', '),
+    snapshot: 'body', engine: 'auto', resolution: lgRes,
+    content: false,                      // Keep labels and controls in the live DOM.
+    refraction: 0.004 + g * 0.046,       // 玻璃强度 → 把背景掰弯的力度
+    bevelDepth: 0.030 + g * 0.120,       // 斜面深度
     bevelWidth: 0.120 + g * 0.100,       // 斜面宽度
-    // [本地补丁] 镜片自己出糊, 糊的是"库内那张已经糊好的常驻纹理"(app.js lgSync 里 setSnapshotBlur)。
-    // 原来 frost:0 + CSS backdrop-filter 那套: CSS 的采样是每次重新挂载就丢、异步补的 ——
-    // 切视图/回主页时卡片后面会先清晰、过一下子才糊(用户报的"一秒左右")。换成镜片采样常驻纹理,
-    // 纹理开机糊一次、只有换壁纸才重糊, 切视图时不动 ⇒ 第一帧就是最终观感。
-    // 折射压到 0.004~0.02: 糊过的纹理再被折射放大, 会扭成一条条彩带(库里记过这个坑), 轻一点就看不出来。
-    frost: 0,                            // 镜片不再自己糊: 糊由"库内那张按滑块值糊好的常驻纹理"出(见 lgSync)
+    frost: 0,                            // 镜片自己不再糊(模糊归 CSS backdrop-filter), 只折射
     // 一点点色散, 更像真玻璃。注意 offset 是屏幕 UV 比例(玻璃拉满时边缘约 5% 屏宽),
     // 所以系数要按 px 量级给: 0.05~0.11 会让每个通道错开 4~8px, 边缘糊成一条条彩虹。
     aberration: 0.010 + g * 0.022,
     specular: true,                      // 边缘镜面高光
     shadow: false,                       // 镜片多, 投影留给 CSS(库的投影层很吃性能)
-    tilt: false, reveal: 'fade',      // 交叉淡入: 卡片自带 CSS 玻璃一直亮着, 镜片画布渐显盖上去
+    // This bundled version resolves its reveal callback as soon as the renderer has a texture.
+    tilt: false, reveal: 'fade',
     tint: edge ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)',
   };
 }
-/* 滑块动了: 直接改镜片字段。库每帧都从 lens.options 读一次 → 下一帧就变, 不用重建 */
-/* [本地补丁] 玻璃定稿了才让窗口露面 -------------------------------------------
-   窗口是先在屏幕外起的(app.py: open_window / reveal_app_window), 由页面喊一声
-   POST /api/boot-ok 才挪进来。原来一建好镜片就喊 —— 那会儿壁纸还是 index.html 首帧垫的
-   那张, 液态镜片也才刚建立, 人被看见之后还会再看到玻璃"变一次"(用户的话: 界面出来了,
-   但玻璃过一会儿才糊/才变好看)。所以改成三件事都齐了才喊:
-     ① 镜片建好(body 有 liquid-on)  ② 首帧垫片 bgSeed 已撤  ③ 之后 450ms 背景没再换过
-   再多等两帧。最多重试到 3.2 秒, 到点就认输直接喊(服务端 open_window 里还有 4.5 秒兜底)。 */
-const ddBootT0 = (window.performance && performance.now) ? performance.now() : Date.now();
-let ddGlassAt = 0;
-function ddGlassSettled() {
-  ddGlassAt = (window.performance && performance.now) ? performance.now() : Date.now();
-}
-function ddNow() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
-function ddTryBootOk() {
-  if (window.__ddBootOk) return;
-  const lensOn = document.body.classList.contains('liquid-on');
-  const seeded = !!document.getElementById('bgSeed');
-  const settled = ddGlassAt > 0 && (ddNow() - ddGlassAt >= 450);
-  if (!(lensOn && !seeded && settled) && (ddNow() - ddBootT0) < 3200) {
-    setTimeout(ddTryBootOk, 120);
-    return;
-  }
-  window.__ddBootOk = 1;
-  requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
-    try { fetch('/api/boot-ok', { method: 'POST' }).catch(() => { }); } catch (e) { }
-    // 露面之后再把动画时长归零摘掉, 之后滑块/切页的过渡照旧(见 index.html 里的 dd-boot)
-    setTimeout(() => { try { document.documentElement.classList.remove('dd-boot'); } catch (e) { } }, 1200);
-  }, 140)));
-}
+let startupLayersReady = false;
+const lensReady = new WeakMap();
 
+async function showWhenReady(appearanceReady) {
+  let deadline;
+  const prepare = async () => {
+    await appearanceReady;
+    if (startupLayersReady) return;
+    startupLayersReady = true;
+    lgSync();
+    await Promise.all([...lgMap.values()].map(lens => lensReady.get(lens)));
+  };
+  const timeout = new Promise(resolve => { deadline = setTimeout(resolve, 3100); });
+  try {
+    await Promise.race([prepare(), timeout]);
+  } catch (err) {
+    console.warn('启动外观准备失败', err);
+  } finally {
+    clearTimeout(deadline);
+    if (!startupLayersReady) {
+      startupLayersReady = true;
+      setTimeout(lgSync, 0);
+    }
+    document.documentElement.classList.remove('dd-boot');
+    // Paint the prepared page before the desktop launcher brings the window on-screen.
+    let sent = false;
+    const reveal = () => {
+      if (sent) return;
+      sent = true;
+      clearTimeout(fallback);
+      fetch('/api/boot-ok', { method: 'POST' }).catch(() => { });
+    };
+    const fallback = setTimeout(reveal, 90);
+    requestAnimationFrame(() => requestAnimationFrame(reveal));
+  }
+}
 
 function lgLive(skipBlur) {
   const g = lgGlassStrength(), blur = lgBlurPx();
@@ -2683,7 +2666,7 @@ function lgLive(skipBlur) {
     o.bevelWidth = 0.120 + g * 0.100;
     o.aberration = 0.010 + g * 0.022;
     o.specular = true;
-    if (!skipBlur) o.frost = 0;          // 糊在那张常驻纹理上(见 lgSync 里的 setSnapshotBlur)
+    if (!skipBlur) o.frost = 0;          // 模糊由 CSS 出, 镜片只折射(见 lgOverlap 里的说明)
   }
 }
 /* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
@@ -2728,7 +2711,6 @@ function lgOverlap() {
   lgOverlapCount = blurred;
 }
 let lgOverlapCount = 0;
-let lgFirstCapDone = false;   // 启动补抓只做一次(切页面不算)
 /* [本地补丁] 侧栏那条选中底: 量出当前按钮的位置用 transform 滑过去(末段带一点回弹 = 非线性)。
    原来每个按钮自己带背景, 切换是一帧跳完, 完全没有"滑过去"的过程。 */
 function lgNavPill(instant) {
@@ -2765,39 +2747,51 @@ function lgOverlapSoon(ms) {
 }
 /* 同步镜片: 只加新的、只拆真没了的, 别的原地不动 —— 所以切页面是瞬时的, 看不到重载 */
 function lgSync() {
-  if (typeof window.liquidGL !== 'function') return false;
+  if (!startupLayersReady || typeof window.liquidGL !== 'function') return false;
   lgRes = lgWantRes();
-  const want = new Set(document.querySelectorAll(lgTargets()));
-  for (const el of [...lgMap.keys()]) {
-    const keep = el.isConnected && el.matches(LG_KEEP);
-    if (!want.has(el) && !keep) { try { lgMap.get(el).destroy(); } catch (e) { } lgMap.delete(el); }
+  for (const [el, lens] of lgMap) {
+    if (el.isConnected) continue;
+    lens.destroy();
+    lgMap.delete(el);
   }
-  // 模糊由 CSS backdrop-filter 出(见 style.css 里 body.liquid-on .glass 那条),
-  // 快照层不再糊 —— 镜片只负责折射。原来那套"糊在快照层"已停用。
-  // 库的首次抓取发生在布局稳定之前, 常常抓到一张尺寸不对的小图(实测 580x240, 正常应 1092x651 ——
-  // 小图上按 CSS px 糊会显得过糊)。所以启动时补抓一次; 这时候画布/元素都不动, 观感上什么也看不见。
-  if (!lgFirstCapDone) {
-    lgFirstCapDone = true;
-    setTimeout(() => { try { if (window.liquidGL && window.liquidGL.recapture) window.liquidGL.recapture(); } catch (e) { } }, 900);
+  const fresh = [...document.querySelectorAll(LG_TARGETS)]
+    .filter(el => !lgMap.has(el) && !lgCssFallback.has(el));
+  if (fresh.length) {
+    const chrome = fresh.filter(el => el.matches('.sidebar, footer.player'));
+    const cards = fresh.filter(el => !el.matches('.sidebar, footer.player'));
+    lgAdd(chrome, true);
+    lgAdd(cards, false);
+    document.body.classList.toggle('liquid-on', lgMap.size > 0);
+    lgOverlapSoon(0);
   }
-  for (const el of want) lgAdd(el);
-  document.body.classList.toggle('liquid-on', lgMap.size > 0);
-  lgLive(); lgOverlap();
-  lgSnapshotBlur();       // [本地补丁] 镜片的糊来自这张常驻纹理, 数值没变就是空转(切视图时不动它)
-  // [本地补丁] 镜片建好了, 但还要等玻璃定稿(见 ddTryBootOk)才让窗口从屏幕外挪回来
-  ddTryBootOk();
   return lgMap.size > 0;
 }
-function lgAdd(el) {
-  if (lgMap.has(el)) return;
+
+function lgAdd(elements, edge) {
+  if (!elements.length) return;
+  // A group shares one capability check. Resolve each new lens independently,
+  // including a callback that runs synchronously on an already-warm renderer.
+  const ready = new Map();
+  const signals = new Map();
+  for (const el of elements) {
+    ready.set(el, new Promise(resolve => signals.set(el, resolve)));
+  }
   try {
-    const r = window.liquidGL(lgOptsFor(el));
-    const lens = Array.isArray(r) ? r[0] : r;
-    if (lens && lens.options) {
-      el.classList.add('lensed');          // [本地补丁] 只有真挂上镜片的块才关掉内部二次糊
-      lgMap.set(el, lens); lgCreated++;
-      lens.options.frost = 0;            // 糊在那张常驻纹理上, 镜片只折射(见 lgSync 里的 setSnapshotBlur)
-      setTimeout(lgHealReveal, 500);     // 露出动画可能卡住(见 lgHealReveal), 建完兜一次
+    const opts = lgOptsFor(elements, edge);
+    opts.on = { init(lens) { signals.get(lens.el)?.(); signals.delete(lens.el); } };
+    const result = window.liquidGL(opts);
+    for (const lens of Array.isArray(result) ? result : [result]) {
+      if (!lens) continue;
+      const el = lens.el;
+      if (!lens.renderer) {
+        lens.destroy();
+        lgCssFallback.add(el);
+        continue;
+      }
+      lgMap.set(el, lens);
+      lensReady.set(lens, ready.get(el));
+      el.classList.add('lensed');
+      lgCreated++;
     }
   } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
 }
@@ -2811,81 +2805,20 @@ function lgEnsureRes() {
   if (old) lgSync();
   return true;
 }
-/* 换了背景(壁纸/图片/视频)之后必须重抓快照: 库把整页抓成一张纹理给镜片采样,
-   不重抓的话卡片里还是上一个背景(而且新壁纸常常是异步加载, 抓早了也白抓, 所以抓两次)。 */
-let lgCapTimers = [];
-function lgBgSig() {
-  try {
-    const el = document.querySelector('.bg-pic, .bg img, .bg video, #bgLayer, .bg');
-    if (!el) return '';
-    const cs = getComputedStyle(el);
-    return (cs.backgroundImage || '') + '|' + (el.currentSrc || el.src || '') + '|' + cs.backgroundSize;
-  } catch (e) { return ''; }
-}
-/* [本地补丁] 当前壁纸是不是"动的"(视频 / 网页 / 动态)。
-   动的壁纸不能走"常驻纹理"那条路: 库对视频会把每一帧都 CPU 糊一遍, 糊过的那帧是卡住的旧帧,
-   透过卡片看就是错位/失真, 而且每帧糊一遍也撑不住。所以动的壁纸回退到 CSS backdrop-filter
-   (它逐帧跟着视频走, 本来就不失真)。 */
-function lgWallLive() {
-  try {
-    // ① 首选程序解析壁纸时钉下的那个类(applyBackground 里挂) —— 它是事实, 不会飘
-    if (document.body.classList.contains('wall-live')) return true;
-    // ② 其次看库自己: 它扫到视频/动态节点, 就一定会每帧糊快照 —— 必须跟它保持一致
-    try {
-      const d = (window.liquidGL && window.liquidGL.__blurDebug) ? window.liquidGL.__blurDebug() : null;
-      if (d && ((+d.videoNodes || 0) > 0 || (+d.dynamicNodes || 0) > 0)) return true;
-    } catch (e) { }
-    // ③ 兜底: 现场查(启动早期元素还没建起来时只有这条能用)
-    const L = S.look || {};
-    if (L.bg_kind === 'image' && isVideoExt(L.bg_image || '')) return true;
-    const el = document.querySelector('.bg-pic');
-    if (!el) return false;
-    if (isVideoExt(el.getAttribute('data-src') || '')) return true;
-    return !!el.querySelector('video, iframe, .bg-web, [data-live="1"]');
-  } catch (e) { return false; }
-}
-/* [本地补丁] 把"糊"这件事交给库内那张快照纹理(镜片的 frost 采样它, 见 lgOptsFor)。
-   只在数值真的变了的时候调一次: 它内部会重抓整页 + 重糊一遍(CPU 糊, 慢机器上接近一秒) ——
-   那是开机和换壁纸该干的活, 绝不能切视图时干。数值没变就什么都不做(切视图时这一步是空转)。
-   动的壁纸(视频/网页)一律用 0 关掉, 并把 CSS 那条路让回来: 见 lgWallLive() 上面的说明。 */
-let lgSnapBlurDone = '';
-function lgSnapshotBlur() {
-  try {
-    const L = window.liquidGL;
-    if (!L) return;
-    const live = lgWallLive();
-    const px = live ? 0 : Math.round(lgFrostPx() * 10) / 10;   // 滑块那个 CSS px(库内部自己乘 scaleFactor)
-    const key = (live ? 'live' : 'still') + ':' + px;
-    if (key === lgSnapBlurDone) return;
-    lgSnapBlurDone = key;
-    // 静态壁纸: 挂了镜片的块关掉 CSS 糊(糊来自常驻纹理, 切视图零延迟)
-    // 动的壁纸: 必须留着 CSS 糊 —— 它逐帧跟着视频走, 换来的代价是切视图时那点延迟, 但不会失真
-    document.body.classList.toggle('snap-frost', !live && px > 0.2);
-    if (L.setSnapshotBlur) L.setSnapshotBlur(px);
-    if (L.setSnapshotBlurEnabled) L.setSnapshotBlurEnabled(px > 0.2);
-  } catch (e) { }
-}
-function lgRecaptureSoon(delays) {
-  lgCapTimers.forEach(clearTimeout); lgCapTimers = [];
-  let sig = '';
-  (delays || [260, 1100]).forEach(ms => lgCapTimers.push(setTimeout(() => {
-    // 第二次只在背景真的又变了的时候才抓: 固定抓两次会让卡片里闪两下("玻璃重新加载")
-    const now = lgBgSig();
-    if (ms > 300 && now === sig) return;
-    sig = now;
-    try {
-      lgHealReveal();
-      if (window.liquidGL && window.liquidGL.rescanVideos) window.liquidGL.rescanVideos();
-      if (window.liquidGL && window.liquidGL.recapture) window.liquidGL.recapture();
-    } catch (e) { }
-  }, ms)));
+let lgCapTimer = 0;
+function lgRecaptureSoon(delay = 120) {
+  clearTimeout(lgCapTimer);
+  lgCapTimer = setTimeout(() => {
+    try { if (!lgEnsureRes()) window.liquidGL?.recapture?.(); } catch (e) { }
+  }, delay);
 }
 /* [本地补丁] 露出动画的自愈。库把镜片元素和画布都设成 opacity 0, 靠 _reveal() 的
    requestAnimationFrame 动画拉起来 —— 窗口一旦被遮挡/最小化, 浏览器把 RAF 停掉, 动画就卡在
    半路, 而 renderer._revealAnimating 永远停在 true, 之后所有 _reveal() 直接 return。
    后果: 回到前台时玻璃整块不显示, 卡片还停在 opacity 0(整张卡看不见)。
-   所以窗口重新可见/获得焦点时、以及每次换背景后都兜一次: 先重放, 700ms 后仍没到位就直接赋。 */
+   窗口重新可见或获得焦点时先重放，700ms 后恢复绘制状态。 */
 function lgHealReveal() {
+  if (document.documentElement.classList.contains('dd-boot')) return;
   try {
     const L = window.liquidGL;
     if (!L || !L.healReveal) return;
@@ -2895,18 +2828,6 @@ function lgHealReveal() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) lgHealReveal(); });
 window.addEventListener('focus', lgHealReveal);
-function lgSyncSoon(ms, immediate) {
-  // [本地补丁] 默认**当场**先同步一次, 再安排延迟那次。
-  // 原来只安排 ms 毫秒后再同步 —— 这段时间里新画出来的卡片是"平玻璃"(只有 CSS 磨砂、没有
-  // 镜片折射), 切视图 / 第二次回主页时看着就是"过一下子才变好看"。现在就同步, 新内容的
-  // 第一帧就已经挂好镜片; 延迟那次保留, 兜住异步到货的内容。
-  // 传 immediate=false 则只安排不立即(给"冷却期内补挂"用)。
-  if (immediate !== false) {
-    try { lgEnsureRes(); lgSync(); lgLast = Date.now(); } catch (e) { }
-  }
-  clearTimeout(lgTimer);
-  lgTimer = setTimeout(() => { lgLast = Date.now(); lgEnsureRes(); lgSync(); }, ms == null ? 60 : ms);
-}
 function lgStop() {                      // 只在彻底关掉时用
   for (const lens of lgMap.values()) { try { lens.destroy(); } catch (e) { } }
   lgMap.clear(); lgOverlapCount = 0;
@@ -2917,7 +2838,7 @@ window.__lgDebug = () => {
   const lens = [...lgMap.values()].find(l => l && l.options);
   if (!lens) return null;
   const o = lens.options;
-  const sel = lgTargets();
+  const sel = LG_TARGETS;
   return [o.refraction, o.bevelDepth, o.frost, lgMap.size,
           document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes,
           lgCreated, lgOverlapCount, lgFrostPx()];
@@ -2932,23 +2853,6 @@ window.__lgFrost = sel => {
   return [lens.options.frost, lgFrostPx(), lgOverlapCount, lens.options.tint];
 };
 function lgWatch() {
-  if (typeof MutationObserver !== 'function') return;
-  const mo = new MutationObserver(muts => {
-    // 库自己往里插 canvas(镜片本体), 这种变动不算内容变动, 不然会无限同步
-    const onlyCanvas = muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeName === 'CANVAS'));
-    if (onlyCanvas) return;
-    // [本地补丁] 原来这里 `if (Date.now() - lgLast < 400) return;` 会把这次同步**丢掉** ——
-    // 快速切视图(内容在上一次同步后 400ms 内到货)时新卡片就一直保持"平玻璃", 得等下一次交互
-    // 才补上, 这正是"切回来还是过一下子才有模糊"。现在不丢: 当场同步一次(见 lgSyncSoon),
-    // 只把兜底那次往后排一点, 别和刚才那下打架。
-    const since = Date.now() - lgLast;
-    lgSyncSoon(since < 200 ? 200 : 60);
-  });
-  for (const sel of ['.main', '.sidebar', 'footer.player']) {
-    const el = document.querySelector(sel);
-    if (el) mo.observe(el, { childList: true, subtree: true });
-  }
-  // 滚动时压着的玻璃会换人(比如内容滑到播放条底下), 顺手把重叠那一档刷新
   const onScroll = () => lgOverlapSoon(120);
   window.addEventListener('scroll', onScroll, { passive: true });
   const main = document.querySelector('.main');
@@ -2998,7 +2902,7 @@ function vizColors() {
           st.getPropertyValue('--accent').trim() || '#8b5cf6'];
 }
 
-function applyLook(patch) {
+function applyLook(patch, save = true) {
   if (!S.look) S.look = {};
   Object.assign(S.look, patch || {});
   const l = S.look, st = document.documentElement.style;
@@ -3008,7 +2912,6 @@ function applyLook(patch) {
   // 模糊度: 就是高斯模糊, 越糊 → 虚化越重(颗粒感已经取消, 不再叠砂面噪点了)
   // 走 gamma 曲线: 低档变化细腻(0→30 只有 1→7px), 高档照样狠(100 → 33px)
   const fr = Math.max(0, Math.min(100, l.frost == null ? 60 : +l.frost)) / 100;
-  const frB = Math.pow(fr, 1.3);
   // [本地补丁] 和「壁纸模糊」同一个刻度: 同一个 0..40px。设置页那些不是镜片的小条
   // (.row/.we-item) 也吃这个变量, 于是卡片内外、镜片内外全是一个量纲。
   st.setProperty('--glass-blur', lgFrostPx().toFixed(1) + 'px');
@@ -3019,22 +2922,8 @@ function applyLook(patch) {
   st.setProperty('--frost-veil', '0.008');      // 按要求: 模糊不再改亮度(罩色不加厚)
   st.setProperty('--frost-glow', '0.98');       // 按要求: 模糊不再改高光(斜面高光不随模糊变淡)
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
-  // 存一份给下次的首帧用(见 index.html 里那段内联脚本): 外观要等 /api/config 回来才能算,
-  // 那之前浏览器只能用 CSS 里的默认值 —— 打开时就会看见模糊"慢半拍"才变成自己的档位。
-  try {
-    const keep = ['--accent', '--accent2', '--glass-alpha', '--glass-blur',
-      '--frost-sat', '--frost-veil', '--frost-glow', '--frost-grain'];
-    const vars = {};
-    for (const k of keep) { const v = st.getPropertyValue(k).trim(); if (v) vars[k] = v; }
-    localStorage.setItem('dd-look-vars', JSON.stringify(vars));
-  } catch (e) { }
   lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
   lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
-  lgSnapshotBlur();                            // [本地补丁] 模糊量变了: 重糊那张常驻纹理(切视图时不会走到这)
-  if (patch && ('bg_kind' in patch || 'bg_image' in patch || 'we_pick' in patch || 'we_mode' in patch || 'bg_fit' in patch)) {
-    lgSyncSoon(60);
-    lgRecaptureSoon();                        // 镜片里的背景也得跟着换, 不然还停在上一个壁纸
-  }
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);
@@ -3063,13 +2952,17 @@ function applyLook(patch) {
   document.querySelectorAll('#accentSwatches .swatch').forEach(s => s.classList.toggle('on', +s.dataset.h === ((+l.accent % 360) + 360) % 360));
   paintBgRows();
   applyBackground();
+  if (startupLayersReady && patch && ('bg_fit' in patch || 'bg_dim' in patch || 'bg_blur' in patch)) lgRecaptureSoon();
   try { localStorage.setItem('musicdl-look', JSON.stringify(l)); } catch (e) { }
-  clearTimeout(lookTimer);
-  lookTimer = setTimeout(() => { post('/api/config', { appearance: S.look }).catch(() => { }); }, 450);
+  if (save) {
+    lookRevision++;
+    clearTimeout(lookTimer);
+    lookTimer = setTimeout(() => { post('/api/config', { appearance: S.look }).catch(() => { }); }, 450);
+  }
 }
 function applyAppearance(a) {
   S.look = Object.assign({}, LOOK_DEFAULT, S.look || {}, a || {});
-  applyLook({});
+  applyLook({}, false);
 }
 
 /* ---------------- 背景 ---------------- */
@@ -3083,113 +2976,120 @@ function pickWallpaper() {
   if (S.look.we_mode === 'recent' && (weCache.items || []).length) return weCache.items[0];
   return weCache.current || all[0] || null;
 }
-/* [本地补丁] 背景刚上屏时玻璃可能先合成一帧"没糊上"的(backdrop-filter 用的背景还没就绪),
-   要等下一次重绘才正常 —— 用户看到的就是"打开后过一下子模糊才生效"。背景到位时把模糊量
-   轻轻拨动一下再拨回去, 逼浏览器按新背景重糊一次(0.3px, 肉眼看不出来)。 */
-function lgBackdropKick() {
-  const st = document.documentElement.style;
-  const cur = st.getPropertyValue('--glass-blur').trim();
-  if (!cur) return;
-  const n = parseFloat(cur);
-  if (!isFinite(n)) return;
-  st.setProperty('--glass-blur', (n + 0.3).toFixed(1) + 'px');
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    st.setProperty('--glass-blur', cur);
-    if (typeof lgLive === 'function') lgLive();
-  }));
+let backgroundReady = Promise.resolve();
+let backgroundSignature = '';
+
+function waitForMedia(el, event) {
+  return new Promise(resolve => {
+    el.addEventListener(event, () => resolve(true), { once: true });
+    el.addEventListener('error', () => resolve(false), { once: true });
+  });
 }
-function applyBackground(cached) {
-  ddGlassSettled();          // [本地补丁] 背景又换了一次, 定稿计时重来(见 ddTryBootOk)
+function applyBackground() {
   const l = S.look;
   const dim = Math.max(0, Math.min(90, +l.bg_dim || 0));
   const blur = Math.max(0, Math.min(40, +l.bg_blur || 0));
   document.documentElement.style.setProperty('--bg-dim', (dim / 100).toFixed(2));
   document.documentElement.style.setProperty('--bg-blur', blur + 'px');
   document.body.classList.toggle('bg-blur', blur > 0);
-  bgPic.className = 'bg-pic fit-' + (['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover');
+  const fit = ['cover', 'contain', 'tile'].includes(l.bg_fit) ? l.bg_fit : 'cover';
+  for (const mode of ['cover', 'contain', 'tile']) bgPic.classList.toggle('fit-' + mode, mode === fit);
   let src = '', video = false, key = '', webDir = '', live = true, how = '', stillSrc = '';
-  if (cached && cached.key) {
-    // 开机先用上次那张把画面撑起来(见 initLook): 那一刻 /api/wallpaper 还没回来,
-    // 背景画不上玻璃后面就是空的 —— 看着就像"模糊要过一下子才生效"。
-    key = cached.key; src = cached.src || ''; video = !!cached.video;
-    webDir = cached.webDir || ''; live = cached.live !== false;
-    how = cached.how || ''; stillSrc = cached.stillSrc || '';
-  } else if (l.bg_kind === 'image' && l.bg_image) { key = l.bg_image; video = isVideoExt(key); src = mediaUrl(key); how = '自己的文件'; }
-  else if (l.bg_kind === 'wallpaper') {
+  if (l.bg_kind === 'image' && l.bg_image) {
+    key = l.bg_image;
+    video = isVideoExt(key);
+    src = mediaUrl(key);
+    how = '自己的文件';
+  } else if (l.bg_kind === 'wallpaper') {
     const w = pickWallpaper();
-    if (w) {
+    if (!weCache && lastBackground && lastBackground.kind !== 'image' &&
+        lastBackground.mode === l.we_mode && (l.we_mode !== 'pick' || lastBackground.key === l.we_pick)) {
+      ({ key, src, video, webDir, live, how, stillSrc } = lastBackground);
+    } else if (w) {
       key = w.path;
       how = w.how || '';
       live = w.live !== false;
       video = w.kind === 'video';
-      if (w.kind === 'web') { webDir = w.dir || ''; if (w.still) stillSrc = mediaUrl(w.still); }
-      else { src = mediaUrl(key); if (w.still) stillSrc = mediaUrl(w.still); }   // 视频壁纸也垫预览图
+      if (w.kind === 'web') webDir = w.dir || '';
+      else src = mediaUrl(key);
+      if (w.still) stillSrc = mediaUrl(w.still);
     }
   }
   document.body.classList.toggle('has-bg', !!key);
-  const seedEl = document.getElementById('bgSeed');   // 首帧垫的那张(见 index.html 内联脚本)
-  if (seedEl) seedEl.remove();
-  // 这次真正画的是哪张, 存一份给下次开机用。守卫提前返回时也要更新, 免得留下过期描述
-  // (比如视频壁纸刚补上 still 的那一版)。
+  const signature = JSON.stringify([key, src, video, webDir, stillSrc]);
+  bgPic.classList.toggle('drift', !!key && !live && !video && !webDir);
+  if (signature === backgroundSignature) return;
+  backgroundSignature = signature;
+  bgPic.replaceChildren();
+  backgroundReady = Promise.resolve();
+  if (!key && startupLayersReady) lgRecaptureSoon();
   try {
-    if (key) localStorage.setItem('dd-bg-last', JSON.stringify({ key, src, video, webDir, live, how, stillSrc, fit: l.bg_fit }));
-  } catch (e) { }
-  if (bgPic.dataset.key === key) return;      // 同一个文件别反复重建 (视频会从头开始)
-  bgPic.dataset.key = key;
-  bgPic.innerHTML = '';
-  bgPic.classList.remove('drift');
-  if (!key) return;
-  if (webDir) {
-    // [本地补丁] 先垫一张静帧: 液态玻璃的快照抓不到 iframe 的像素, 没有它玻璃里是空的
-    // (和图片壁纸一比就看得出"模糊不一样")。iframe 盖在上面, 肉眼还是看得到会动的网页。
-    if (stillSrc) {
-      const st = document.createElement('img');
-      st.className = 'bg-still'; st.alt = ''; st.src = stillSrc;
-      bgPic.appendChild(st);
+    if (key) {
+      localStorage.setItem('dd-bg-last', JSON.stringify({
+        key, src, video, webDir, live, how, stillSrc, kind: l.bg_kind, mode: l.we_mode,
+      }));
+    } else if (l.bg_kind !== 'wallpaper' || weCache) {
+      localStorage.removeItem('dd-bg-last');
     }
-    // 网页壁纸: 整页搬进来 —— 它自己会动
+  } catch (e) { }
+  if (!key) return;
+  let previewReady = Promise.resolve(false);
+  if (stillSrc && (webDir || video)) {
+    const preview = document.createElement('img');
+    preview.className = 'bg-still';
+    preview.alt = '';
+    preview.src = stillSrc;
+    previewReady = preview.decode().then(() => true, () => false);
+    bgPic.appendChild(preview);
+  }
+  if (webDir) {
     const fr = document.createElement('iframe');
-    fr.src = wewebUrl(webDir);
+    fr.style.visibility = 'hidden';
     fr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
     fr.allow = 'autoplay; fullscreen';
-    fr.addEventListener('load', () => lgBackdropKick(), { once: true });
+    const frameReady = waitForMedia(fr, 'load').then(loaded => {
+      if (loaded && fr.isConnected) {
+        fr.style.visibility = '';
+        if (startupLayersReady) lgRecaptureSoon(0);
+      }
+      return loaded;
+    });
+    fr.src = wewebUrl(webDir);
     bgPic.appendChild(fr);
+    backgroundReady = Promise.race([
+      previewReady.then(loaded => loaded || frameReady),
+      frameReady.then(loaded => loaded || previewReady),
+    ]);
   } else if (video) {
-    // [本地补丁] 视频解码出第一帧之前元素是空的, 玻璃后面就没东西 —— 同目录的预览图
-    // 先垫在下面并当 poster, 背景从第一帧起就有画面(否则看着像"模糊过一下子才生效")。
-    if (stillSrc) {
-      const st = document.createElement('img');
-      st.className = 'bg-still'; st.alt = ''; st.src = stillSrc;
-      bgPic.appendChild(st);
-    }
     const v = document.createElement('video');
-  // [本地补丁] 视频壁纸是挂上之后才创建的, 库只在初始化扫过 <video>; 开播后重扫一次,
-  // 库才会每帧把视频帧合成进快照 —— 卡片里的画面才会跟着动。
-  v.addEventListener('playing', () => { lgSnapshotBlur(); lgRecaptureSoon(); });
-  v.addEventListener('loadeddata', () => { lgSnapshotBlur(); lgRecaptureSoon(); });
-    v.src = src; v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
+    v.muted = true;
+    v.loop = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    const frameReady = waitForMedia(v, 'loadeddata');
+    frameReady.then(loaded => {
+      if (loaded && v.isConnected && startupLayersReady) lgRecaptureSoon(0);
+    });
     if (stillSrc) v.poster = stillSrc;
-    v.addEventListener('loadeddata', () => lgBackdropKick(), { once: true });
+    v.src = src;
     bgPic.appendChild(v);
-    const pr = v.play();
-    if (pr && pr.catch) pr.catch(() => { });
+    v.play().catch(() => { });
+    backgroundReady = Promise.race([
+      previewReady.then(loaded => loaded || frameReady),
+      frameReady.then(loaded => loaded || previewReady),
+    ]);
   } else {
     const im = document.createElement('img');
     im.alt = '';
-    im.onerror = () => toast('背景读不出来：' + key);
-    im.addEventListener('load', () => lgBackdropKick(), { once: true });
     im.src = src;
     bgPic.appendChild(im);
-    // 静态预览图(纯场景壁纸)不会动, 给它一点缓慢推移, 免得看着像张死图
-    bgPic.classList.toggle('drift', !live);
+    backgroundReady = im.decode().catch(() => {
+      if (im.isConnected) toast('背景读不出来：' + key);
+    });
   }
-  // [本地补丁] 把"这片壁纸是动的还是静的"钉在 body 上, 别现场查 DOM。
-  // 为什么: 视频元素是挂上之后才创建的, 库自己的扫描也只在初始化跑一次 —— 现场查会飘
-  // (实测同一个视频壁纸, 一次判成 videoNodes:1, 一次判成 0, 于是糊的来源在两条路之间乱跳,
-  //  跳到"静态"那条就会对视频逐帧 CPU 糊 = 失真)。这里 video/webDir/live 是解析出来的事实。
-  const wallLive = !!(video || webDir || live);
-  document.body.classList.toggle('wall-live', wallLive);
-  lgSnapshotBlur();                 // 动的: 关掉快照糊 + 让 .lensed 用回 CSS 糊(见 lgWallLive 上面)
+  backgroundReady.then(() => {
+    if (startupLayersReady && backgroundSignature === signature) lgRecaptureSoon(0);
+  });
   const tag = $('#weState');
   if (tag && key && l.bg_kind === 'wallpaper' && !live) {
     tag.title = '这张是纯场景壁纸，Wallpaper Engine 里才真会动；这里用它的预览图 + 缓慢推移';
@@ -3210,7 +3110,7 @@ async function loadWe(force) {
   catch (err) { weCache = { ok: false, error: err.message }; }
   paintWe();
   // 列表刚回来, 重新解析一次; 解析出来还是同一张就别重建(视频会从头开始、闪一下),
-  // 交给 applyBackground 里的 dataset.key 守卫判断。
+  // 交给 applyBackground 比较实际素材地址。
   if (S.look.bg_kind === 'wallpaper') applyBackground();
   return weCache;
 }
@@ -3410,23 +3310,30 @@ async function loadChangelog() {
 const aboutNav = document.querySelector('[data-view=about]');
 if (aboutNav) aboutNav.addEventListener('click', () => { loadChangelog(); checkUpdate(false); });
 
-/* 启动: 先用本地缓存画外观(免闪), 再跟 config.json 对齐 */
-(function initLook() {
-  try { S.look = Object.assign({}, LOOK_DEFAULT, JSON.parse(localStorage.getItem('musicdl-look') || '{}')); } catch (e) { }
-  applyLook({});
-  // 先用上一张背景把画面撑起来 —— 不等 /api/wallpaper(那边回来只要 key 一样就不会重建)
+let lastBackground = null;
+async function prepareAppearance() {
   try {
-    const d = JSON.parse(localStorage.getItem('dd-bg-last') || 'null');
-    if (d && d.key) applyBackground(d);
-  } catch (e) { }
-  loadWe();
-  loadChangelog();
-  setTimeout(async () => {
-    if (S.cfg && S.cfg.update_check === false) return;
-    const r = await checkUpdate(false);
-    if (r && r.has_update) {
-      toast(`有新版本 v${r.latest}，到「关于」页看更新说明`);
-      setStatus(`有新版本 v${r.latest}`, 'warn');
+    const cached = JSON.parse(localStorage.getItem('musicdl-look') || '{}');
+    S.look = { ...LOOK_DEFAULT, ...cached };
+    const saved = JSON.parse(localStorage.getItem('dd-bg-last') || 'null');
+    if (saved && saved.key && (saved.src || saved.webDir)) {
+      // Older builds did not record the wallpaper mode in the background cache.
+      lastBackground = { kind: cached?.bg_kind, mode: cached?.we_mode, ...saved };
     }
-  }, 4000);
-})();
+  } catch (e) { }
+  applyLook({}, false);
+  await loadConfig();
+  if (S.look.bg_kind === 'wallpaper') await loadWe();
+  await backgroundReady;
+}
+
+init().catch(err => console.error('启动失败', err));
+loadChangelog();
+setTimeout(async () => {
+  if (S.cfg && S.cfg.update_check === false) return;
+  const r = await checkUpdate(false);
+  if (r && r.has_update) {
+    toast(`有新版本 v${r.latest}，到「关于」页看更新说明`);
+    setStatus(`有新版本 v${r.latest}`, 'warn');
+  }
+}, 4000);

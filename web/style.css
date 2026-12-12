@@ -171,32 +171,12 @@ body.liquid-on .glass,
 body.liquid-on .topic {
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  /* [本地补丁] 让这两类"卡片"常驻一块自己的合成层, 提前备好 backdrop 的采样面。
-     切视图时整棵界面是 display:none → 重新挂载的(见 app.js showView): 重挂上来之后,
-     backdrop-filter 的采样是异步补的 —— 卡片已经在画面上了, 但它后面那层糊要过一下子才出现
-     (慢机器上约一秒: 卡片在、透过卡片看到的背景先是清晰的, 然后才糊)。
-     只给这两类卡片加(几到几十个, 每个一两百像素见方); 不给 .row 加 —— 列表可能上百行,
-     那会吃爆显存。 */
-  will-change: backdrop-filter;
-}
-/* [本地补丁] 挂了镜片的块, CSS 的 backdrop-filter 关掉 —— 它的糊由镜片采样"库内那张糊好的
-   常驻纹理"出(见 app.js lgOptsFor 的 frost / lgSync 里的 setSnapshotBlur)。
-   为什么非要换来源: CSS backdrop-filter 是**每次重新挂载都要异步重新采样**的, 重采样没落地之前
-   卡片后面就是清晰的 —— 用户看到的就是"卡片在、透过它看到的背景先是清晰的, 过一下子(约一秒)才糊"。
-   库那张纹理是**开机糊一次、换壁纸才重糊**, 切视图只换镜片、纹理不动 ⇒ 不会有清晰期。
-   没挂镜片的玻璃(侧栏/播放条/歌词面板/右键菜单)照旧走 CSS。
-   只在 snap-frost 这个身体类下生效 —— 它是"静态壁纸"的意思(app.js lgSnapshotBlur 里按壁纸类型挂):
-   视频/网页这类**动的壁纸**不能走近那常驻纹理那条路(每帧 CPU 糊会失真), 那时这个类不挂,
-   .lensed 保留 CSS 糊, 逐帧跟着视频走。 */
-body.liquid-on.snap-frost .lensed {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 /* 几块不当镜片的玻璃(歌词面板 / 队列抽屉 / 右键菜单)盖在别的玻璃上面,
    恢复 CSS 玻璃并让模糊重一档 —— 这就是"两片重叠时上面那片自动更糊"的 CSS 侧。 */
-body.liquid-on #lyricsPane.glass,
-body.liquid-on #qDrawer.glass,
-body.liquid-on #ctxMenu {
+#lyricsPane.glass,
+#qDrawer.glass,
+#ctxMenu {
   background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .03)), rgba(255, 255, 255, calc(var(--glass-alpha) * .3)));
   backdrop-filter: blur(calc(var(--glass-blur) + var(--over-blur))) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(calc(var(--glass-blur) + var(--over-blur))) saturate(var(--frost-sat)) !important;
@@ -207,18 +187,15 @@ body.liquid-on #qDrawer.glass::before { opacity: var(--frost-glow); }
 
 /* 主内容区的卡片/行也交给镜片(它们的底色照旧挡住折射, 得让出背景;
    .topic 自带的那团彩色 ::before 保留 —— 主题频道的颜色识别就靠它) */
-body.liquid-on .topic {
-  background: transparent;                 /* 卡片自带彩色 ::before, 再压一层白会脏 */
-}
 /* 歌单/搜索结果的每一行: 原本只有 backdrop-filter 没有底子, 糊了也看不出来 ——
    这里按 .glass 的配方给它一层白 + 上沿高光。同样要 !important(库内联了 background: transparent)。 */
 /* 歌单/搜索的每一行: 没有镜片, 模糊照旧由 CSS 出 */
-body.liquid-on .row {
+.list > .row {
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
 }
-body.liquid-on .pl-item,
-body.liquid-on .pl-top {
+.pl-item,
+.pl-top {
   background: linear-gradient(150deg, rgba(255, 255, 255, calc(var(--glass-alpha) + var(--frost-veil) + .02)), rgba(255, 255, 255, calc(var(--glass-alpha) * .28))) !important;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10), inset 0 -1px 0 rgba(255, 255, 255, .04);
 }
@@ -238,8 +215,9 @@ body.liquid-on .pl-top * {
 /* 库是内联写在元素上的 pointer-events, 只有 !important 压得住 */
 body.liquid-on .glass,
 body.liquid-on .topic,
-body.liquid-on .pl-item,
-body.liquid-on .pl-top {
+.pl-item,
+.pl-top,
+.plcard.lensed {
   pointer-events: auto !important;
 }
 
@@ -303,14 +281,10 @@ body.liquid-on .pl-top {
 /* ---------------- 视图 + 动画 ---------------- */
 .view { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 12px; padding-right: 4px; }
 .view > * { flex: 0 0 auto; }   /* 关键: 否则列布局会把内容压扁并裁掉 */
-.view.enter > * { animation: riseIn .58s var(--ease) both; animation-delay: calc(var(--i, 0) * 42ms); }
-/* [本地补丁] 列表容器自己不参与入场动画 —— 祖先只要带 transform/filter 就会新建 backdrop root,
-   里面每一行的 backdrop-filter 就渲染不出来(计算值还在, 画面没有), 也就是
-   "为你推荐的歌曲列表没有模糊"。行自己的 rowIn 已经够了, 列表整块不用再上浮。 */
-.view.enter > .list { animation: none !important; }
+/* The grid and list host glass surfaces. Animate only text headings on navigation. */
+.view.enter > .block-title { animation: riseIn .4s var(--ease) backwards; }
+.view.enter[data-dir=up] > .block-title { animation-name: riseInUp; }
 #tasteList, #results, #plSongs { transform: none !important; will-change: auto !important; }
-.view.enter[data-dir=up] > * { animation-name: riseInUp; }
-.view.enter[data-dir=down] > * { animation-name: riseIn; }
 /* 注意: 这里绝对不能动 filter —— 祖先一旦有 filter 就会新建 backdrop root,
    里面的 .topic/.row 的 backdrop-filter 会失效(模糊在计算值里还在, 渲染不出来)。
    上浮 + 淡入就够了。 */
@@ -486,11 +460,6 @@ body.no-motion .rows-in > * { animation: none !important; }
 .hero.fold .hero-txt b { font-size: 15px; }
 .hero.fold.open { padding: 16px 20px; }
 .hero.fold.open .hero-txt b { font-size: 19px; }
-/* [本地补丁] 这里原来用 both —— 放完动画列表容器会一直带着 transform, 而祖先带 transform
-   就会新建 backdrop root, 里面每一行的 backdrop-filter 就算得出来也渲染不出来
-   (就是"为你推荐的歌曲列表没有模糊")。改成只有透明度淡入, 且放完不留状态。 */
-#tasteList { animation: fadeInOnly .36s var(--ease) backwards; }
-@keyframes fadeInOnly { from { opacity: 0; } to { opacity: 1; } }
 .topic .tq { position: relative; font-size: 11px; color: #b9a7ff; margin-top: 5px; opacity: .85; }
 
 /* ---------------- 关于 ---------------- */
@@ -546,7 +515,8 @@ input[type=range]:hover::-webkit-slider-thumb { transform: scale(1.25); }
 /* ---------------- 歌词侧栏 ---------------- */
 .lyrics { width: 268px; border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden; }
 /* [本地补丁] 原来只靠创建时那一次 slideIn —— 关掉是瞬切(没有弹出动画)。改成按需播进出。 */
-.lyrics.pane-in { animation: slideIn .44s cubic-bezier(.22, 1, .3, 1) both; }
+.lyrics.pane-in > .lyrics-head,
+.lyrics.pane-in > .lyrics-body { animation: slideIn .44s cubic-bezier(.22, 1, .3, 1) both; }
 .lyrics.pane-out { animation: slideOut .3s cubic-bezier(.4, 0, .65, .5) both; }
 @keyframes slideOut { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(24px) scale(.97); } }
 @keyframes slideIn { from { opacity: 0; transform: translateX(26px) scale(.96); } to { opacity: 1; transform: none; } }
@@ -565,8 +535,8 @@ input[type=range]:hover::-webkit-slider-thumb { transform: scale(1.25); }
 .fs {
   position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column;
   background: radial-gradient(120% 100% at 20% 10%, #1b1740 0%, #0a0a14 55%, #05060a 100%);
-  animation: fsIn .5s var(--ease) both;
 }
+.fs:not(.closing) > .fs-stage { animation: fsIn .5s var(--ease) both; }
 @keyframes fsIn { from { opacity: 0; transform: scale(.96); filter: blur(14px); } to { opacity: 1; transform: none; filter: none; } }
 .fs.closing { animation: fsOut .32s var(--ease-soft) both; }
 @keyframes fsOut { from { opacity: 1; } to { opacity: 0; transform: scale(1.03); filter: blur(10px); } }
@@ -760,8 +730,10 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
   position: relative; border: 0; padding: 0; cursor: pointer; text-align: left;
   border-radius: 16px; overflow: hidden; background: rgba(255, 255, 255, .05);
   transition: transform .42s var(--spring), box-shadow .3s var(--ease);
-  animation: riseIn .5s var(--ease) both; animation-delay: calc(var(--i, 0) * 45ms);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
 }
+.plcard .pc-name { animation: riseIn .25s var(--ease) backwards; }
 .plcard:hover { transform: translateY(-6px) scale(1.02); box-shadow: 0 18px 40px rgba(0, 0, 0, .42); }
 .plcard .pc-art {
   position: relative; width: 100%; aspect-ratio: 1 / 1; background-size: cover; background-position: center;
@@ -811,10 +783,8 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
 .qdrawer {
   position: fixed; top: 0; right: 0; bottom: 92px; width: 380px; z-index: 60;
   display: flex; flex-direction: column; padding: 14px; border-radius: 18px 0 0 18px;
-  transform: translateX(104%); transition: transform .46s var(--spring-soft);
 }
-.qdrawer.open { transform: none; }
-.qdrawer.hidden { display: flex; pointer-events: none; }
+.qdrawer.open > .qd-head { animation: slideIn .24s var(--ease) backwards; }
 .qd-head { display: flex; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid rgba(255, 255, 255, .1); }
 .qd-head .muted { font-size: 12px; margin-right: auto; }
 .qd-acts { display: flex; gap: 6px; }
@@ -842,8 +812,8 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
   position: fixed; z-index: 90; min-width: 176px; padding: 6px; border-radius: 12px;
   background: rgba(24, 22, 38, .92); border: 1px solid rgba(255, 255, 255, .12);
   backdrop-filter: blur(18px) saturate(150%); box-shadow: 0 18px 44px rgba(0, 0, 0, .5);
-  animation: ctxIn .16s var(--ease) both;
 }
+.ctxmenu > button { animation: ctxIn .16s var(--ease) backwards; }
 @keyframes ctxIn { from { opacity: 0; transform: scale(.95) translateY(-4px); } to { opacity: 1; transform: none; } }
 .ctxmenu button {
   display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 11px; border: 0; border-radius: 8px;
@@ -862,7 +832,7 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
 .ctxmenu .sub > button::after { content: '▸'; margin-left: auto; opacity: .6; }
 
 /* 通用输入弹窗 */
-.modal { position: fixed; inset: 0; z-index: 95; display: grid; place-items: center; background: rgba(8, 6, 16, .55); backdrop-filter: blur(6px); animation: fadeIn .2s var(--ease) both; }
+.modal { position: fixed; inset: 0; z-index: 95; display: grid; place-items: center; background: rgba(8, 6, 16, .55); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .modal-box { width: min(420px, 92vw); padding: 20px; border-radius: 18px; }
 .modal-title { font-size: 15px; font-weight: 600; margin-bottom: 12px; color: #fff; }
 .modal-box input { width: 100%; padding: 11px 13px; border-radius: 11px; border: 1px solid rgba(255, 255, 255, .16); background: rgba(255, 255, 255, .07); color: #fff; font-size: 14px; outline: none; }
@@ -987,10 +957,10 @@ body.has-bg .grain { opacity: .32; }
 .we-item .kk { font-size: 10.5px; color: var(--ink-mute); }
 /* [本地补丁] 设置页里这些小条/输入框不是镜片目标, 但同样该跟着磨砂度糊 —— 用的是同一个
    变量(--glass-blur)、同一个 px 刻度, 而那个刻度就是「壁纸模糊」那一档。 */
-body.liquid-on .we-item,
-body.liquid-on .filter-input,
-body.liquid-on .num,
-body.liquid-on select {
+.we-item,
+.filter-input,
+.num,
+select {
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat));
 }
@@ -998,37 +968,31 @@ body.liquid-on select {
    按同一个刻度糊过了。小条再叠一层 backdrop-filter, 它边界上就会出现一条硬分界线 —— 块里条纹
    被糊没、块外还看得见, 横穿整张卡片。层次改用原本就有的底色/描边表达(它们自带
    rgba(255,255,255,.07) 的膜和描边), 观感才连成一片。 */
-/* [本地补丁] 入场动画不许挂在任何"带 backdrop-filter 的元素"身上 —— 卡片/行**内部的那些小层也算**。
-   只要元素自己有 backdrop-filter(比如 .ri 那一类 blur(2px) 的小层), 给它加 opacity/transform 动画
-   就会让它变成 backdrop root, 它背后那层模糊在动画期间取不到: 表现就是"卡片已经在, 透过卡片看到的
-   背景先是清晰的, 过一下子才糊"。列表行的入场是 --i×22ms 错峰 + 1200ms 才摘 rows-in, 最长的行要走
-   将近一秒 —— 用户说的"一秒左右"就是这么来的(设置页元素少, 所以他只在切列表/回主页时看得到)。
-   现在: 玻璃卡片、列表行、以及它们内部一律瞬现; 不带玻璃的直系内容(h1/工具条)照旧上浮, 切换不至于死板。 */
-.rows-in > *,
-.rows-in > * *,
+/* [本地补丁] 入场动画不能加在**带 backdrop-filter 的元素自己身上**。
+   元素带 opacity/transform 动画时, Chromium 会把它放进独立的 backdrop root 里单独合成, 它背后
+   那层模糊在这段时间里取不到东西 —— 表现就是"卡片先出来, 卡片后面的背景过一下子才变糊"
+   (探针实测: 切一次视图同时有 188 个动画在跑, 其中就有这些卡片的 riseIn 错峰入场)。
+   注意"计算样式"看不出来: backdrop-filter 的计算值从第一帧就是 blur(20.6px), 差的是渲染。
+   所以: 玻璃卡片/列表行自己瞬现(它们本来就是画面主体, 不需要"飘进来"), 入场只留给里面的内容。 */
 .view.enter > .glass,
-.view.enter > .glass *,
 .view.enter > .card,
-.view.enter > .card *,
 .view.enter > [class*="glass"],
-.view.enter > [class*="glass"] * {
+.view.enter > .hero,
+.topic,
+.list > .row,
+.rows-in > *,
+.rows-in > .row,
+.rows-in > .glass {
   animation: none !important;
-  transition: none !important;
 }
-/* 视图里不带玻璃的直系内容: 保留错峰上浮(它们没有 backdrop-filter, 动它们不影响任何背景模糊) */
-.view.enter > h1,
-.view.enter > h2,
-.view.enter > .page-head,
-.view.enter > .toolbar,
-.view.enter > .seg {
+/* 里面那层还能错峰上浮: 它没有 backdrop-filter, 动它不影响卡片的背景模糊 */
+.view.enter > .glass > h3,
+.rows-in > .row > * {
   animation: riseIn .5s var(--ease) backwards;
   animation-delay: calc(var(--i, 0) * 26ms);
 }
-body.no-motion .view.enter > h1,
-body.no-motion .view.enter > h2,
-body.no-motion .view.enter > .page-head,
-body.no-motion .view.enter > .toolbar,
-body.no-motion .view.enter > .seg {
+body.no-motion .view.enter > .glass > h3,
+body.no-motion .rows-in > .row > * {
   animation: none !important;
 }
 /* [本地补丁] 去掉镜片自己的"渐显"。
@@ -1048,13 +1012,13 @@ body.liquid-on [class*="liquid" i]:not(#cvMain):not(#cvFs) {
   transition: none !important;
   animation: none !important;
 }
-body.liquid-on .glass .row,
-body.liquid-on .glass .we-item,
-body.liquid-on .glass .filter-input,
-body.liquid-on .glass .num,
-body.liquid-on .glass input,
-body.liquid-on .glass select,
-body.liquid-on .glass textarea {
+.glass .row,
+.glass .we-item,
+.glass .filter-input,
+.glass .num,
+.glass input,
+.glass select,
+.glass textarea {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
