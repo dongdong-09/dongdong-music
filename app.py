@@ -2015,7 +2015,13 @@ def _tail_resolve(job, name, entries):
         with ThreadPoolExecutor(max_workers=TAIL_WORKERS) as pool:
             for i, _ in enumerate(pool.map(lambda s: nc_resolve(s, allow_slow=True), todo), 1):
                 with ST.lock:
-                    ST.wanted.discard(todo[i - 1])
+                    # ST.wanted 是 list(555 行), 这里原来写成 set 的 .discard —— 每次后台补齐都会
+                    # 抛 'list' object has no attribute 'discard', 整段 tail resolve 直接进 except,
+                    # 后半段(进度回写/收尾)全被跳过。改成 list 的 remove。
+                    try:
+                        ST.wanted.remove(todo[i - 1])
+                    except ValueError:
+                        pass
                 if i % 4 and i != len(todo):
                     continue
                 with ST.lock:
