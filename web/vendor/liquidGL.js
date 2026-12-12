@@ -9093,6 +9093,19 @@ fn fs() -> @location(0) vec4<f32> {
   // [本地补丁] 视频壁纸是开了之后才创建的, 库只在初始化扫过一次 <video>, 所以卡片里的
   // 画面是冻住的。这里重扫一遍; 库自己每帧会把 _videoNodes 的视频帧合成进快照。
   window.liquidGL.rescanVideos = function () {
+    // Switching wallpapers can leave a decoded frame and its callbacks in the
+    // shared caches even when the old video has already left the document.
+    for (const [video, state] of videoFrames) {
+      if (video.isConnected) continue;
+      state.stopped = true;
+      video.cancelVideoFrameCallback?.(state.callbackId);
+      videoFrames.delete(video);
+    }
+    for (const [video, image] of videoImages) {
+      if (video.isConnected) continue;
+      image.heldSource?.close();
+      videoImages.delete(video);
+    }
     let n = 0;
     for (const renderer of renderers) {
       try {

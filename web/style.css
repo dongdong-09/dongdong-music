@@ -36,6 +36,7 @@
 
   /* 非线性缓动 */
   --ease: cubic-bezier(.16, 1, .3, 1);
+  --arrive: cubic-bezier(.2, .78, .24, 1);
   --ease-soft: cubic-bezier(.4, 0, .2, 1);
   --spring: cubic-bezier(.22, 1.4, .36, 1);
   --spring-soft: cubic-bezier(.34, 1.56, .64, 1);
@@ -244,7 +245,7 @@ body.liquid-on .topic,
   position: absolute; left: 0; right: 0; top: 0; height: 44px; border-radius: 12px; z-index: 0;
   background: linear-gradient(100deg, rgba(139, 92, 246, .32), rgba(236, 72, 153, .18));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 8px 22px rgba(139, 92, 246, .22);
-  transition: transform .46s cubic-bezier(.46, .03, .2, 1.05), height .34s var(--ease), opacity .3s var(--ease);
+  transition: transform .29s var(--arrive), height .24s var(--arrive), opacity .16s var(--ease);
   pointer-events: none; opacity: 0;
 }
 .nav-pill.on { opacity: 1; }
@@ -281,19 +282,28 @@ body.liquid-on .topic,
 /* ---------------- 视图 + 动画 ---------------- */
 .view { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 12px; padding-right: 4px; }
 .view > * { flex: 0 0 auto; }   /* 关键: 否则列布局会把内容压扁并裁掉 */
-/* The grid and list host glass surfaces. Animate only text headings on navigation. */
-.view.enter > .block-title { animation: riseIn .4s var(--ease) backwards; }
-.view.enter[data-dir=up] > .block-title { animation-name: riseInUp; }
 #tasteList, #results, #plSongs { transform: none !important; will-change: auto !important; }
-/* 注意: 这里绝对不能动 filter —— 祖先一旦有 filter 就会新建 backdrop root,
-   里面的 .topic/.row 的 backdrop-filter 会失效(模糊在计算值里还在, 渲染不出来)。
-   上浮 + 淡入就够了。 */
-@keyframes riseIn { from { opacity: 0; transform: translate3d(0, 26px, 0) scale(.975); } to { opacity: 1; transform: none; } }
-@keyframes riseInUp { from { opacity: 0; transform: translate3d(0, -24px, 0) scale(.975); } to { opacity: 1; transform: none; } }
+/* 固定玻璃和列表容器，只移动内部文字。切换方向由导航顺序决定。 */
+.view[data-dir=up] { --entry-y: -8px; }
+@keyframes riseIn {
+  from { opacity: .35; transform: translate3d(0, var(--entry-y, 8px), 0); }
+  to { opacity: 1; transform: none; }
+}
+.view .block-title, .view .about-hero h2, .view .hero-txt,
+.view .pl-one-name, .view .filters, .view #srcChips, #taskSummary, #libInfo,
+.cards > :nth-child(-n+10) > .tile-copy, .cards > .card > h3,
+.rows-in > .row:nth-child(-n+10) > .col-main,
+.rows-in > .qrow:nth-child(-n+10) > .qmain {
+  animation: riseIn .25s var(--arrive) backwards;
+  animation-delay: min(60ms, calc(var(--i, 0) * 10ms));
+}
+.modal-box > .modal-title, .modal-box > .modal-acts {
+  animation: riseIn .19s var(--arrive) backwards;
+}
 .view::-webkit-scrollbar, .list::-webkit-scrollbar, .lyrics-body::-webkit-scrollbar { width: 9px; }
 .view::-webkit-scrollbar-thumb, .list::-webkit-scrollbar-thumb, .lyrics-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); border-radius: 9px; }
 .view::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .26); }
-.empty { color: var(--ink-mute); text-align: center; padding: 46px 20px; animation: riseIn .5s var(--ease) both; }
+.empty { color: var(--ink-mute); text-align: center; padding: 46px 20px; animation: riseIn .24s var(--arrive) backwards; }
 
 .block-title { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; padding: 4px 4px 0; letter-spacing: .2px; }
 .block-title .muted { font-weight: 400; }
@@ -343,13 +353,8 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
   position: relative;
   display: grid; align-items: center; gap: 12px; padding: 8px 12px; border-radius: 14px;
   background: rgba(255, 255, 255, .035); border: 1px solid transparent;
-  animation: rowIn .55s var(--ease) backwards; animation-delay: calc(var(--i, 0) * 16ms);
   transition: background .25s var(--ease), transform .28s var(--spring), border-color .25s, box-shadow .3s;
 }
-@keyframes rowIn { from { opacity: 0; transform: translate3d(-14px, 8px, 0) scale(.97); } to { opacity: 1; transform: none; } }
-/* [本地补丁] 切进来时整列错峰入场(行是在隐藏视图里建好的, 那时候动画已经放完了) */
-.rows-in > * { animation: rowIn .46s cubic-bezier(.22, 1, .3, 1) backwards !important; animation-delay: calc(var(--i, 0) * 22ms) !important; }
-body.no-motion .rows-in > * { animation: none !important; }
 .row::before {
   content: ''; position: absolute; left: 3px; top: 0; bottom: 0; width: 3px; height: 0; margin: auto 0;
   border-radius: 3px; background: linear-gradient(180deg, var(--accent), var(--accent2));
@@ -362,7 +367,7 @@ body.no-motion .rows-in > * { animation: none !important; }
 .row.playing { border-color: rgba(34, 211, 238, .5); box-shadow: 0 0 0 1px rgba(34, 211, 238, .2), 0 10px 30px rgba(34, 211, 238, .12); }
 .row.playing::before { height: 68%; opacity: 1; background: linear-gradient(180deg, var(--accent3), var(--accent)); }
 /* 解析状态变化(解析中 -> 可试听)时闪一下, 提示这一行刚刚就绪。
-   用"类 + 过渡"而不是动画: 行本身有入场动画 rowIn, 用 animation 会在去掉 flash 的瞬间把 rowIn 又播一遍 */
+   状态变化用短过渡，避免触发行的入场动画 */
 .row.flash {
   background: linear-gradient(100deg, rgba(34, 211, 238, .26), rgba(139, 92, 246, .14), transparent 78%);
   border-color: rgba(34, 211, 238, .5);
@@ -425,15 +430,14 @@ body.no-motion .rows-in > * { animation: none !important; }
   /* [本地补丁] 和 .glass 同一条刻度(原来写死 14px), 同样从一开始就带 !important */
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  transition: transform .32s var(--spring), box-shadow .34s var(--ease), border-color .3s;
-  animation: riseIn .55s var(--ease) both; animation-delay: calc(var(--i, 0) * 32ms);
+  transition: transform .22s var(--arrive), box-shadow .22s var(--ease), border-color .2s;
 }
 .topic::before {
   content: ''; position: absolute; inset: -40% -10% auto -10%; height: 150%;
   background: radial-gradient(circle at 30% 0%, hsl(var(--hue, 268) 90% 62% / .55), transparent 62%);
   opacity: .75; transition: opacity .3s, transform .5s var(--ease);
 }
-.topic:hover { transform: translateY(-4px) scale(1.03); box-shadow: 0 18px 40px rgba(0, 0, 0, .4), 0 0 0 1px rgba(255, 255, 255, .14); }
+.topic:hover { transform: translateY(-3px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .4), 0 0 0 1px rgba(255, 255, 255, .14); }
 .topic:hover::before { opacity: 1; transform: scale(1.1); }
 .topic .emoji { position: relative; font-size: 22px; }
 .topic .tt { position: relative; font-size: 15px; font-weight: 600; margin-top: 6px; color: #fff; }
@@ -514,17 +518,28 @@ input[type=range]:hover::-webkit-slider-thumb { transform: scale(1.25); }
 
 /* ---------------- 歌词侧栏 ---------------- */
 .lyrics { width: 268px; border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden; }
-/* [本地补丁] 原来只靠创建时那一次 slideIn —— 关掉是瞬切(没有弹出动画)。改成按需播进出。 */
-.lyrics.pane-in > .lyrics-head,
-.lyrics.pane-in > .lyrics-body { animation: slideIn .44s cubic-bezier(.22, 1, .3, 1) both; }
-.lyrics.pane-out { animation: slideOut .3s cubic-bezier(.4, 0, .65, .5) both; }
-@keyframes slideOut { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(24px) scale(.97); } }
-@keyframes slideIn { from { opacity: 0; transform: translateX(26px) scale(.96); } to { opacity: 1; transform: none; } }
+/* 侧栏从第一帧就有磨砂，面板内的标题和内容一起进出。 */
+.lyrics:not(.closing) > :is(.lyrics-head, .lyrics-body),
+.qdrawer.open > :is(.qd-head, .qd-list, .empty) {
+  animation: panelIn .25s var(--arrive) backwards;
+}
+.lyrics.closing, .qdrawer.closing, .fs.closing { pointer-events: none; }
+.lyrics.closing > :is(.lyrics-head, .lyrics-body),
+.qdrawer.closing > :is(.qd-head, .qd-list, .empty) {
+  animation: panelOut .15s ease-in forwards;
+}
+@keyframes panelIn {
+  from { opacity: .25; transform: translate3d(16px, 0, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes panelOut {
+  to { opacity: 0; transform: translate3d(12px, 0, 0); }
+}
 .lyrics-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
 /* 歌词滚动: 用 transform 平移整条"歌词轨"(GPU 合成, 被打断也顺), 不再用 scrollTop 逐帧写 —— 
    原来 .lyrics-body 上有 scroll-behavior: smooth, 和逐帧写 scrollTop 互相打架, 所以看着卡 */
 .lyrics-body { flex: 1 1 auto; overflow: hidden; padding: 0 16px; }
-.lyric-track { position: relative; will-change: transform; transition: transform .58s cubic-bezier(.22, .61, .36, 1); }
+.lyric-track { position: relative; will-change: transform; transition: transform .4s var(--arrive); }
 .lyric-track.dragging { transition: none; }
 .lv { color: var(--ink-mute); font-size: 13px; line-height: 1.9; padding: 5px 8px; border-radius: 9px; cursor: pointer; transition: color .35s var(--ease), transform .4s var(--spring), background .3s; }
 .lv:hover { color: var(--ink); background: rgba(255, 255, 255, .06); }
@@ -536,10 +551,13 @@ input[type=range]:hover::-webkit-slider-thumb { transform: scale(1.25); }
   position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column;
   background: radial-gradient(120% 100% at 20% 10%, #1b1740 0%, #0a0a14 55%, #05060a 100%);
 }
-.fs:not(.closing) > .fs-stage { animation: fsIn .5s var(--ease) both; }
-@keyframes fsIn { from { opacity: 0; transform: scale(.96); filter: blur(14px); } to { opacity: 1; transform: none; filter: none; } }
-.fs.closing { animation: fsOut .32s var(--ease-soft) both; }
-@keyframes fsOut { from { opacity: 1; } to { opacity: 0; transform: scale(1.03); filter: blur(10px); } }
+.fs:not(.closing) > .fs-stage { animation: fsIn .32s var(--arrive) backwards; }
+@keyframes fsIn {
+  from { opacity: .3; transform: translateY(12px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+.fs.closing { animation: fsOut .19s ease-in forwards; }
+@keyframes fsOut { to { opacity: 0; transform: scale(.99); } }
 .fs.gone { display: none; }
 #fsVis { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .5; }
 .fs-glow { position: absolute; inset: 0; background-size: cover; background-position: center; filter: blur(90px) saturate(180%); opacity: .34; transform: scale(1.35); transition: background-image .6s var(--ease); }
@@ -593,14 +611,14 @@ body.playing .fs-cover { animation: fsFloat 5s var(--ease-soft) infinite; }
 .row.lib { grid-template-columns: 26px 44px minmax(0, 1fr) 52px 80px 168px; }
 .row-act .ghost.small { padding: 6px 10px; }
 
-/* 缩小动画偏好 */
+/* 减少动态效果时立即完成开关，背景视频独立播放。 */
 @media (prefers-reduced-motion: reduce) {
-  * { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }
-body.no-motion .row, body.no-motion .topic, body.no-motion .view.enter > *, body.no-motion .empty,
-body.no-motion .row.flash, body.no-motion .row.flash .thumb, body.no-motion svg.pop { animation: none !important; }
-/* 「界面过渡动画」关掉时: 所有进场/呼吸/弹簧动效一并停掉(留背景律动, 那由「律动背景」单独控制) */
-body.no-motion *, body.no-motion *::before, body.no-motion *::after { animation: none !important; transition-duration: .001s !important; }
+body.no-motion *, body.no-motion *::before, body.no-motion *::after {
+  animation: none !important;
+  transition: none !important;
+}
 body.no-wave #vis { display: none; }
 
 /* ============================================================
@@ -683,10 +701,6 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
 #toast { filter: blur(6px); }
 #toast.show { filter: blur(0); transition: opacity .28s var(--ease), transform .46s var(--spring-soft), filter .3s var(--ease); }
 
-/* 空态/骨架屏: 呼吸 */
-.empty { animation: riseIn .5s var(--ease) both, breathe 3.6s var(--ease-soft) 0.5s infinite; }
-@keyframes breathe { 0%, 100% { opacity: .78; } 50% { opacity: 1; } }
-
 /* ============================================================
    喜欢 / 歌单 / 播放队列
    ============================================================ */
@@ -729,12 +743,11 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
 .plcard {
   position: relative; border: 0; padding: 0; cursor: pointer; text-align: left;
   border-radius: 16px; overflow: hidden; background: rgba(255, 255, 255, .05);
-  transition: transform .42s var(--spring), box-shadow .3s var(--ease);
+  transition: transform .22s var(--arrive), box-shadow .22s var(--ease);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
 }
-.plcard .pc-name { animation: riseIn .25s var(--ease) backwards; }
-.plcard:hover { transform: translateY(-6px) scale(1.02); box-shadow: 0 18px 40px rgba(0, 0, 0, .42); }
+.plcard:hover:not(:active) { transform: translateY(-3px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .42); }
 .plcard .pc-art {
   position: relative; width: 100%; aspect-ratio: 1 / 1; background-size: cover; background-position: center;
   display: grid; place-items: center; font-size: 34px; color: rgba(255, 255, 255, .5);
@@ -784,7 +797,6 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
   position: fixed; top: 0; right: 0; bottom: 92px; width: 380px; z-index: 60;
   display: flex; flex-direction: column; padding: 14px; border-radius: 18px 0 0 18px;
 }
-.qdrawer.open > .qd-head { animation: slideIn .24s var(--ease) backwards; }
 .qd-head { display: flex; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid rgba(255, 255, 255, .1); }
 .qd-head .muted { font-size: 12px; margin-right: auto; }
 .qd-acts { display: flex; gap: 6px; }
@@ -917,11 +929,9 @@ body.frameless .main { padding-top: 4px; }
 .fs-lines .lyric-track { transition-timing-function: cubic-bezier(.22, .61, .36, 1); }
 .fl.on { transition-duration: .72s, .82s, .72s, .72s, .72s; }
 .lv { will-change: color, transform; }
-.lyric-track.swap { animation: lyrSwap .62s var(--ease-soft) both; }
-@keyframes lyrSwap {
-  from { opacity: 0; transform: translate3d(0, 16px, 0) scale(.985); filter: blur(7px); }
-  to { opacity: 1; transform: none; filter: none; }
-}
+/* 歌词的纵向位置由播放进度控制，换歌只做透明度过渡。 */
+.lyric-track.swap { animation: lyrSwap .26s var(--arrive) backwards; }
+@keyframes lyrSwap { from { opacity: .2; } to { opacity: 1; } }
 body.no-motion .lyric-track.swap { animation: none; }
 
 /* ---- 主题色预设 ---- */
@@ -936,6 +946,8 @@ body.no-motion .lyric-track.swap { animation: none; }
 /* ---- 背景层（自定义图片/视频 · Wallpaper Engine）---- */
 .bg-pic { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
 .bg-pic > img, .bg-pic > video { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* 预览图和视频按 DOM 顺序叠放，最后一层 ::after 继续负责压暗。 */
+.bg-pic > video { position: absolute; inset: 0; }
 .bg-pic.fit-contain > img, .bg-pic.fit-contain > video { object-fit: contain; }
 .bg-pic.fit-tile > img { object-fit: none; width: auto; height: auto; min-width: 100%; min-height: 100%; }
 .bg-pic::after { content: ''; position: absolute; inset: 0; background: #06060c; opacity: var(--bg-dim, .45); }
@@ -968,33 +980,6 @@ select {
    按同一个刻度糊过了。小条再叠一层 backdrop-filter, 它边界上就会出现一条硬分界线 —— 块里条纹
    被糊没、块外还看得见, 横穿整张卡片。层次改用原本就有的底色/描边表达(它们自带
    rgba(255,255,255,.07) 的膜和描边), 观感才连成一片。 */
-/* [本地补丁] 入场动画不能加在**带 backdrop-filter 的元素自己身上**。
-   元素带 opacity/transform 动画时, Chromium 会把它放进独立的 backdrop root 里单独合成, 它背后
-   那层模糊在这段时间里取不到东西 —— 表现就是"卡片先出来, 卡片后面的背景过一下子才变糊"
-   (探针实测: 切一次视图同时有 188 个动画在跑, 其中就有这些卡片的 riseIn 错峰入场)。
-   注意"计算样式"看不出来: backdrop-filter 的计算值从第一帧就是 blur(20.6px), 差的是渲染。
-   所以: 玻璃卡片/列表行自己瞬现(它们本来就是画面主体, 不需要"飘进来"), 入场只留给里面的内容。 */
-.view.enter > .glass,
-.view.enter > .card,
-.view.enter > [class*="glass"],
-.view.enter > .hero,
-.topic,
-.list > .row,
-.rows-in > *,
-.rows-in > .row,
-.rows-in > .glass {
-  animation: none !important;
-}
-/* 里面那层还能错峰上浮: 它没有 backdrop-filter, 动它不影响卡片的背景模糊 */
-.view.enter > .glass > h3,
-.rows-in > .row > * {
-  animation: riseIn .5s var(--ease) backwards;
-  animation-delay: calc(var(--i, 0) * 26ms);
-}
-body.no-motion .view.enter > .glass > h3,
-body.no-motion .rows-in > .row > * {
-  animation: none !important;
-}
 /* [本地补丁] 去掉镜片自己的"渐显"。
    上游库给每块**新建**镜片的 canvas 做了一段 opacity 0.26 → 0.44 → 1 的缓动(约 0.5 秒, 探针实测
    canvasOpacity/revealAnimating)。首次打开时它被"窗口画好才露面"盖住了, 但切视图、第二次回主页
@@ -1071,7 +1056,7 @@ body.liquid-on [class*="liquid" i]:not(#cvMain):not(#cvFs) {
 
 /* ---- 鼠标按下去也要有反应（卡片 / 方块栏目 / 列表行 / 歌单 / 更新日志条目） ---- */
 .card:active { transform: scale(.996); }
-.topic:active, .we-card:active { transform: translateY(-1px) scale(.975); }
+.topic:active, .plcard:active, .we-card:active { transform: scale(.985); transition-duration: .09s; }
 .nav-item:active { transform: translateX(3px) scale(.97); }
 .pl-item:active, .cl-head:active, .row:active, .qd-item:active { transform: scale(.988); }
 .swatch:active { transform: scale(.86); }

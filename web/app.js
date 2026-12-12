@@ -124,7 +124,7 @@ const vizCv = $('#vizBar'), vizCtx = vizCv ? vizCv.getContext('2d') : null;
 const vizPeak = new Float32Array(220);      // 每一格的慢落峰值, 用来算"这一下有多响"
 const vizLive = new Float32Array(220);      // [本地补丁] 最后一帧的真实高度, 暂停时从这里往下落
 let vizMix = 1;                             // [本地补丁] 0=跟音乐 1=静息; 缓动变化 ⇒ 暂停不再瞬切
-function drawVizBar(ts, playing) {
+function drawVizBar(ts, playing, peakDecay) {
   if (!vizCtx || !S.look || !S.look.viz_on) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const w = vizCv.clientWidth || window.innerWidth;
@@ -154,7 +154,7 @@ function drawVizBar(ts, playing) {
       v = Math.min(1, bandAvg(freqData, from, to) * gain * (1 + t * .25));
       // 落差: 先跟这一格自己的"慢落峰值"比一次 —— 当前比峰值弱多少就压多少,
       // 再过一道 gamma 把中低段整体压下去, 于是一首歌里最响和最轻的能差出大半个高度
-      const pk = vizPeak[i] = Math.max(v, (vizPeak[i] || 0) * .90);
+      const pk = vizPeak[i] = Math.max(v, (vizPeak[i] || 0) * peakDecay);
       const rel = pk > .004 ? v / pk : 0;
       v = Math.pow(v, 1.52) * (.20 + .80 * Math.pow(rel, 1.15));
       if (v > .015) v = Math.max(v, .04);           // 有声音就留一小截, 别整格消失
@@ -183,21 +183,24 @@ function visLoop(ts) {
     const s = (Math.sin(ts / 2600) + 1) / 2;
     bT = .07 + s * .05; mT = .06 + s * .03; hT = .05; rT = .10 + s * .05;
   }
-  const k = ts - lastVis > 90 ? .32 : .16; lastVis = ts;
-  V.bass += (bT - V.bass) * (bT > V.bass ? k : .07);
-  V.mid += (mT - V.mid) * (mT > V.mid ? k : .07);
-  V.high += (hT - V.high) * (hT > V.high ? k : .07);
-  V.rms += (rT - V.rms) * (rT > V.rms ? k : .07);
-  // [本地补丁] vizMix 缓动: 暂停约 0.6s 化到静息, 重新播放再化回来(原来硬切)
+  // 用实际帧间隔计算缓动，让高刷新率和视频播放时的律动速度一致。
+  const frames = lastVis ? Math.min(ts - lastVis, 80) * .06 : 1;
+  lastVis = ts;
+  const attack = 1 - Math.pow(.84, frames);
+  const release = 1 - Math.pow(.93, frames);
+  V.bass += (bT - V.bass) * (bT > V.bass ? attack : release);
+  V.mid += (mT - V.mid) * (mT > V.mid ? attack : release);
+  V.high += (hT - V.high) * (hT > V.high ? attack : release);
+  V.rms += (rT - V.rms) * (rT > V.rms ? attack : release);
   const mixTarget = (analyser && playing) ? 0 : 1;
-  vizMix += (mixTarget - vizMix) * .075;
+  vizMix += (mixTarget - vizMix) * (1 - Math.pow(.925, frames));
   if (Math.abs(vizMix - mixTarget) < .002) vizMix = mixTarget;
   const st = document.body.style;
   st.setProperty('--bass', V.bass.toFixed(3));
   st.setProperty('--mid', V.mid.toFixed(3));
   st.setProperty('--high', V.high.toFixed(3));
   st.setProperty('--rms', V.rms.toFixed(3));
-  drawVizBar(ts, playing);
+  drawVizBar(ts, playing, Math.pow(.90, frames));
   if (!document.body.classList.contains('no-wave')) {
     drawSpectrum(cvMain, ctxMain, playing, .46);
     if (S.fs) drawSpectrum(cvFs, ctxFs, playing, .58);
@@ -217,18 +220,12 @@ function showView(v) {
   } catch (e) { }
   $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === v || (v === 'plone' && b.dataset.view === 'pl')));
   lgNavPill();                                   // [本地补丁] 让选中底滑过去, 不是瞬切
-  lgRowsIn(v);                                   // [本地补丁] 切进歌单/推荐时列表整列错峰入场
-  ['reco', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'].forEach(k => {
-    const el = $('#view-' + k);
-    const on = k === v;
-    el.classList.toggle('hidden', !on);
-    if (on && changed) {
-      el.dataset.dir = dir;
-      [...el.children].forEach((c, i) => c.style.setProperty('--i', Math.min(i, 8)));  // 逐块错峰进场
-      el.classList.remove('enter'); void el.offsetWidth; el.classList.add('enter');
-      clearTimeout(el._enterT); el._enterT = setTimeout(() => el.classList.remove('enter'), 1400);  // 放完就摘, 别让 fill:both 一直挂着(会连带 backdrop root 一起坏掉)
-    }
-  });
+  for (const k of VIEW_ORDER) {
+    const page = $('#view-' + k);
+    page.classList.toggle('hidden', k !== v);
+    if (changed && k === v) page.dataset.dir = dir;
+  }
+  if (changed) lgRowsIn(v);
   lgSync();
   if (v === 'reco') loadReco();
   if (v === 'tasks') pollTasks(true);
@@ -320,7 +317,7 @@ function syncList(box, items, opts) {
       el = opts.render(it, idx);
       el.dataset.k = k;
       el.dataset.sig = sig;
-      el.style.setProperty('--i', Math.min(idx, 16));
+      if (idx < 10) el.style.setProperty('--i', idx);
       box.appendChild(el);
     } else if (opts.sig && opts.refill && el.dataset.sig !== sig) {
       el.dataset.sig = sig;
@@ -440,9 +437,9 @@ function topicCard(t, i, playlists) {
   el.style.setProperty('--hue', t.hue || 268);
   el.style.setProperty('--i', i);
   el.dataset.k = t.id;
-  el.innerHTML = `<div class="emoji">${esc(t.emoji || '♪')}</div><div class="tt">${esc(t.title)}</div>` +
+  el.innerHTML = `<div class="tile-copy"><div class="emoji">${esc(t.emoji || '♪')}</div><div class="tt">${esc(t.title)}</div>` +
     `<div class="ts">${esc(t.sub || '')}</div>` +
-    `<div class="tq">${src && src.name ? '整张歌单 · ' + esc(src.name).slice(0, 22) : '整张歌单 · 100 首'}</div>`;
+    `<div class="tq">${src && src.name ? '整张歌单 · ' + esc(src.name).slice(0, 22) : '整张歌单 · 100 首'}</div></div>`;
   el.onclick = () => openTopic(t);
   return el;
 }
@@ -452,7 +449,7 @@ function chartCard(c, i) {
   el.style.setProperty('--hue', 210 + (i * 26));
   el.style.setProperty('--i', i);
   el.dataset.k = c.id;
-  el.innerHTML = `<div class="emoji">${esc(c.emoji || '📀')}</div><div class="tt">${esc(c.title)}</div><div class="ts">${esc(c.sub || '')} · 榜单</div>`;
+  el.innerHTML = `<div class="tile-copy"><div class="emoji">${esc(c.emoji || '📀')}</div><div class="tt">${esc(c.title)}</div><div class="ts">${esc(c.sub || '')} · 榜单</div></div>`;
   el.onclick = () => openChart(c);
   return el;
 }
@@ -1273,18 +1270,28 @@ function syncLyrics(t) {
     centerLyric(box, idx, center);
   });
 }
-let lyrPaneT = 0;
+// 退出完成时再隐藏。快速重新打开时，前一次退出不能关掉新面板。
+function closePanel(panel, onHidden) {
+  panel.classList.add('closing');
+  const target = panel.querySelector('.lyrics-head, .qd-head') || panel;
+  const exit = target.getAnimations().find(a => a.animationName === 'panelOut' || a.animationName === 'fsOut');
+  panel._exit = exit;
+  const finish = () => {
+    if (panel._exit !== exit || !panel.classList.contains('closing')) return;
+    panel._exit = null;
+    panel.classList.add('hidden');
+    panel.classList.remove('closing');
+    onHidden?.();
+  };
+  if (exit) exit.finished.then(finish, finish);
+  else finish();
+}
 function setLyricsPane(open) {
   const pane = $('#lyricsPane');
-  if (!pane) return;
-  clearTimeout(lyrPaneT);
   const app = $('#app');
   if (open) {
-    pane.classList.remove('hidden', 'pane-out');
+    pane.classList.remove('hidden', 'closing');
     app.style.gridTemplateColumns = '244px minmax(0, 1fr) 268px';
-    void pane.offsetWidth;                       // 让动画从第 0 帧重新开始
-    pane.classList.add('pane-in');
-    lyrPaneT = setTimeout(() => pane.classList.remove('pane-in'), 480);
     $('#btnLyric').classList.add('on');
     // 面板刚显示时高度才有效, 重新算一次居中留白并对齐当前行
     requestAnimationFrame(() => {
@@ -1293,20 +1300,15 @@ function setLyricsPane(open) {
       centerLyric(box, box._idx, box._center === undefined ? .5 : box._center, true);
     });
   } else {
-    // [本地补丁] 先滑出去, 滑完再隐藏并把内容区放宽 —— 原来是"啪"一下没了
-    pane.classList.remove('pane-in');
-    pane.classList.add('pane-out');
     $('#btnLyric').classList.remove('on');
-    lyrPaneT = setTimeout(() => {
-      pane.classList.add('hidden');
-      pane.classList.remove('pane-out');
+    closePanel(pane, () => {
       app.style.gridTemplateColumns = '244px minmax(0, 1fr) 0px';
-    }, 300);
+    });
   }
 }
 $('#btnLyric').onclick = () => {
   const pane = $('#lyricsPane');
-  setLyricsPane(pane.classList.contains('hidden') || pane.classList.contains('pane-out'));
+  setLyricsPane(pane.classList.contains('hidden') || pane.classList.contains('closing'));
 };
 $('#lyricsClose').onclick = () => $('#btnLyric').click();
 
@@ -1331,8 +1333,7 @@ function closeFs() {
   S.fs = false;
   $('#npCover').classList.remove('on');
   $('#npCover').title = '点开全屏歌词';
-  $fs.classList.add('closing');
-  setTimeout(() => { $fs.classList.add('hidden'); $fs.classList.remove('closing'); }, 320);
+  closePanel($fs);
 }
 $('#fsToggle').onclick = () => closeFs();
 $('#fsLyric').ondblclick = e => { if (e.target === $fs) closeFs(); };
@@ -1384,7 +1385,7 @@ $('#abDir').onclick = () => post('/api/reveal', { what: 'app' }).catch(() => { }
 
 /* ---------------------------------------------------------------- 设置 */
 async function loadConfig() {
-  const revision = lookRevision;
+  const revision = savedLookRevision;
   try {
     const c = await api('/api/config');
     S.cfg = c;
@@ -1784,8 +1785,10 @@ function plCard(l, i) {
       ${l.builtin ? '<span class="pc-like">♥</span>' : ''}
       <span class="pc-play"><svg viewBox="0 0 24 24" class="solid" width="16" height="16"><path d="M8 5l11 7-11 7z"/></svg></span>
     </div>
-    <div class="pc-name">${esc(l.name)}</div>
-    <div class="pc-sub">${l.n} 首${l.builtin ? ' · 我喜欢的' : ''}</div>`;
+    <div class="tile-copy">
+      <div class="pc-name">${esc(l.name)}</div>
+      <div class="pc-sub">${l.n} 首${l.builtin ? ' · 我喜欢的' : ''}</div>
+    </div>`;
   el.querySelector('.pc-play').onclick = e => { e.stopPropagation(); playPlaylist(l.id, l.name); };
   el.onclick = () => openPlOne(l.id);
   return el;
@@ -1885,6 +1888,7 @@ function favRow(s, i) {
   const el = document.createElement('div');
   const on = PL.checked.has(s.k);
   el.className = 'row plsong' + (on ? ' picked' : '');
+  if (i < 10) el.style.setProperty('--i', i);
   el.draggable = true;
   el.dataset.k = s.k;
   el.dataset.i = i;
@@ -2146,10 +2150,16 @@ function appendQueue(tracks, label) {
 function toggleQueue(force) {
   const d = $('#qDrawer');
   const on = force == null ? !d.classList.contains('open') : !!force;
-  d.classList.toggle('hidden', !on);
+  if (on === d.classList.contains('open')) return;
   d.classList.toggle('open', on);
   $('#btnQueue').classList.toggle('on', on);
-  if (on) { renderQueue(); lgRowsIn('q'); }   // [本地补丁] 打开队列抽屉时整列错峰入场(原来一行动画都没有)
+  if (on) {
+    d.classList.remove('hidden', 'closing');
+    renderQueue();
+    lgRowsIn('q');
+  } else {
+    closePanel(d);
+  }
 }
 $('#btnQueue').onclick = e => { e.stopPropagation(); toggleQueue(); };
 $('#qClose').onclick = () => toggleQueue(false);
@@ -2207,6 +2217,7 @@ function renderQueue(force) {
     el.className = 'qrow' + (S.cur && trackKey(S.cur) === trackKey(t) ? ' cur' : '');
     el.draggable = true;
     el.dataset.qi = i;
+    if (i < 10) el.style.setProperty('--i', i);
     el.innerHTML = `
       <span class="qi">${i + 1}</span>
       <span class="qcover" style="${s.coverUrl ? `background-image:url(${esc(s.coverUrl)});background-size:cover` : ''}">${s.coverUrl ? '' : '♪'}</span>
@@ -2490,13 +2501,12 @@ if (dlBox) dlBox.addEventListener('contextmenu', e => {
 async function init() {
   const appearanceReady = Promise.all([prepareAppearance(), loadWindowInfo()]);
   watchFrost();
-  lgWatch();
   showWhenReady(appearanceReady);
   requestAnimationFrame(visLoop);
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
   $('#audio').volume = .85;
   restorePrefs();
-  api('/api/about').then(a => { aboutCache = a; document.title = a.app; $('#ver').textContent = 'v' + a.version + ' · R3'; }).catch(() => { });
+  api('/api/about').then(a => { aboutCache = a; document.title = a.app; $('#ver').textContent = 'v' + a.version + ' · R4'; }).catch(() => { });
   let fold = '0';
   try { fold = localStorage.getItem('dd.tasteOpen') || '0'; } catch (e) { }
   setTasteFold(fold === '1');
@@ -2550,7 +2560,9 @@ const LOOK_DEFAULT = {
 };
 const ACCENT_PRESETS = [265, 330, 200, 160, 45, 15, 0];
 S.look = Object.assign({}, LOOK_DEFAULT);
-let lookTimer = 0, lookRevision = 0, weCache = null, updCache = null;
+let lookTimer = 0, lookRevision = 0, savedLookRevision = 0;
+let lookWrite = Promise.resolve();
+let weCache = null, updCache = null;
 
 /* ---------------- 液态玻璃：交给上游库 liquidGL（MIT · github.com/naughtyduk/liquidGL · v3.0.0） ----------------
    以前那套是自己拿 backdrop-filter + 现画 SVG 位移图拼的，观感一般，已经删掉。
@@ -2559,10 +2571,8 @@ let lookTimer = 0, lookRevision = 0, weCache = null, updCache = null;
    库里的 refraction / bevelDepth / bevelWidth / frost / aberration / specular 每帧都从 lens.options 读，
    所以滑块直接改这些字段就能实时生效，不用重建镜片。 */
 let lgMap = new Map();          // 元素 → 镜片, 一一对应。切页面时绝不拆(隐藏的镜片库自己会跳过)
-let lgOvlTimer = 0, lgSeq = 0, lgCreated = 0;
+let lgSeq = 0, lgCreated = 0;
 let lgRes = 1.25, lgResOverride = 0;
-const LG_OVER_BLUR = 7;         // 两片玻璃重叠时, 上面那一片多糊这么多 px
-
 /* 折射快照的分辨率是这套效果里最贵的一项: 动态壁纸每帧要把整屏重传一次纹理, 得降档;
    静态图和纯色背景可以用高分辨率。lgResOverride 给探针比较用。 */
 function lgWantRes() {
@@ -2582,20 +2592,10 @@ function lgSelFor(el) {                 // 一次只加一个元素, 得给它�
   if (!el.dataset.lgid) el.dataset.lgid = String(++lgSeq);
   return '[data-lgid="' + el.dataset.lgid + '"]';
 }
-/* 模糊度: 一个刻度, 两个用法 ——
-   ① lgFrostPx(): CSS px(0..40), 和「壁纸模糊」那张滑块同量程同量纲(CSS 的 blur(Npx) 里 N 就是
-      高斯标准差)。给 .row/.we-item 这些不是镜片的小块用, 也报给快照层。
-   ② lgBlurPx(): 同样的 px 换算成镜片着色器要的纹素半径。σ = sqrt((w²-1)/4)(三次 box ≈ 高斯),
-      镜片那圈 exp(-2.5ρ²) 的等效半径/标准差 ≈ 2.236, 半径 = u_frost*4 个纹素, 所以要
-      u_frost = px * 2.236 * 倍率 / 4。于是两个滑块同样的数字 ≈ 同样的模糊尺度。 */
-const LG_FROST_SIGMA = 2.236;
+/* 磨砂度和壁纸模糊都用 CSS 像素。 */
 function lgFrostPx() {
   const fr = Math.max(0, Math.min(100, (S.look || {}).frost == null ? 60 : +S.look.frost)) / 100;
   return Math.pow(fr, 1.3) * 40;                         // 与 --bg-blur 同量程: 0..40px
-}
-function lgBlurPx() {
-  const scale = (lgRes || 1) * (window.devicePixelRatio || 1);
-  return lgFrostPx() * LG_FROST_SIGMA * scale / 4;
 }
 function lgGlassStrength() {
   return Math.max(0, Math.min(100, +((S.look || {}).glass) || 0)) / 100;
@@ -2657,8 +2657,8 @@ async function showWhenReady(appearanceReady) {
   }
 }
 
-function lgLive(skipBlur) {
-  const g = lgGlassStrength(), blur = lgBlurPx();
+function lgLive() {
+  const g = lgGlassStrength();
   for (const lens of lgMap.values()) {
     const o = lens && lens.options; if (!o) continue;
     o.refraction = 0.004 + g * 0.046;
@@ -2666,7 +2666,6 @@ function lgLive(skipBlur) {
     o.bevelWidth = 0.120 + g * 0.100;
     o.aberration = 0.010 + g * 0.022;
     o.specular = true;
-    if (!skipBlur) o.frost = 0;          // 模糊由 CSS 出, 镜片只折射(见 lgOverlap 里的说明)
   }
 }
 /* 谁压着谁: 先比生效的 z-index, 一样就比文档顺序(后面的盖前面的) */
@@ -2681,10 +2680,10 @@ function lgZ(el) {
   }
   return z;
 }
-/* 两片玻璃叠在一起时, 上面那一片自动再加一档模糊 —— 不然两层内容糊在一起, 后面那层老透上来 */
-function lgOverlap() {
+// 仅在诊断工具读取时统计镜片重叠，滚动和切页无需两两比较。
+function lgOverlapCount() {
   const items = [...lgMap.keys()].filter(el => el.isConnected);
-  if (items.length < 2) return;
+  if (items.length < 2) return 0;
   const boxes = items.map(el => el.getBoundingClientRect());
   let blurred = 0;
   for (let i = 0; i < items.length; i++) {
@@ -2701,16 +2700,10 @@ function lgOverlap() {
       const za = lgZ(a), zb = lgZ(items[j]);
       onTop = za !== zb ? za > zb : !!(items[j].compareDocumentPosition(a) & 4);  // 4 = FOLLOWING
     }
-    // 模糊统一由 CSS backdrop-filter 出(见 style.css 里 body.liquid-on .glass/.topic),
-    // 镜片只负责折射 —— 所以这里恒为 0。
-    // 以前是"压在上面那一片再加一小档"(base 或 base+6), 和 CSS 那层各糊各的: 每次重叠关系
-    // 变化(切页面/开抽屉/滚动/进歌单)磨砂度就在 0 和 base 之间跳一次 —— 两种纹理的突变。
-    o.frost = 0;
     if (onTop) blurred++;
   }
-  lgOverlapCount = blurred;
+  return blurred;
 }
-let lgOverlapCount = 0;
 /* [本地补丁] 侧栏那条选中底: 量出当前按钮的位置用 transform 滑过去(末段带一点回弹 = 非线性)。
    原来每个按钮自己带背景, 切换是一帧跳完, 完全没有"滑过去"的过程。 */
 function lgNavPill(instant) {
@@ -2725,30 +2718,22 @@ function lgNavPill(instant) {
   pill.classList.add('on');
   if (instant) { void pill.offsetHeight; pill.style.transition = ''; }
 }
-/* [本地补丁] 进视图时让列表整列错峰入场: 行是在隐藏的视图里建好的, 动画早就放完了,
-   所以切进来要重放一次(否则"播放列表完全没有动画")。 */
+// 只让列表前几行的文字错峰入场，长歌单不需要逐行读写布局。
 function lgRowsIn(view) {
-  // 只接管行列表; 卡片(#plGrid)有自己的入场动画, 不抢
-  const map = { plone: ['#plSongs'], reco: ['#tasteList'], search: ['#results'], library: ['#libList'], q: ['#qList'] };
-  (map[view] || []).forEach(sel => {
-    const box = document.querySelector(sel);
-    if (!box) return;
-    [...box.children].forEach((el, i) => el.style.setProperty('--i', Math.min(i, 16)));
-    box.classList.remove('rows-in'); void box.offsetWidth; box.classList.add('rows-in');
-    clearTimeout(box._rowsInT);
-    box._rowsInT = setTimeout(() => box.classList.remove('rows-in'), 1200);
-  });
+  const lists = { plone: '#plSongs', reco: '#tasteList', search: '#results',
+    library: '#libList', tasks: '#taskList', q: '#qList' };
+  if (!lists[view]) return;
+  const box = $(lists[view]);
+  box.classList.add('rows-in');
+  clearTimeout(box._rowsInT);
+  box._rowsInT = setTimeout(() => box.classList.remove('rows-in'), 360);
 }
 window.addEventListener('resize', () => lgNavPill(true));
 
-function lgOverlapSoon(ms) {
-  clearTimeout(lgOvlTimer);
-  lgOvlTimer = setTimeout(lgOverlap, ms == null ? 150 : ms);
-}
 /* 同步镜片: 只加新的、只拆真没了的, 别的原地不动 —— 所以切页面是瞬时的, 看不到重载 */
 function lgSync() {
   if (!startupLayersReady || typeof window.liquidGL !== 'function') return false;
-  lgRes = lgWantRes();
+  if (!lgMap.size) lgRes = lgWantRes();
   for (const [el, lens] of lgMap) {
     if (el.isConnected) continue;
     lens.destroy();
@@ -2762,7 +2747,6 @@ function lgSync() {
     lgAdd(chrome, true);
     lgAdd(cards, false);
     document.body.classList.toggle('liquid-on', lgMap.size > 0);
-    lgOverlapSoon(0);
   }
   return lgMap.size > 0;
 }
@@ -2830,7 +2814,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) lgHe
 window.addEventListener('focus', lgHealReveal);
 function lgStop() {                      // 只在彻底关掉时用
   for (const lens of lgMap.values()) { try { lens.destroy(); } catch (e) { } }
-  lgMap.clear(); lgOverlapCount = 0;
+  lgMap.clear();
   document.body.classList.remove('liquid-on');
 }
 /* 自测探针用: 报"库里那些镜片现在真实持有的参数"(不是我以为的) */
@@ -2841,7 +2825,7 @@ window.__lgDebug = () => {
   const sel = LG_TARGETS;
   return [o.refraction, o.bevelDepth, o.frost, lgMap.size,
           document.querySelectorAll('.glass').length, document.querySelectorAll(sel).length, S.view, lgRes,
-          lgCreated, lgOverlapCount, lgFrostPx()];
+          lgCreated, lgOverlapCount(), lgFrostPx()];
 };
 /* 探针专用: 换分辨率重建, 用来量帧率 */
 window.__lgRes = r => { lgResOverride = r || 0; lgEnsureRes(); lgSync(); };
@@ -2850,16 +2834,8 @@ window.__lgFrost = sel => {
   const el = document.querySelector(sel);
   const lens = el && lgMap.get(el);
   if (!lens || !lens.options) return null;
-  return [lens.options.frost, lgFrostPx(), lgOverlapCount, lens.options.tint];
+  return [lens.options.frost, lgFrostPx(), lgOverlapCount(), lens.options.tint];
 };
-function lgWatch() {
-  const onScroll = () => lgOverlapSoon(120);
-  window.addEventListener('scroll', onScroll, { passive: true });
-  const main = document.querySelector('.main');
-  if (main) main.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('resize', () => lgOverlapSoon(200), { passive: true });
-}
-
 /* 网页壁纸: 整目录搬进来, 相对路径才对得上 */
 function b64url(s) {
   return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -2923,7 +2899,6 @@ function applyLook(patch, save = true) {
   st.setProperty('--frost-glow', '0.98');       // 按要求: 模糊不再改高光(斜面高光不随模糊变淡)
   if ($('#frostVal')) $('#frostVal').textContent = Math.round(fr * 100);
   lgLive();                                    // 玻璃强度/模糊度直接写给镜片(下一帧生效, 不重建)
-  lgOverlapSoon(60);                           // 模糊基数变了, 重叠那一档跟着重算
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);
@@ -2951,13 +2926,23 @@ function applyLook(patch, save = true) {
   document.querySelectorAll('input[name=bgkind]').forEach(r => { r.checked = r.value === l.bg_kind; });
   document.querySelectorAll('#accentSwatches .swatch').forEach(s => s.classList.toggle('on', +s.dataset.h === ((+l.accent % 360) + 360) % 360));
   paintBgRows();
-  applyBackground();
+  const retryVideo = wallpaperVideo?.error && ('bg_image' in patch || 'we_pick' in patch || 'bg_kind' in patch);
+  applyBackground(retryVideo);
   if (startupLayersReady && patch && ('bg_fit' in patch || 'bg_dim' in patch || 'bg_blur' in patch)) lgRecaptureSoon();
   try { localStorage.setItem('musicdl-look', JSON.stringify(l)); } catch (e) { }
   if (save) {
     lookRevision++;
     clearTimeout(lookTimer);
-    lookTimer = setTimeout(() => { post('/api/config', { appearance: S.look }).catch(() => { }); }, 450);
+    // 快速换壁纸又返回设置页时，旧配置不能覆盖仍在保存的选择。
+    lookTimer = setTimeout(() => {
+      const revision = lookRevision;
+      const appearance = { ...S.look };
+      lookWrite = lookWrite.then(async () => {
+        if (revision !== lookRevision) return;
+        await post('/api/config', { appearance });
+        savedLookRevision = revision;
+      }).catch(() => toast('外观设置未能保存'));
+    }, 450);
   }
 }
 function applyAppearance(a) {
@@ -2978,6 +2963,53 @@ function pickWallpaper() {
 }
 let backgroundReady = Promise.resolve();
 let backgroundSignature = '';
+let wallpaperVideo = null;
+
+function resumeWallpaper() {
+  const video = wallpaperVideo;
+  if (!video || !video.paused || video.error || document.hidden) return;
+  video.play().catch(err => {
+    if (video !== wallpaperVideo || err.name === 'AbortError') return;
+    // 有些桌面 WebView 要等第一次点击或按键才允许自动播放。
+    if (err.name !== 'NotAllowedError' && !video.error) {
+      console.warn('视频壁纸播放失败', err);
+    }
+  });
+}
+document.addEventListener('visibilitychange', resumeWallpaper);
+window.addEventListener('pageshow', resumeWallpaper);
+window.addEventListener('focus', resumeWallpaper);
+window.addEventListener('pointerdown', resumeWallpaper, true);
+window.addEventListener('keydown', resumeWallpaper, true);
+
+function stopWallpaper() {
+  const video = wallpaperVideo;
+  if (!video) return;
+  wallpaperVideo = null;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+}
+
+// 某些解码器在循环时会反复跳回第 0 秒。只有检测到这种情况才改用重新加载循环。
+function watchWallpaperLoop(video) {
+  let lastRewind = -Infinity;
+  const restart = () => {
+    if (video !== wallpaperVideo || video.error) return;
+    video.load();
+    resumeWallpaper();
+  };
+  video.addEventListener('seeking', () => {
+    if (!video.loop || video.currentTime > .05 || video.duration < .5) return;
+    const now = performance.now();
+    if (now - lastRewind < 250) {
+      video.loop = false;
+      restart();
+    }
+    lastRewind = now;
+  });
+  video.addEventListener('ended', restart);
+}
 
 function waitForMedia(el, event) {
   return new Promise(resolve => {
@@ -2985,7 +3017,7 @@ function waitForMedia(el, event) {
     el.addEventListener('error', () => resolve(false), { once: true });
   });
 }
-function applyBackground() {
+function applyBackground(retryVideo = false) {
   const l = S.look;
   const dim = Math.max(0, Math.min(90, +l.bg_dim || 0));
   const blur = Math.max(0, Math.min(40, +l.bg_blur || 0));
@@ -3009,7 +3041,7 @@ function applyBackground() {
       key = w.path;
       how = w.how || '';
       live = w.live !== false;
-      video = w.kind === 'video';
+      video = w.kind === 'video' || (w.kind !== 'web' && isVideoExt(key));
       if (w.kind === 'web') webDir = w.dir || '';
       else src = mediaUrl(key);
       if (w.still) stillSrc = mediaUrl(w.still);
@@ -3018,8 +3050,12 @@ function applyBackground() {
   document.body.classList.toggle('has-bg', !!key);
   const signature = JSON.stringify([key, src, video, webDir, stillSrc]);
   bgPic.classList.toggle('drift', !!key && !live && !video && !webDir);
-  if (signature === backgroundSignature) return;
+  if (signature === backgroundSignature && !retryVideo) {
+    resumeWallpaper();
+    return;
+  }
   backgroundSignature = signature;
+  stopWallpaper();
   bgPic.replaceChildren();
   backgroundReady = Promise.resolve();
   if (!key && startupLayersReady) lgRecaptureSoon();
@@ -3034,8 +3070,9 @@ function applyBackground() {
   } catch (e) { }
   if (!key) return;
   let previewReady = Promise.resolve(false);
+  let preview = null;
   if (stillSrc && (webDir || video)) {
-    const preview = document.createElement('img');
+    preview = document.createElement('img');
     preview.className = 'bg-still';
     preview.alt = '';
     preview.src = stillSrc;
@@ -3062,18 +3099,36 @@ function applyBackground() {
     ]);
   } else if (video) {
     const v = document.createElement('video');
+    wallpaperVideo = v;
+    v.defaultMuted = true;
     v.muted = true;
     v.loop = true;
     v.autoplay = true;
     v.playsInline = true;
+    v.preload = 'auto';
+    watchWallpaperLoop(v);
     const frameReady = waitForMedia(v, 'loadeddata');
     frameReady.then(loaded => {
-      if (loaded && v.isConnected && startupLayersReady) lgRecaptureSoon(0);
+      if (!loaded || v !== wallpaperVideo) return;
+      // 解码后只保留视频。完整显示时留出的两侧也不能露出旧预览图。
+      preview?.remove();
+      v.removeAttribute('poster');
+      if (startupLayersReady) lgRecaptureSoon(0);
     });
+    v.addEventListener('playing', () => {
+      if (v === wallpaperVideo && startupLayersReady) window.liquidGL?.rescanVideos?.();
+    });
+    v.addEventListener('error', () => {
+      if (v !== wallpaperVideo) return;
+      if (preview) bgPic.replaceChildren(preview);
+      else v.remove();
+      if (startupLayersReady) lgRecaptureSoon(0);
+      toast('视频壁纸无法播放，请检查文件路径或换用 H.264 编码的 MP4 视频');
+    }, { once: true });
     if (stillSrc) v.poster = stillSrc;
     v.src = src;
     bgPic.appendChild(v);
-    v.play().catch(() => { });
+    resumeWallpaper();
     backgroundReady = Promise.race([
       previewReady.then(loaded => loaded || frameReady),
       frameReady.then(loaded => loaded || previewReady),
@@ -3140,7 +3195,11 @@ function paintWe() {
       <div><div class="tt">${esc(x.title || String(x.path).split(/[\\/]/).pop())}</div>
         <div class="kk">${esc(x.how || '')} · ${kindCN(x)} ${badge(x)}</div></div>
     </div>`).join('') || '<p class="muted">没有可用的壁纸</p>';
-  list.querySelectorAll('.we-item').forEach(el => el.onclick = () => applyLook({ bg_kind: 'wallpaper', we_mode: 'pick', we_pick: el.dataset.p }));
+  const items = list.querySelectorAll('.we-item');
+  items.forEach(el => el.onclick = () => {
+    applyLook({ bg_kind: 'wallpaper', we_mode: 'pick', we_pick: el.dataset.p });
+    items.forEach(item => item.classList.toggle('on', item === el));
+  });
 }
 function rgbHue(rgb) {
   if (!Array.isArray(rgb) || rgb.length < 3) return null;
