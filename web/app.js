@@ -3256,7 +3256,10 @@ $('#weListBtn').onclick = async () => {
   if (!weCache || !(weCache.items || []).length) { toast('没读到可选的壁纸'); return; }
   const list = $('#weList');
   list.classList.toggle('hidden');
-  if (!list.classList.contains('hidden')) list.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  if (!list.classList.contains('hidden')) {
+    weSetFold(false);            // 点「换一张」时如果列表是收起的, 先展开(见下面的收缩按钮)
+    list.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
 };
 $('#weTheme').onclick = () => {
   const cur = weCache && (pickWallpaper() || weCache.current);
@@ -3265,6 +3268,35 @@ $('#weTheme').onclick = () => {
   applyLook({ accent: h });
   toast(`主题色跟着壁纸走：色相 ${h}°`);
 };
+
+/* [本地补丁] 壁纸选择界面: 收缩 / 展开按钮(带伸缩动画)
+   动画本体在 style.css 的 .we-fold(grid-template-rows 0fr<->1fr), 这里只切状态类 + 记住选择;
+   记住的选择存 localStorage(换个页面回来还是你上次的样子), 跟 config.json 无关。 */
+function weSetFold(collapsed, save) {
+  const fold = $('#weFold'), btn = $('#weFoldBtn');
+  if (!fold || !btn) return;
+  fold.classList.toggle('collapsed', !!collapsed);
+  btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  btn.title = collapsed ? '展开壁纸列表' : '收起壁纸列表';
+  const lbl = btn.querySelector('.fold-lbl');
+  if (lbl) lbl.textContent = collapsed ? '展开列表' : '收起列表';
+  if (save) { try { localStorage.setItem('dd.we.folded', collapsed ? '1' : '0'); } catch (err) { } }
+}
+$('#weFoldBtn').onclick = () => {
+  const fold = $('#weFold');
+  if (!fold) return;
+  const collapsed = fold.classList.contains('collapsed');   // 当前是收起状态?
+  weSetFold(!collapsed, true);                              // 翻过来, 并记住
+  if (collapsed) {                                          // 刚展开: 滚到看得见
+    const list = $('#weList');
+    if (list && !list.classList.contains('hidden')) list.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+};
+(function () {
+  let folded = false;
+  try { folded = localStorage.getItem('dd.we.folded') === '1'; } catch (err) { }
+  weSetFold(folded, false);
+})();
 
 /* ---------------- 窗口（无边框）---------------- */
 async function winAct(action) {

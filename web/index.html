@@ -287,9 +287,12 @@
             <span class="muted grow" id="weState">正在读 Wallpaper Engine…</span>
             <button class="ghost" id="weRefresh">刷新</button>
             <button class="ghost" id="weListBtn">换一张</button>
+            <button class="ghost" id="weFoldBtn" aria-expanded="true" title="收起壁纸列表"><i class="chev"></i><span class="fold-lbl">收起列表</span></button>
             <button class="ghost" id="weTheme">跟着壁纸取色</button>
           </div>
+          <div class="we-fold" id="weFold"><div class="we-fold-in">
           <div class="we-list hidden" id="weList"></div>
+          </div></div>
           <div class="row">
             <label class="field">压暗 <input id="setBgDim" type="range" min="0" max="90" value="45" class="num wide"></label>
             <label class="field">模糊 <input id="setBgBlur" type="range" min="0" max="40" value="0" class="num wide"></label>

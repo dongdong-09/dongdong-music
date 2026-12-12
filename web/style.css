@@ -956,7 +956,29 @@ body.has-bg .bg .blob { opacity: .26; }
 body.has-bg .grain { opacity: .32; }
 
 /* ---- Wallpaper Engine 列表 ---- */
+/* [本地补丁] 壁纸选择界面: 收缩 / 展开(伸缩动画)
+   用 grid-template-rows 0fr<->1fr 做真正的"高度伸缩", 不用 max-height 魔法数;
+   overflow 放在内层, 收起时高度真的归零, 动画两端都自然。 */
+.we-fold {
+  display: grid; grid-template-rows: 1fr;
+  transition: grid-template-rows .34s cubic-bezier(.22, .61, .36, 1), opacity .26s ease;
+}
+.we-fold > .we-fold-in { min-height: 0; overflow: hidden; }
+.we-fold.collapsed { grid-template-rows: 0fr; opacity: 0; }
+.we-fold.collapsed > .we-fold-in { pointer-events: none; }
+#weFoldBtn { display: inline-flex; align-items: center; gap: 6px; }
+#weFoldBtn .chev {
+  width: 7px; height: 7px; flex: 0 0 auto; margin-top: -3px;
+  border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform .34s cubic-bezier(.22, .61, .36, 1);
+}
+#weFoldBtn[aria-expanded="false"] .chev { transform: rotate(-45deg); margin-top: 0; margin-left: -1px; }
+@media (prefers-reduced-motion: reduce) {
+  .we-fold, #weFoldBtn .chev { transition: none; }
+}
 .we-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin: 4px 0 12px; }
+
 .we-item {
   display: flex; gap: 9px; align-items: center; padding: 7px 9px; border-radius: 11px; cursor: pointer;
   background: rgba(255, 255, 255, .045); border: 1px solid transparent;
