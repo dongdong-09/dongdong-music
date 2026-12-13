@@ -239,7 +239,9 @@ function showView(v) {
   // 顺序按"先定位置, 再同步几何, 最后画"来: 入场动画的起始 transform 必须在
   // 首帧绘制**之前**写下去, 否则首帧的镜片几何是动画前的尺寸(实测差 11.2px),
   // 要到第二帧才对齐。错开顺序后, 首帧就是"玻璃完整 + 和外壳对得上"的。
-  if (changed) lgEnterCards(pg);
+  // 页面自身先滑(§1), 再让首屏那几张卡片错峰上场(§2/§8); 最后同帧刷几何 + 画一帧
+  lgDropHiddenAnims();     // 上一个视图/面板里没跑完的动画先放掉, 不在看不见的地方烧帧
+  if (changed) { lgPageIn(pg); lgEnterCards(pg); }
   lgReveal(pg);
   if (v === 'reco') loadReco();
   if (v === 'mine') loadMine();
@@ -2355,18 +2357,14 @@ function syncLyrics(t) {
 // 退出完成时再隐藏。快速重新打开时，前一次退出不能关掉新面板。
 function closePanel(panel, onHidden) {
   panel.classList.add('closing');
-  const target = panel.querySelector('.lyrics-head, .qd-head') || panel;
-  const exit = target.getAnimations().find(a => a.animationName === 'panelOut' || a.animationName === 'fsOut');
-  panel._exit = exit;
-  const finish = () => {
-    if (panel._exit !== exit || !panel.classList.contains('closing')) return;
-    panel._exit = null;
+  // [本地补丁] 整块面板向右侧滑出(§6/§7), 玻璃跟着面板一起走; 滑完才 hidden。
+  // 代次号在 lgSlidePanel 里: 半路重新打开 → 这条关闭作废, 不会把新面板藏掉。
+  const dur = panel.id === 'qDrawer' ? LG_A.queue.dur : LG_A.lyric.dur;
+  lgSlidePanel(panel, false, dur, () => {
     panel.classList.add('hidden');
     panel.classList.remove('closing');
     onHidden?.();
-  };
-  if (exit) exit.finished.then(finish, finish);
-  else finish();
+  });
 }
 function setLyricsPane(open) {
   const pane = $('#lyricsPane');
@@ -2375,6 +2373,8 @@ function setLyricsPane(open) {
     pane.classList.remove('hidden', 'closing');
     app.style.gridTemplateColumns = '244px minmax(0, 1fr) 268px';
     $('#btnLyric').classList.add('on');
+    // §6 从右侧滑进 360ms(反复开关时从当前位置接着走, 不回跳)
+    lgSlidePanel(pane, true, LG_A.lyric.dur);
     lgReveal();             // [本地补丁] 网格变了, 同一任务里把镜片几何和画布刷成新位置
     // 面板刚显示时高度才有效, 重新算一次居中留白并对齐当前行
     requestAnimationFrame(() => {
@@ -3240,6 +3240,8 @@ function toggleQueue(force) {
     d.classList.remove('hidden', 'closing');
     renderQueue();
     lgRowsIn('q');
+    // §7 从右侧平滑进入 350ms(整块抽屉, 磨砂是它自己的 CSS backdrop-filter, 全程完整)
+    lgSlidePanel(d, true, LG_A.queue.dur);
     lgReveal();             // [本地补丁] 抽屉盖上来, 同帧刷新镜片几何
   } else {
     closePanel(d);
@@ -3485,11 +3487,11 @@ function pickDialog(list) {
     box.innerHTML = list.map(l => `<label class="pick-row"><input type="checkbox" value="${esc(l.id)}"> ${esc(l.name)} <span class="muted">${l.n} 首</span></label>`).join('')
       + '<label class="pick-row"><input type="checkbox" value="__new"> ＋ 新建歌单…</label>';
     m.querySelector('.modal-box').insertBefore(box, m.querySelector('.modal-acts'));
-    m.classList.remove('hidden');
+    lgModal(true);                        // §9 打开: 缩放 .96→1 / 260ms
     const done = vals => {
       inp.classList.remove('hidden');
       box.remove();
-      m.classList.add('hidden');
+      lgModal(false);                     // §9 关闭: 180ms 之后再 hidden
       $('#modalOk').onclick = null;
       $('#modalCancel').onclick = null;
       resolve(vals);
@@ -3516,7 +3518,7 @@ function askText(title, value, hint) {
     inp.placeholder = hint || '';
     const old = m.querySelector('.modal-pick');
     if (old) old.remove();
-    m.classList.remove('hidden');
+    lgModal(true);                        // §9 打开: 缩放 .96→1 / 260ms
     setTimeout(() => { inp.focus(); inp.select(); }, 40);
     $('#modalOk').onclick = () => { const v = inp.value.trim(); resolve3(v); };
     $('#modalCancel').onclick = () => resolve3(null);
@@ -3526,7 +3528,7 @@ function askText(title, value, hint) {
     };
     function resolve3(v) {
       inp.onkeydown = null;
-      m.classList.add('hidden');
+      lgModal(false);                     // §9 关闭: 180ms
       modalResolve = null;
       resolve(v);
     }
@@ -3534,8 +3536,7 @@ function askText(title, value, hint) {
 }
 function closeCtxKeys() { closeCtx(); }
 function closeModal() {
-  const m = $('#modal');
-  if (m) m.classList.add('hidden');
+  lgModal(false);                         // §9 关闭: 180ms
   $('#modalCancel').onclick = null;
   $('#modalOk').onclick = null;
 }
@@ -3936,22 +3937,50 @@ let lgHookedLoop = 0;                      // 已接入库渲染循环的渲染�
 let lgFallbackRaf = 0;                     // 无 GPU 时的降级循环
 let lgFrames = 0;                          // 库渲染循环跑过的帧数(自建, 供探针比对)
 
-/* 入场动画参数(要调手感就改这三个数) */
-const LG_ENTER = { dur: 300, dy: 9, scale: .972, delayStep: 12, delayMax: 72 };
+/* ---- 动画参数表(要调手感只改这里, 数字对应用户给的规格) --------------------
+   §1 页面切换 300ms / 16px→0 / easeOutCubic
+   §2 推荐卡片 420ms / 24px 起 / .965→1 / 回弹封顶 1.006
+   §6 歌词侧栏 360ms 从右进场    §7 播放队列 350ms 从右进场
+   §8 错峰 20ms 一档, 封顶 100ms, 最多前 8 张可见卡片
+   §9 弹窗 开 260ms(scale .96→1) / 关 180ms —— 时间写在 style.css 的 keyframes 上 */
+const LG_A = {
+  page: { dur: 300, dy: 16 },
+  card: { dur: 420, dy: 24, scale: .965, over: 1.006 },
+  lyric: { dur: 360 },
+  queue: { dur: 350 },
+  stagger: { step: 20, max: 100, count: 8 },
+};
+/* 回弹封顶 1.006 = 缓动峰值 1.1713 乘上 (.965→1) 这 0.035 的行程:
+   cardSpring 的 c1 就取到刚好 1.1713(峰值缩放 1.00599)。lgTick 里还有一道
+   maxScale 硬夹, 所以就算以后改缓动也不会弹过头。 */
+const LG_CARD_C1 = 2.35;
 /* 哪些算"卡片": 与 LG_TARGETS 里那些会挂镜片的元素一致(侧栏/播放栏/面板不算) */
 const LG_ENTER_SEL = '.plcard, .topic, .card, .we-card';
+/* 这些容器里的卡片不走入场动画(侧栏/播放栏/面板/抽屉) */
+const LG_ENTER_SKIP = '#lyricsPane, #qDrawer, .sidebar, footer.player, #ctxMenu';
 /* 滚动容器: 卡片实际被裁在谁里面(不写 overflow 的祖先不用找) */
 const LG_SCROLL_HOST = '.view, .list, #fsLines, .lyrics-body';
+
+/* 「动效」开关 + 系统级 prefers-reduced-motion: 两条都算关动画, 一律直接给终态 */
+function lgMotionOff() {
+  if (document.body.classList.contains('no-motion')) return true;
+  try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }
+  catch (e) { return false; }
+}
 
 function lgEase(kind, t) {
   if (t <= 0) return 0;
   if (t >= 1) return 1;
+  if (kind === 'cardSpring') {             // 卡片缩放: 峰值 1.1713 → 缩放峰值正好 1.006
+    const c1 = LG_CARD_C1, p = t - 1;
+    return 1 + (c1 + 1) * p * p * p + c1 * p * p;
+  }
   if (kind === 'spring') {                 // 轻微回弹: 终点过冲一点点再收住
     const c1 = 1.35, p = t - 1;
     return 1 + (c1 + 1) * p * p * p + c1 * p * p;
   }
   if (kind === 'linear') return t;
-  return 1 - Math.pow(1 - t, 3);           // 与 --arrive 观感一致: 快速起步, 缓收
+  return 1 - Math.pow(1 - t, 3);           // easeOutCubic / --arrive: 快速起步, 缓收
 }
 
 function lgWriteTransform(el, x, y, s) {
@@ -3963,8 +3992,20 @@ function lgWriteTransform(el, x, y, s) {
 }
 
 /* 注册一个"外壳"动画。start 允许在未来(delay), 但初值立刻写下去 ——
-   这样第一帧看到的就是起始位置, 不会先闪一下终点位置。 */
+   这样第一帧看到的就是起始位置, 不会先闪一下终点位置。
+
+   打断规则(§ 动画打断机制):
+   · 同一个元素同一时刻只有一条动画 —— 再调一次就是覆盖 Map 里那一条, 旧的
+     onDone 永远不会触发(所以旧的"关闭动画"不会把重新打开的面板隐藏)。
+   · 覆盖时默认**从当前位置接着走**(fromCurrent): 拿上一帧已经写下去的值当起点,
+     所以快速连点/反复切页不会突然跳回初始位置。
+   · 每个元素一个状态, 不可能有两个动画同时写同一个 transform。 */
 function lgAnimate(el, cfg) {
+  const prev = lgAnims.get(el);
+  const fromCurrent = cfg.fromCurrent !== false;      // 默认续跑
+  const cx = prev && isFinite(prev.curX) ? prev.curX : null;
+  const cy = prev && isFinite(prev.curY) ? prev.curY : null;
+  const cs = prev && isFinite(prev.curS) ? prev.curS : null;
   const a = {
     el,
     // start 不在这里定死: 锚到"真正出帧的那一帧"(见 lgTick)。
@@ -3973,19 +4014,27 @@ function lgAnimate(el, cfg) {
     start: null,
     delay: Math.max(0, cfg.delay || 0),
     duration: Math.max(0, cfg.duration || 0),
-    fromX: cfg.fromX || 0, toX: cfg.toX || 0,
-    fromY: cfg.fromY || 0, toY: cfg.toY || 0,
-    fromScale: cfg.fromScale == null ? 1 : cfg.fromScale,
+    fromX: (fromCurrent && cx !== null) ? cx : (cfg.fromX || 0), toX: cfg.toX || 0,
+    fromY: (fromCurrent && cy !== null) ? cy : (cfg.fromY || 0), toY: cfg.toY || 0,
+    fromScale: (fromCurrent && cs !== null) ? cs : (cfg.fromScale == null ? 1 : cfg.fromScale),
     toScale: cfg.toScale == null ? 1 : cfg.toScale,
-    easeXY: cfg.easeXY || 'arrive',
-    easeScale: cfg.easeScale || 'arrive',
+    easeXY: cfg.easeXY || 'easeOutCubic',
+    easeScale: cfg.easeScale || 'easeOutCubic',
+    maxScale: cfg.maxScale == null ? null : cfg.maxScale,
+    curX: null, curY: null, curS: null,
     onDone: cfg.onDone || null,
   };
   // 动画期间先关掉元素自己的 CSS transform 过渡: 我们每帧都在写值, 再叠一层
   // .22s 过渡, 视觉落点会比曲线慢两百来毫秒(玻璃跟着 rect 走所以不会脱节, 但会发闷)。
   // 结束时会把它原样还回去, hover/按压的手感不受影响。
-  a.prevTransition = el.style.transition;
+  // 原值只在**第一次**动这个元素时取: 半路被打断再注册时, 元素上留着的
+  // transition:none / will-change:transform 是我们自己刚写的, 继承上一条的原始值,
+  // 否则收尾会把"临时关掉的过渡"当成原状还回去 —— 那张卡的 hover 过渡就永久没了。
+  a.prevTransition = prev ? prev.prevTransition : el.style.transition;
   el.style.transition = 'none';
+  // 只有真正在动的这一段时间才给 will-change, 收尾就摘掉 —— 不做永久提升
+  a.prevWill = prev ? prev.prevWill : (el.style.willChange || '');
+  el.style.willChange = 'transform';
   lgAnims.set(el, a);
   lgWriteTransform(el, a.fromX, a.fromY, a.fromScale);
   lgEnsureLoop();
@@ -3995,7 +4044,13 @@ function lgCancelAnim(el) {
   const a = lgAnims.get(el);
   if (!a) return;
   lgAnims.delete(el);
-  lgRestoreTransform(el, a.prevTransition);   // 中途取消也要把内联样式和过渡还回去
+  lgReleaseStyles(el, a);                     // 中途取消也要把内联样式/过渡/will-change 还回去
+  // 入场登记也要一起撤销: 否则被取消过的卡片会被当成"还在入场", 永远轮不到下一次
+  if (lgEntering.has(el)) {
+    lgEntering.delete(el);
+    el.classList.remove('lg-enter');
+    el.style.removeProperty('--lg-delay');
+  }
 }
 
 /* 动画收尾: 去掉内联 transform, 并且这一次样式重算不带过渡
@@ -4008,29 +4063,69 @@ function lgRestoreTransform(el, prevTransition) {
   el.style.transition = prev;
 }
 
+/* 收尾(动画正常结束或中途取消)统一走这里: 临时资源全部还回去(性能要求 6) */
+function lgReleaseStyles(el, a) {
+  lgRestoreTransform(el, a ? a.prevTransition : undefined);
+  if (a && a.prevWill !== undefined) el.style.willChange = a.prevWill;
+}
+
+/* DOM 被移除的元素必须离开动画表(性能要求 6 / 打断机制), 顺手把临时样式摘掉 */
+function lgDropDisconnected() {
+  if (!lgAnims.size) return 0;
+  let n = 0;
+  for (const [el, a] of lgAnims) {
+    if (el.isConnected) continue;
+    lgAnims.delete(el);
+    if (a.prevWill !== undefined) el.style.willChange = a.prevWill;
+    n++;
+  }
+  return n;
+}
+
+/* 已经藏起来(.hidden 子树里)的元素就别再烧动画了 —— 看不见的地方不需要每帧写
+   变换、也不需要每帧重画它的镜片(性能要求 4)。切视图/关面板时清一次。
+   注意: 只丢"隐藏"的; 正在出场的那个视图和它的卡片不受影响。 */
+function lgDropHiddenAnims() {
+  if (!lgAnims.size) return 0;
+  let n = 0;
+  for (const [el] of lgAnims) {
+    if (el.isConnected && !(el.closest && el.closest('.hidden'))) continue;
+    lgCancelAnim(el);
+    n++;
+  }
+  return n;
+}
+
 /* 每帧: ① 算进度 → ② 批量写位置/缩放 → (库随后读几何) */
 function lgTick(now) {
   if (!lgAnims.size) return;
   const writes = [];
   for (const [el, a] of lgAnims) {
+    if (!el.isConnected) { lgAnims.delete(el); continue; }   // 已经从 DOM 里拿掉的不再管
     if (a.start === null) a.start = now + a.delay;   // 第一帧才起表
     let t = a.duration <= 0 ? 1 : (now - a.start) / a.duration;
     if (!isFinite(t)) t = 1;              // 时间异常宁可立刻收尾, 也不把卡片冻在半路
     const tt = t < 0 ? 0 : (t > 1 ? 1 : t);
+    const eXY = lgEase(a.easeXY, tt);
+    let s = a.fromScale + (a.toScale - a.fromScale) * lgEase(a.easeScale, tt);
+    if (a.maxScale != null && s > a.maxScale) s = a.maxScale;    // 回弹封顶(§2 的 1.006)
     writes.push([el, a,
-      a.fromX + (a.toX - a.fromX) * lgEase(a.easeXY, tt),
-      a.fromY + (a.toY - a.fromY) * lgEase(a.easeXY, tt),
-      a.fromScale + (a.toScale - a.fromScale) * lgEase(a.easeScale, tt),
-      tt]);
+      a.fromX + (a.toX - a.fromX) * eXY,
+      a.fromY + (a.toY - a.fromY) * eXY,
+      s, tt]);
   }
-  for (const w of writes) lgWriteTransform(w[0], w[2], w[3], w[4]);   // 批量写, 不夹读
+  // 批量写, 不夹读 —— 值先全部算完, 这里只落 style
+  for (const w of writes) {
+    lgWriteTransform(w[0], w[2], w[3], w[4]);
+    w[1].curX = w[2]; w[1].curY = w[3]; w[1].curS = w[4];   // 记下当前位置: 下一段动画从这里续
+  }
   for (const w of writes) {
     if (w[5] < 1) continue;
     lgAnims.delete(w[0]);
     const a = w[1];
     if (a.onDone) { try { a.onDone(); } catch (e) { } }
     // 收尾由管理器统一负责: 清掉内联 transform, 并把动画期间关掉的那个过渡原样还回去
-    lgRestoreTransform(w[0], a.prevTransition);
+    lgReleaseStyles(w[0], a);
   }
 }
 
@@ -4202,35 +4297,116 @@ function lgReveal(root) {
   try { primary.render(); return true; } catch (e) { return false; }
 }
 
-/* ⑦ 入场动画: 只动外壳位置/缩放 + 内容层淡入(内容那层是 CSS, 见 style.css .lg-enter) */
+/* §1 页面切换: 整页从下方 16px 滑到位, 300ms easeOutCubic。
+   只写容器的 transform —— 玻璃参数、模糊、材质一律不碰。 */
+function lgPageIn(view) {
+  if (!view || !view.nodeType) return 0;
+  if (lgMotionOff()) { lgRestoreTransform(view); return 0; }
+  lgAnimate(view, {
+    duration: LG_A.page.dur, fromY: LG_A.page.dy, toY: 0,
+    fromScale: 1, toScale: 1, easeXY: 'easeOutCubic', easeScale: 'linear',
+  });
+  return 1;
+}
+
+/* ⑦ 入场动画(§2 卡片 / §8 错峰): 只动外壳位置+缩放, 内容层淡入交给 CSS(.lg-enter)。
+   · 只挑**首屏可见**的卡片, 不可见的一张都不动(性能要求 4)
+   · 最多前 8 张参与错峰, 间隔 20ms、封顶 100ms; 第 9 张往后保持原样直接显示
+   · 材质层全程不动: 卡片自己的 backdrop-filter / 底色 / 颗粒一个字节都不改 */
 function lgEnterCards(root) {
   if (!root || !root.querySelectorAll) return 0;
-  if (document.body.classList.contains('no-motion')) return 0;   // 尊重「动效」开关
-  const list = [...root.querySelectorAll(LG_ENTER_SEL)].filter(el =>
-    el.isConnected && !lgEntering.has(el) && !lgAnims.has(el) &&
-    !el.closest('.hidden') && !el.closest('#lyricsPane, #qDrawer, .sidebar, footer.player'));
+  if (lgMotionOff()) return 0;                   // 关动效 / prefers-reduced-motion
+  const cfg = LG_A.card, st = LG_A.stagger;
+  const list = [];
+  for (const el of root.querySelectorAll(LG_ENTER_SEL)) {
+    if (!el.isConnected || lgEntering.has(el) || lgAnims.has(el)) continue;
+    if (el.closest('.hidden') || el.closest(LG_ENTER_SKIP)) continue;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 1) || !(r.height > 1)) continue;
+    if (lgOutOfScrollClip(el, r)) continue;      // 滚在视口外/零尺寸: 不动它
+    list.push(el);
+    if (list.length >= st.count) break;
+  }
   let i = 0;
   for (const el of list) {
-    const r = el.getBoundingClientRect();
-    if (!(r.width > 1) || !(r.height > 1)) continue;   // 隐藏/零尺寸的不动
-    const delay = Math.min(LG_ENTER.delayMax, i * LG_ENTER.delayStep);
+    const delay = Math.min(st.max, i * st.step);
     i++;
     lgEntering.add(el);
     el.classList.add('lg-enter');
+    el.style.setProperty('--lg-delay', delay + 'ms');   // 内容层跟着自己的档期淡入
     lgAnimate(el, {
       delay,
-      duration: LG_ENTER.dur,
-      fromY: LG_ENTER.dy, toY: 0,
-      fromScale: LG_ENTER.scale, toScale: 1,
-      easeXY: 'arrive', easeScale: 'spring',
+      duration: cfg.dur,
+      fromY: cfg.dy, toY: 0,
+      fromScale: cfg.scale, toScale: 1,
+      easeXY: 'easeOutCubic',        // 位移不弹, 稳稳落到位置
+      easeScale: 'cardSpring',       // 只有缩放轻微回弹, 峰值封在 1.006
+      maxScale: cfg.over,
       onDone() {
         lgEntering.delete(el);
         el.classList.remove('lg-enter');
+        el.style.removeProperty('--lg-delay');
       },
     });
   }
   if (i) lgEnsureLoop();
   return i;
+}
+
+/* 面板滑动(§6 歌词侧栏 / §7 播放队列): 整块面板从右侧滑进/滑出, 玻璃跟着面板走。
+   · 起点取"当前真实位置": 连点开关时接着走, 不回跳
+   · 每条动画带一个代次号, 关闭动画只有在"期间没人重新打开"时才真正隐藏面板
+   · 面板自己的磨砂是 CSS backdrop-filter, 随元素一起移动, 全程完整 */
+function lgSlidePanel(panel, open, dur, onClosed) {
+  if (!panel || !panel.nodeType) return 0;
+  const gen = (panel._lgGen = (panel._lgGen || 0) + 1);
+  const w = Math.max(1, Math.round(panel.offsetWidth || panel.getBoundingClientRect().width || 300));
+  if (lgMotionOff()) {                            // 关动效: 直接给终态
+    if (lgAnims.has(panel)) lgCancelAnim(panel);
+    lgRestoreTransform(panel);
+    if (!open && onClosed) onClosed();
+    return 0;
+  }
+  const live = lgAnims.get(panel);
+  lgAnimate(panel, {
+    duration: dur,
+    fromX: live && isFinite(live.curX) ? live.curX : (open ? w : 0),
+    toX: open ? 0 : w,
+    fromY: 0, toY: 0, fromScale: 1, toScale: 1,
+    easeXY: 'easeOutCubic', easeScale: 'linear',
+    onDone() {
+      if (panel._lgGen !== gen) return;           // 期间被重新打开 → 这条关闭作废
+      if (!open && onClosed) onClosed();
+    },
+  });
+  return 1;
+}
+
+/* §9 弹窗开合: 打开时加 .open(缩放 .96→1, 260ms), 关闭时加 .closing(180ms),
+   等 CSS 那 180ms 跑完再真正 hidden —— 期间要是又打开了, 老动画不会把它藏掉。 */
+function lgModal(show) {
+  const m = $('#modal');
+  if (!m) return 0;
+  const gen = (m._lgGen = (m._lgGen || 0) + 1);
+  if (show) {
+    m.classList.remove('hidden', 'closing');
+    m.classList.add('open');
+    void m.offsetWidth;                           // 让 modalIn 从这一帧就开始
+    lgReveal(m);                                  // 弹窗里的玻璃盒同帧对齐几何
+    return 1;
+  }
+  m.classList.remove('open');
+  const box = m.querySelector('.modal-box');
+  const fin = () => {
+    if (m._lgGen !== gen) return;
+    m.classList.add('hidden');
+    m.classList.remove('closing');
+  };
+  if (lgMotionOff() || !box || !box.getAnimations) { fin(); return 0; }
+  m.classList.add('closing');
+  const exit = box.getAnimations().find(a => a.animationName === 'modalOut');
+  if (exit) exit.finished.then(fin, fin); else fin();
+  return 1;
 }
 
 /* 异步渲染出来的卡片(拉歌单/搜索/推荐回来才插 DOM)也走同一套: 插进去的当帧就挂镜片+画 */
@@ -4239,13 +4415,18 @@ function lgObserveViews() {
   if (lgViewObs || typeof MutationObserver === 'undefined') return;
   lgViewObs = new MutationObserver(muts => {
     const roots = new Set();
+    let removed = false;
     for (const m of muts) {
+      if (m.removedNodes && m.removedNodes.length) removed = true;
       for (const n of m.addedNodes) {
         if (!n || n.nodeType !== 1) continue;
         if (n.matches && n.matches(LG_ENTER_SEL)) { if (n.parentElement) roots.add(n.parentElement); }
         else if (n.querySelector && n.querySelector(LG_ENTER_SEL)) roots.add(n);
       }
     }
+    // 列表被整块重渲染时, 旧卡片已经不在文档里了 —— 立刻从动画表里摘掉,
+    // 否则它们会一直占着 Map(虽然 lgTick 也会兜底清理)
+    if (removed) lgDropDisconnected();
     if (!roots.size) return;
     for (const r of roots) { lgReveal(r); lgEnterCards(r); }
   });

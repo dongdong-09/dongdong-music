@@ -439,14 +439,15 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
   /* [本地补丁] 和 .glass 同一条刻度(原来写死 14px), 同样从一开始就带 !important */
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
-  transition: transform .22s var(--arrive), box-shadow .22s var(--ease), border-color .2s;
+  /* [本地补丁·二阶段] 同 .plcard: 悬停 200ms 上移 4px / 1.012, 释放 280ms 带轻微回弹 */
+  transition: transform 280ms var(--spring-soft), box-shadow 240ms var(--ease), border-color .2s;
 }
 .topic::before {
   content: ''; position: absolute; inset: -40% -10% auto -10%; height: 150%;
   background: radial-gradient(circle at 30% 0%, hsl(var(--hue, 268) 90% 62% / .55), transparent 62%);
   opacity: .75; transition: opacity .3s, transform .5s var(--ease);
 }
-.topic:hover { transform: translateY(-3px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .4), 0 0 0 1px rgba(255, 255, 255, .14); }
+.topic:hover { transform: translateY(-4px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .4), 0 0 0 1px rgba(255, 255, 255, .14); transition-duration: 200ms, 240ms, 200ms; }
 .topic:hover::before { opacity: 1; transform: scale(1.1); }
 .topic .emoji { position: relative; font-size: 22px; }
 .topic .tt { position: relative; font-size: 15px; font-weight: 600; margin-top: 6px; color: #fff; }
@@ -535,7 +536,10 @@ input[type=range]:hover::-webkit-slider-thumb { transform: scale(1.25); }
 .lyrics.closing, .qdrawer.closing, .fs.closing { pointer-events: none; }
 .lyrics.closing > :is(.lyrics-head, .lyrics-body),
 .qdrawer.closing > :is(.qd-head, .qd-list, .empty) {
-  animation: panelOut .15s ease-in forwards;
+  /* [本地补丁·二阶段] 关面板改成"整块往右滑出"(§6/§7, 见 app.js lgSlidePanel):
+     内容层再单独淡出的话, 前 150ms 就把标题和正文淡没了, 剩下 200ms 是空玻璃盒
+     在滑 —— 难看。现在内容跟着面板一起走, 滑完才 hidden。 */
+  animation: none;
 }
 @keyframes panelIn {
   from { opacity: .25; transform: translate3d(16px, 0, 0); }
@@ -752,11 +756,13 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
 .plcard {
   position: relative; border: 0; padding: 0; cursor: pointer; text-align: left;
   border-radius: 16px; overflow: hidden; background: rgba(255, 255, 255, .05);
-  transition: transform .22s var(--arrive), box-shadow .22s var(--ease);
+  /* [本地补丁·二阶段] 基础态 = "释放": 280ms + --spring-soft(松手带一点点回弹);
+     hover/active 各自覆盖时长, 见下面的 .plcard:hover 和 1090 那组按下规则 */
+  transition: transform 280ms var(--spring-soft), box-shadow 240ms var(--ease);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
 }
-.plcard:hover:not(:active) { transform: translateY(-3px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .42); }
+.plcard:hover:not(:active) { transform: translateY(-4px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .42); transition-duration: 200ms, 240ms; }
 .plcard .pc-art {
   position: relative; width: 100%; aspect-ratio: 1 / 1; background-size: cover; background-position: center;
   display: grid; place-items: center; font-size: 34px; color: rgba(255, 255, 255, .5);
@@ -1087,8 +1093,9 @@ body.liquid-on [class*="liquid" i]:not(#cvMain):not(#cvFs) {
 }
 
 /* ---- 鼠标按下去也要有反应（卡片 / 方块栏目 / 列表行 / 歌单 / 更新日志条目） ---- */
-.card:active { transform: scale(.996); }
-.topic:active, .plcard:active, .we-card:active { transform: scale(.985); transition-duration: .09s; }
+/* 按下(§4) 90ms: 小卡片到 .975; 大面板 .card 只到 .996(整块 600px 缩 2.5% 会晃得廉价) */
+.card:active { transform: scale(.996); transition-duration: 90ms; }
+.topic:active, .plcard:active, .we-card:active { transform: scale(.975); transition-duration: 90ms; }
 .nav-item:active { transform: translateX(3px) scale(.97); }
 .pl-item:active, .cl-head:active, .row:active, .qd-item:active { transform: scale(.988); }
 .swatch:active { transform: scale(.86); }
@@ -1253,6 +1260,23 @@ body.no-motion .bg-pic.drift > img { animation: none; }
    .frost 是材质层, 必须排除掉。 */
 @keyframes lgContentIn { from { opacity: 0; } to { opacity: 1; } }
 .lg-enter > *:not(.frost) {
-  animation: lgContentIn .26s var(--arrive) backwards;
+  /* 档期用 --lg-delay: app.js 给每张卡片写的错峰时间(0/20/40…100ms),
+     这样内容淡入和外壳起步是同一刻, 等 100ms 的那张不会先亮着再动 */
+  animation: lgContentIn .34s var(--arrive) var(--lg-delay, 0ms) backwards;
 }
 body.no-motion .lg-enter > *:not(.frost) { animation: none !important; }
+
+/* ---------------- [本地补丁] 第二阶段的动效规格 ----------------
+   悬停 200ms / 上移 4px / 1.012; 按下 90ms / .975; 释放 280ms 轻微弹性恢复。
+   这三条落在 .topic(435 起) / .plcard(752 起) 和 1090 那组 :active 规则上 ——
+   基础态就是"释放"那条(280ms + --spring-soft 那点回弹), hover/active 各自覆盖
+   transition-duration: 于是进入快、松开慢, 松手那下带一点回弹。
+   这里只管 CSS 交互态; 入场那 420ms 期间 app.js 会给元素内联 transition:none,
+   两者不会同时写同一个 transform。 */
+
+/* §9 弹窗: 开 260ms 缩放 .96→1; 关 180ms。
+   只动 .modal-box 的 transform —— 玻璃盒子的 opacity 全程是 1, 材质第一帧就完整。 */
+@keyframes modalIn { from { transform: scale(.96); } to { transform: none; } }
+@keyframes modalOut { to { transform: scale(.97); } }
+.modal.open > .modal-box { animation: modalIn 260ms var(--arrive) backwards; }
+.modal.closing > .modal-box { animation: modalOut 180ms ease-in forwards; }
