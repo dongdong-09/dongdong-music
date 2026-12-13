@@ -22,6 +22,7 @@ const S = {
   tasteOpen: false,
   topicLoading: new Set(),
   fs: false, inited: false, audioReady: false,
+  mine: null,
 };
 
 const audio = $('#audio');
@@ -209,7 +210,7 @@ function visLoop(ts) {
 }
 
 /* ---------------------------------------------------------------- 视图切换 */
-const VIEW_ORDER = ['reco', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'];
+const VIEW_ORDER = ['reco', 'mine', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'];
 function showView(v) {
   const changed = S.view !== v;
   const dir = VIEW_ORDER.indexOf(v) < VIEW_ORDER.indexOf(S.view) ? 'up' : 'down';
@@ -228,6 +229,7 @@ function showView(v) {
   if (changed) lgRowsIn(v);
   lgSync();
   if (v === 'reco') loadReco();
+  if (v === 'mine') loadMine();
   if (v === 'tasks') pollTasks(true);
   if (v === 'library') loadLibrary();
   if (v === 'pl') loadPlGrid();
@@ -263,7 +265,7 @@ function restoreRoute() {
   const raw = (location.hash || '').replace(/^#/, '');
   if (!raw) return;
   const [view, query] = raw.split('?');
-  if (!['reco', 'search', 'tasks', 'library', 'pl', 'settings', 'about'].includes(view)) return;
+  if (!['reco', 'mine', 'search', 'tasks', 'library', 'pl', 'settings', 'about'].includes(view)) return;
   const jid = query ? new URLSearchParams(query).get('job') : '';
   if (view === 'search' && jid) {
     S.jid = jid;
@@ -274,7 +276,696 @@ function restoreRoute() {
   }
 }
 
-/* ---------------------------------------------------------------- 音源 */
+/* ============================================================
+   我的（QQ 音乐账号：扫码登录 / 歌单 / 我喜欢 / 每日推荐 / 私人FM）
+   接口契约见后端 /api/account/*
+   ============================================================ */
+const MINE_EMPTY = () => ({
+  ready: false, loading: false, expire: false, account: null,
+  created: [], fav: [], liked: null, dir: '', dirId: '', dirTracks: [], dirTotal: 0, dirMore: false, dailyOpen: false,
+  daily: [], dailyDate: '', fm: [], played: 0, real: '', pool: new Map(),
+  qr: null, qrEnd: 0, qrExpired: false, qrFail: false,
+});
+const MINE_PAGE = 50;        // 歌单一次拉多少首（滚到底 / 加载更多再拉下一页）
+const MINE_FM_N = 20;        // 私人FM 一批多少首
+const MINE_FM_LOW = 3;       // 队列里剩这么少就悄悄续一批
+const mineResolving = new Set();   // 正在解析的曲目（key 用 mineSig）
+const mineRetried = new Set();     // 已经换过一次源还找不到的曲目
+/* QQ 给不出稳定 sid（mid 才是曲目 id）时用 歌名|歌手 当行内 key，和 Python 端 item_key 一致 */
+const mineSig = t => t.sig || t.mid || t.songId || plKey(t.name, t.singer);
+function minePoolAdd(m, list) {
+  (list || []).forEach(t => { if (t && t.sid) m.pool.set(mineSig(t), t); });
+}
+/* 解析过的曲目：在线了 → 可播；解析到底还没有直链 → 置灰「没找到」 */
+function mineNoRes(t) {
+  const it = t && S.mine && S.mine.pool.get(mineSig(t));
+  if (!it || it.stream || it.pending || it.defer) return false;
+  if (it.sid && mineResolving.has(it.sid)) return false;
+  return true;
+}
+/* 可视区的行顺手让后端解析：和推荐页共用同一套懒解析（滚到哪解析哪），
+   这里登记新行再踢一脚 flush，让头几屏不用等滚动就开始解析 */
+function mineResolve() {
+  ensureLazyObs();
+  clearTimeout(mineResolve._t);
+  mineResolve._t = setTimeout(() => { scheduleLazyFlush(); refreshMineRows(); }, 400);
+}
+/* 在「我的」页里时，每几秒对一下解析结果（解析好的行自己亮起来 / 没找到的置灰） */
+function mineTick() {
+  if (!$('#view-mine') || $('#view-mine').classList.contains('hidden')) return;
+  const m = S.mine;
+  if (!m || !m.account) return;
+  renderMineFm();
+  refreshMineRows();
+  minePrefetch(m.dirTracks.length ? m.dirTracks : m.fm);
+}
+/* 记住上次展开的那张歌单（下次进这一页还是它） */
+function saveMinePref(patch) {
+  let p = prefs().mine;
+  if (!p || typeof p !== 'object') p = {};
+  Object.assign(p, patch);
+  remember('mine', p);
+}
+
+async function loadMine() {
+  if (S.mine && S.mine.ready) { renderMine(); return; }
+  S.mine = MINE_EMPTY();
+  $('#mineLoading').classList.remove('hidden');
+  try {
+    const d = await post('/api/account/status');
+    S.mine.ready = true;
+    applyMineStatus(d);
+  } catch (err) {
+    S.mine.ready = true;
+    S.mine.expire = true;
+    renderMine();
+  }
+}
+function applyMineStatus(d) {
+  const qq = (d && d.platforms && d.platforms.qq) || {};
+  // 从未登录的机器后端也是 loggedIn:false，只有 savedAt>0 才是"曾经登录过" —— 别把初始态当失效
+  const everLogged = (+qq.savedAt > 0) || !!(S.mine.account && S.mine.account.logged);
+  S.mine.account = pickQq(qq, S.mine.account);
+  if (S.mine.account) {
+    S.mine.account.logged = true;
+    S.mine.expire = false;
+    renderMine();
+    loadMineLists();
+    return;
+  }
+  S.mine.expire = everLogged;         // 曾经登录过才算"失效"
+  stopQrPoll();                       // 没登录：二维码那一摊收干净，回到初始态/失效态卡片
+  renderMine();
+}
+function pickQq(q, old) {
+  if (!q || !q.loggedIn) return null;
+  const prev = old || {};
+  return {
+    nickname: q.nickname || prev.nickname || 'QQ 音乐用户',
+    avatar: q.avatar || q.avatarUrl || prev.avatar || '',
+    uinMasked: q.uinMasked || q.uin || prev.uinMasked || '',
+    vipType: (q.vipType == null ? prev.vipType : q.vipType),
+    savedAt: +q.savedAt || +prev.savedAt || 0,
+    logged: true,
+  };
+}
+/* 任何一个接口回 "没登录" 都从这里走：页内直接变成重新扫码，不静默失败 */
+function mineExpired() {
+  stopQrPoll();
+  S.mine.expire = true;
+  S.mine.account = null;
+  S.mine.created = []; S.mine.fav = []; S.mine.liked = null;
+  S.mine.daily = []; S.mine.fm = []; S.mine.dirTracks = []; S.mine.pool.clear();
+  renderMine();
+  toast('QQ 音乐登录已失效，重新扫码一次');
+}
+
+/* ---- 账号状态 / 歌单 ---- */
+async function loadMineLists() {
+  if (!S.mine.account) { S.mine.expire = true; renderMine(); return; }
+  try {
+    const d = await post('/api/account/qq/playlists');
+    if (d.loggedIn === false || d.state === 'expired') { mineExpired(); return; }
+    const created = Array.isArray(d.created) ? d.created : [];
+    const fav = Array.isArray(d.fav) ? d.fav : [];
+    const liked = (d.liked && typeof d.liked === 'object') ? d.liked : null;
+    const first = !S.mine.real;
+    S.mine.real = [created.map(x => x.id).join(','), fav.map(x => x.id).join(','), liked ? (liked.dirid || 0) : -1].join('|');
+    S.mine.created = created;
+    S.mine.fav = fav;
+    S.mine.liked = liked;
+    if (first) await loadMineDaily();
+    renderMine();
+  } catch (err) {
+    toast('歌单读取失败: ' + err.message);
+    renderMine();
+  }
+}
+/* 歌单曲目 / 每日推荐 / 私人FM 都是同一份曲目形状 */
+async function mineFetchTracks(path, body) {
+  const d = await post(path, body || {});
+  if (d.loggedIn === false || d.state === 'expired') throw Object.assign(new Error('expired'), { expired: true });
+  return {
+    tracks: Array.isArray(d.tracks) ? d.tracks : [],
+    total: d.total || 0, name: d.name || '',
+  };
+}
+async function loadMineDaily() {
+  try {
+    const d = await post('/api/account/qq/daily');
+    if (d.loggedIn === false || d.state === 'expired') { mineExpired(); return; }
+    const tracks = Array.isArray(d.tracks) ? d.tracks : [];
+    tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    S.mine.daily = tracks;
+    S.mine.dailyDate = d.date || '';
+    minePoolAdd(S.mine, tracks);
+  } catch (err) {
+    if (err.expired) mineExpired();
+  }
+}
+
+/* ---- 渲染 ---- */
+function renderMine() {
+  const m = S.mine;
+  if (!m) return;
+  $('#mineLoading').classList.add('hidden');
+  const login = $('#mineLogin'), body = $('#mineBody');
+  const needLogin = !!m.expire || !m.account;
+  login.classList.toggle('hidden', !needLogin);
+  body.classList.toggle('hidden', needLogin);
+  if (needLogin) { renderMineLogin(m); return; }
+
+  const a = m.account;
+  const ava = $('#mineAva');
+  ava.style.backgroundImage = a.avatar ? `url("${a.avatar}")` : '';
+  ava.textContent = a.avatar ? '' : '♪';
+  $('#mineNick').textContent = a.nickname || 'QQ 音乐用户';
+  const tags = [];
+  if (a.uinMasked) tags.push('QQ ' + a.uinMasked);
+  tags.push(a.vipType ? (typeof a.vipType === 'string' ? a.vipType : 'VIP') : '普通账号');
+  $('#mineSub').textContent = tags.join(' · ');
+
+  renderMineCards($('#mineCreated'), $('#mineCreatedEmpty'), m.created, 'created');
+  $('#mineCreatedN').textContent = m.created.length ? `${m.created.length} 张` : '—';
+  renderMineCards($('#mineFav'), $('#mineFavEmpty'), m.fav, 'fav');
+
+  if (m.liked) {
+    const lk = m.liked;
+    $('#mineLikedCards').innerHTML = `
+      <div class="card glass">
+        <h3>${esc(lk.name || '我喜欢的音乐')}</h3>
+        <p class="muted">${lk.trackCount == null ? '—' : lk.trackCount + ' 首'}${lk.dirid ? ' · dirid ' + esc(String(lk.dirid)) : ''} · 手机上加过心的都在这儿</p>
+        <div class="row mine-open">
+          <span class="muted grow">点右边的「展开曲目」在页里翻，不用跳走。</span>
+          <button class="ghost" id="mineLikedRefresh">刷新</button>
+        </div>
+      </div>`;
+    const dl = $('#mineLikedRefresh'); if (dl) dl.onclick = () => loadMineLists();
+  } else {
+    $('#mineLikedCards').innerHTML = '<div class="card glass"><h3>我喜欢的音乐</h3><p class="muted">这个账号下没读到「我喜欢」。</p></div>';
+  }
+
+  renderMineRows($('#mineTracks'), m.dirTracks);
+  $('#mineTracks').classList.toggle('hidden', !(m.dir && (m.dirTracks.length || m.loadingDir)));
+  if (m.liked) {
+    $('#mineLikedInfo').textContent = m.dir === 'liked'
+      ? `已展开 ${m.dirTracks.length}${m.dirTotal ? ' / ' + m.dirTotal : ''} 首`
+      : `共 ${m.liked.trackCount == null ? '—' : m.liked.trackCount} 首，点「展开曲目」在页里看`;
+    $('#mineLikedRow').classList.remove('hidden');
+  } else {
+    $('#mineLikedRow').classList.add('hidden');
+  }
+  $('#mineLikedOpen').textContent = (m.dir === 'liked' && m.dirTracks.length && !m.dirMore) ? '收起' : '展开曲目';
+
+  renderMineDaily();
+  renderMineFm();
+
+  $('#mineTracksMore').classList.toggle('hidden', !m.dirMore);
+}
+function renderMineLogin(m) {
+  const box = $('#mineQrBody'), btn = $('#mineQrBtn'), rf = $('#mineQrRefresh');
+  box.classList.toggle('hidden', !m.qr);
+  btn.classList.toggle('hidden', !!m.qr);
+  btn.textContent = m.expire ? '重新扫码登录' : '扫码登录';
+  rf.classList.toggle('hidden', !(m.qr && (m.qrExpired || m.qrFail)));
+  if (!m.qr) {
+    $('#mineLoginHint').textContent = m.expire
+      ? '登录已失效，点这里重新扫码：扫完这一页会自动变回账号数据。'
+      : '用手机 QQ 扫码登录，登录后这里会显示你的歌单、我喜欢、每日推荐和私人FM';
+  }
+}
+function renderMineCards(box, emptyBox, lists, kind) {
+  box.innerHTML = '';
+  if (!lists || !lists.length) { emptyBox.classList.remove('hidden'); return; }
+  emptyBox.classList.add('hidden');
+  lists.forEach((l, i) => box.appendChild(mineCard(l, i, kind)));
+}
+function mineCard(l, i, kind) {
+  const el = document.createElement('button');
+  el.className = 'plcard';
+  el.style.setProperty('--i', i);
+  el.dataset.id = l.id;
+  el.dataset.kind = kind;
+  const cover = l.cover || '';
+  el.innerHTML = `
+    <div class="pc-art" style="${cover ? `background-image:url("${esc(cover)}")` : ''}">${cover ? '' : '♪'}
+      <span class="pc-play"><svg viewBox="0 0 24 24" class="solid" width="16" height="16"><path d="M8 5l11 7-11 7z"/></svg></span>
+    </div>
+    <div class="tile-copy">
+      <div class="pc-name">${esc(l.name || '未命名歌单')}</div>
+      <div class="pc-sub">${l.trackCount == null ? '—' : l.trackCount + ' 首'}${l.creator ? ' · ' + esc(l.creator) : ''}</div>
+    </div>`;
+  el.querySelector('.pc-play').onclick = e => { e.stopPropagation(); minePlayAll(kind, l); };
+  el.onclick = () => mineOpenList(kind, l);
+  return el;
+}
+function mineRow(t) {
+  const el = document.createElement('div');
+  const state = mineRowState(t);
+  el.className = 'row mine-track' + (state === 'nores' ? ' nores' : '');
+  el.dataset.k = mineSig(t);
+  el._track = t;
+  const cover = t.cover || '';
+  el.innerHTML = `
+    <div class="thumb" style="${cover ? `background-image:url("${esc(cover)}")` : ''}">${cover ? '' : '♪'}
+      <span class="eq" aria-hidden="true"><i></i><i></i><i></i></span></div>
+    <div class="col-main">
+      <div class="name">${esc(t.name || '未知歌曲')}${state === 'nores' ? '<i class="tag warn">没找到</i>' : ''}</div>
+      <div class="sub">${esc(t.singer || '未知歌手')}${t.album ? ' · ' + esc(t.album) : ''}</div>
+    </div>
+    <div class="col-dur">${t.durationS ? fmtTime(t.durationS) : '—'}</div>
+    <div class="row-act">
+      ${heartHtml({ name: t.name, singer: t.singer })}
+      <button class="icon sm" data-act="play" title="播放"><svg viewBox="0 0 24 24" class="solid"><path d="${PLAY_PATH}"/></svg></button>
+    </div>`;
+  const song = { name: t.name, singer: t.singer, album: t.album, durationS: t.durationS || 0, coverUrl: t.cover || '' };
+  el.querySelector('[data-heart]').onclick = e => { e.stopPropagation(); toggleLike(song, null, e.currentTarget); };
+  const pb = el.querySelector('[data-act=play]');
+  pb.onclick = e => { e.stopPropagation(); playMineTrack(t, el); };
+  el.ondblclick = () => playMineTrack(t, el);
+  el.onclick = () => { if (mineNoRes(t)) toast('这首没找到，点它换源重试'); };
+  return el;
+}
+/* 一行的三种样子：正常 / 正在解析 / 没找到（没找到的置灰，点它换源重试） */
+function mineRowState(t) {
+  if (mineResolving.has(mineSig(t))) return 'pending';
+  return mineNoRes(t) ? 'nores' : '';
+}
+function mineFillRow(el, t) {
+  const state = mineRowState(t);
+  el.classList.toggle('nores', state === 'nores');
+  el.classList.toggle('pending', state === 'pending');
+  const tag = el.querySelector('.name .tag');
+  if (state === 'nores' && (!tag || !tag.classList.contains('warn'))) {
+    if (tag) tag.remove();
+    el.querySelector('.name').insertAdjacentHTML('beforeend', '<i class="tag warn">没找到</i>');
+  } else if (state !== 'nores' && tag) {
+    tag.remove();
+  }
+}
+function renderMineRows(box, list) {
+  box.innerHTML = '';
+  if (!list || !list.length) return;
+  const frag = document.createDocumentFragment();
+  list.forEach((t, i) => {
+    const el = mineRow(t);
+    if (i < 10) el.style.setProperty('--i', i);
+    frag.appendChild(el);
+  });
+  box.appendChild(frag);
+  mineResolve();
+}
+function refreshMineRows() {
+  ['#mineTracks', '#mineDailyList', '#mineFmList'].forEach(sel => {
+    const box = $(sel); if (!box) return;
+    const list = sel === '#mineTracks' ? S.mine.dirTracks : sel === '#mineDailyList' ? S.mine.daily : S.mine.fm;
+    [...box.children].forEach((el, i) => { if (list[i]) { mineFillRow(el, list[i]); el.classList.toggle('playing', isMineCur(list[i])); } });
+  });
+}
+function isMineCur(t) {
+  const c = S.cur;
+  return !!(c && c.kind === 'net' && c.sid && S.mine.pool.get(mineSig(t)) && S.mine.pool.get(mineSig(t)).sid === c.sid);
+}
+function renderMineDaily() {
+  const m = S.mine;
+  renderMineRows($('#mineDailyList'), m.daily);
+  $('#mineDailyN').textContent = m.daily.length ? `${m.dailyDate ? m.dailyDate + ' · ' : ''}${m.daily.length} 首` : '—';
+  $('#mineDailyInfo').textContent = m.daily.length ? `今天挑了 ${m.daily.length} 首，点「展开曲目」看列表。` : '每日推荐还没读到（重新进一次这一页会再试）。';
+  $('#mineDailyList').classList.toggle('hidden', !m.dailyOpen || !m.daily.length);
+  $('#mineDailyOpen').textContent = m.dailyOpen ? '收起' : '展开曲目';
+}
+function renderMineFm() {
+  const m = S.mine;
+  renderMineRows($('#mineFmList'), m.fm);
+  const i = fmIndexOfCur();
+  $('#mineFmSub').textContent = m.fm.length
+    ? (i >= 0
+      ? `已排 ${m.fm.length} 首 · 正放到第 ${i + 1} 首；队列里剩 ${MINE_FM_LOW} 首以内会自动再拉一批。`
+      : `已排 ${m.fm.length} 首，后面还会自己续；点任意一首先放它。`)
+    : '私人FM 还没读到：进这一页会自动拉，也可以点「再来一批」。';
+  $('#mineFmStart').textContent = m.fm.length ? '播放这批' : '开始播放';
+}
+/* 当前播放的这首在 FM 列表里排第几（不在里面就是 -1） */
+function fmIndexOfCur() {
+  const c = S.cur; if (!c) return -1;
+  return S.mine.fm.findIndex(t => trackKey(netTrack(Object.assign({}, t, { sid: (S.mine.pool.get(mineSig(t)) || {}).sid }))) === trackKey(c));
+}
+
+/* ---- 歌单展开 / 播放 ---- */
+async function mineOpenList(kind, l) {
+  const m = S.mine;
+  if (m.dir === kind && m.dirTracks.length && l.id === m.dirId) {
+    m.dir = ''; m.dirTracks = []; m.dirMore = false; renderMine(); return;
+  }
+  m.dir = kind; m.dirId = l.id; m.dirTracks = []; m.dirTotal = 0; m.dirMore = false; m.loadingDir = true; renderMine();  try {
+    const r = await mineFetchTracks('/api/account/qq/tracks', { id: l.id, dirid: kind === 'created' ? 1 : 2, offset: 0, limit: MINE_PAGE });
+    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    minePoolAdd(m, r.tracks);
+    m.dirTracks = r.tracks;
+    m.dirTotal = r.total || r.tracks.length;
+    m.dirMore = r.tracks.length < (r.total || r.tracks.length);
+    saveMinePref({ dirId: l.id, dirKind: kind, dirName: l.name });
+  } catch (err) {
+    if (err.expired) { mineExpired(); return; }
+    toast('这张歌单读不出来: ' + err.message);
+  } finally {
+    m.loadingDir = false;
+    renderMine();
+    mineResolve();
+    lgSync();
+  }
+}
+$('#mineLikedOpen').onclick = async () => {
+  const m = S.mine;
+  if (!m.liked) return;
+  if (m.dir === 'liked' && m.dirTracks.length) { m.dir = ''; m.dirTracks = []; m.dirMore = false; renderMine(); return; }
+  m.dir = 'liked'; m.dirId = m.liked.id || 0; m.dirTracks = []; m.dirTotal = m.liked.trackCount || 0; m.dirMore = false;
+  m.loadingDir = true; renderMine();
+  try {
+    const r = await mineFetchTracks('/api/account/qq/tracks', { id: m.liked.id || 0, dirid: m.liked.dirid || 201, offset: 0, limit: MINE_PAGE });
+    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    minePoolAdd(m, r.tracks);
+    m.dirTracks = r.tracks;
+    m.dirTotal = r.total || r.tracks.length;
+    m.dirMore = r.tracks.length < (r.total || r.tracks.length);
+  } catch (err) {
+    if (err.expired) { mineExpired(); return; }
+    toast('「我喜欢」读不出来: ' + err.message);
+  } finally {
+    m.loadingDir = false;
+    renderMine();
+    mineResolve();
+    lgSync();
+  }
+};
+$('#mineTracksMore').onclick = async () => {
+  const m = S.mine;
+  if (!m.dir || m.loadingDir) return;
+  m.loadingDir = true;
+  const box = $('#mineTracksMore'); box.textContent = '加载中…';
+  try {
+    const dirid = m.dir === 'liked' ? (m.liked && m.liked.dirid) || 201 : (m.dir === 'created' ? 1 : 2);
+    const id = m.dir === 'liked' ? (m.liked && m.liked.id) || 0 : m.dirId;
+    const r = await mineFetchTracks('/api/account/qq/tracks', { id, dirid, offset: m.dirTracks.length, limit: MINE_PAGE });
+    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    minePoolAdd(m, r.tracks);
+    m.dirTracks = m.dirTracks.concat(r.tracks);
+    m.dirMore = m.dirTracks.length < (r.total || m.dirTotal);
+    renderMine();
+    mineResolve();
+    lgSync();
+  } catch (err) {
+    if (err.expired) { mineExpired(); return; }
+    toast('加载更多失败: ' + err.message);
+  } finally {
+    m.loadingDir = false;
+    box.textContent = '加载更多';
+    $('#mineTracksMore').classList.toggle('hidden', !m.dirMore);
+  }
+};
+$('#mineLikedPlay').onclick = () => minePlayAll('liked', S.mine.liked || {});
+$('#mineDailyPlay').onclick = () => minePlayAll('daily', {});
+$('#mineDailyOpen').onclick = () => {
+  S.mine.dailyOpen = !S.mine.dailyOpen;
+  renderMineDaily(); lgSync();
+};
+$('#mineLogout').onclick = async () => {
+  try { await post('/api/account/qq/logout'); } catch (e) { }
+  S.mine.account = null;
+  S.mine.liked = null; S.mine.created = []; S.mine.fav = [];
+  S.mine.dir = ''; S.mine.dirTracks = []; S.mine.daily = []; S.mine.fm = [];
+  S.mine.pool.clear(); S.mine.real = '';
+  toast('已退出 QQ 音乐账号');
+  loadMine();
+};
+
+/* ---- 点歌：走和推荐页一样的入口（歌名+歌手 → 各平台解析 → 播放） ---- */
+async function playMineTrack(t, el) {
+  const m = S.mine;
+  const key = mineSig(t);
+  const hit = m.pool.get(key);
+  if (hit && hit.stream) return playTrack(netTrack(hit), S.queue, Math.max(0, S.queue.indexOf(hit)));
+  if (mineResolving.has(key)) return toast('这首正在解析中…');
+
+  const list = S.queue && S.queue.length ? S.queue : (m.dirTracks.length ? m.dirTracks : m.daily);
+  const idx = list.findIndex(x => mineSig(x) === key);
+  if (list.length) { S.queue = list; S.qi = idx < 0 ? 0 : idx; queueSave(); }
+  S.cur = { kind: 'net', name: t.name, singer: t.singer, album: t.album, cover: t.cover || '', durationS: t.durationS || 0, sourceLabel: 'QQ 音乐' };
+  paintNow(S.cur);
+  setStatus('解析中…', 'busy');
+  mineResolving.add(key);
+  if (el) el.classList.add('pending');
+  const t0 = Date.now();
+  try {
+    if (hit && hit.sid) {                 // 之前懒解析已经拿到 sid，直接走原有的点播解析+轮询
+      if (hit.pending || hit.defer || !hit.stream) { playItem(hit); return; }
+      return playTrack(netTrack(hit), S.queue, Math.max(0, S.queue.indexOf(hit)));
+    }
+    let r = null;
+    try { r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0 }); }
+    catch (e) { /* 换一次源再试 */ }
+    if (r && r.kind === 'local' && r.item) {
+      const it = await libFull(r.item.id);
+      return playTrack(libTrack(it), S.queue, S.qi);
+    }
+    const it = r && r.item;
+    if (it && it.stream) {
+      m.pool.set(key, Object.assign({}, it, { sig: key }));
+      return playTrack(netTrack(it), S.queue, S.qi);
+    }
+    if (it && it.sid) {
+      m.pool.set(key, Object.assign({}, it, { sig: key }));
+      mineResolve();
+      return playItem(it);
+    }
+    mineRetried.add(key);                 // 换过一次源还是没找到：置灰，点它再重试
+    toast('这首没找到，点它换源重试');
+    setStatus('没找到', 'warn');
+    if (idx >= 0 && list.length > 1) setTimeout(() => playMineTrack(list[(idx + 1) % list.length]), 900);
+  } catch (err) {
+    if (err && err.expired) return mineExpired();
+    mineRetried.add(key);
+    toast('这首没找到，点它换源重试');
+    setStatus('没找到', 'warn');
+  } finally {
+    mineResolving.delete(key);
+    if (el) el.classList.remove('pending');
+    refreshMineRows();
+  }
+}
+function playMineQueue(label, list) {
+  if (!list || !list.length) return toast('这个列表还是空的');
+  const ready = list.filter(x => { const h = S.mine.pool.get(mineSig(x)); return h && h.stream; });
+  if (ready.length) { playQueue(ready.map(netTrack), 0, label); return; }
+  playMineTrack(list[0]);
+}
+/* 没解析的曲子后台悄悄解析：歌名+歌手 走同一个入口，解析好的行会自己亮起来 */
+let minePrefetching = false;
+async function minePrefetch(list) {
+  const m = S.mine;
+  if (!m || minePrefetching) return;
+  const need = (list || m.dirTracks.concat(m.fm)).slice(0, 18)
+    .filter(t => { const s = mineSig(t); return !mineRetried.has(s) && !mineResolving.has(s) && t.name && !((m.pool.get(s) || {}).stream); });
+  if (!need.length) return;
+  minePrefetching = true;
+  try {
+    for (const t of need) {
+      const s = mineSig(t);
+      if (mineRetried.has(s) || (m.pool.get(s) || {}).stream) { m.pool.set(s, Object.assign({}, m.pool.get(s) || {}, { pending: false, defer: false })); refreshMineRows(); continue; }
+      mineResolving.add(s);
+      refreshMineRows();
+      try {
+        const r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0 });
+        const it = r && r.item;
+        if (it && (it.stream || it.sid)) m.pool.set(s, Object.assign({}, it, { sig: s }));
+        else mineRetried.add(s);
+      } catch (e) {
+        m.pool.set(s, Object.assign({}, m.pool.get(s) || {}, { pending: false, defer: false }));
+        refreshMineRows();
+        return;                                // 后端在忙/报错就先停，下一轮再接着解析
+      } finally {
+        mineResolving.delete(s);
+      }
+      refreshMineRows();
+      await new Promise(res => setTimeout(res, 260));
+    }
+  } finally {
+    minePrefetching = false;
+  }
+}
+function minePlayAll(kind, l) {
+  const m = S.mine;
+  if (kind === 'daily') return playMineQueue('每日推荐', m.daily.slice());
+  if (kind === 'liked') return playMineQueue('我喜欢的音乐', m.dirTracks.slice());
+  return playMineQueue(l.name || 'QQ 歌单', mineListsOf(m, l, kind));
+}
+/* 没展开过这张歌单时，先按 id 拉一页再播（不然会误播上一次展开的那张） */
+async function mineListsOf(m, l, kind) {
+  if (m.dir && m.dirId === l.id && m.dirTracks.length) return m.dirTracks.slice();
+  try {
+    const r = await mineFetchTracks('/api/account/qq/tracks', { id: l.id, dirid: kind === 'fav' ? 2 : 1, offset: 0, limit: MINE_PAGE });
+    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    minePoolAdd(m, r.tracks);
+    return r.tracks;
+  } catch (err) {
+    if (err.expired) { mineExpired(); return []; }
+    toast('这张歌单读不出来: ' + err.message);
+    return [];
+  }
+}
+
+/* ---- 私人FM：进页拉 20 首，剩 ≤3 首时静默续 ---- */
+let fmLastPull = 0;
+async function loadMineFm(num) {
+  const m = S.mine;
+  if (!m.account || m.fmBusy) return;
+  m.fmBusy = true;
+  try {
+    const r = await mineFetchTracks('/api/account/qq/fm', { num: num || MINE_FM_N });
+    const fresh = r.tracks.filter(t => !m.fm.some(x => mineSig(x) === mineSig(t)));
+    fresh.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    minePoolAdd(m, fresh);
+    m.fm = m.fm.concat(fresh);
+    renderMineFm();
+    lgSync();
+    mineResolve();
+  } catch (err) {
+    if (err.expired) { mineExpired(); return; }
+    $('#mineFmSub').textContent = '私人FM 拉取失败: ' + err.message;
+  } finally {
+    m.fmBusy = false;
+  }
+}
+$('#mineFmStart').onclick = () => {
+  const m = S.mine;
+  if (!m.fm.length) { toast('先点「再来一批」拉一批'); return loadMineFm(20); }
+  S.mineFmOn = true;
+  playMineQueue('私人FM', m.fm.slice());
+  renderMineFm();
+};
+$('#mineFmMore').onclick = () => loadMineFm(20);
+/* 播放推进时被 audio.onended 叫：队列里剩 ≤3 首就悄悄续一批（"放完自动续"） */
+async function mineMaybeContinue() {
+  const m = S.mine;
+  if (!m || !m.account) return;
+  if (S.queue.length < 2) return;
+  if (S.queue.length - S.qi > MINE_FM_LOW) return;
+  if (fmLastPull && Date.now() - fmLastPull < 5000) return;
+  fmLastPull = Date.now();
+  const was = S.queue.length;
+  const before = m.fm.length;
+  await loadMineFm(MINE_FM_N);
+  const fresh = m.fm.slice(before);
+  if (!fresh.length) return;
+  const q = fresh.map(t => netTrack(Object.assign({}, t, { sig: mineSig(t) })));
+  S.queue = S.queue.concat(q);
+  queueSave();
+  renderQueue();
+  if (S.view === 'mine') renderMineFm();
+  if (was < S.queue.length) toast(`私人FM 又续了 ${S.queue.length - was} 首`);
+}
+
+/* ---- 扫码登录 ---- */
+let qrPollTimer = null, qrLeftTimer = null;
+async function mineStartQr() {
+  stopQrPoll();
+  const m = S.mine || (S.mine = MINE_EMPTY());
+  m.qrLoading = true;
+  $('#mineQrState').textContent = '正在获取二维码…';
+  try {
+    const d = await post('/api/account/qq/qr');
+    if (!d || !d.png) throw new Error(d && d.error ? d.error : '没拿到二维码');
+    m.qr = { id: d.qrId, png: d.png };
+    m.qrExpired = false; m.qrFail = false;
+    m.qrEnd = Date.now() + (+d.expiresIn || 120) * 1000;
+    $('#mineQrImg').src = d.png;
+    $('#mineQrState').textContent = '等待扫码';
+    $('#mineQrState').className = 'ml-qr-state busy';
+    $('#mineQrTip').textContent = '用手机 QQ 或 QQ 音乐扫一下';
+    renderMine();
+    tickQrLeft();
+    qrPollTimer = setInterval(minePollQr, 2000);
+  } catch (err) {
+    $('#mineQrState').textContent = '二维码获取失败: ' + err.message;
+    $('#mineQrState').className = 'ml-qr-state err';
+    renderMine();
+  } finally {
+    m.qrLoading = false;
+  }
+}
+async function minePollQr() {
+  const m = S.mine;
+  if (!m || !m.qr) return stopQrPoll();
+  if (m.qrPulling) return;
+  m.qrPulling = true;
+  try {
+    const d = await post('/api/account/qq/qr_poll', { qrId: m.qr.id });
+    const state = (d && d.state) || 'waiting';
+    if (state === 'waiting') {
+      $('#mineQrState').textContent = '等待扫码';
+      $('#mineQrState').className = 'ml-qr-state busy';
+    } else if (state === 'scanned') {
+      $('#mineQrState').textContent = '已扫码，请在手机上确认';
+      $('#mineQrState').className = 'ml-qr-state busy';
+      $('#mineQrTip').textContent = d.msg || '手机点一下「确认登录」';
+    } else if (state === 'ok') {
+      stopQrPoll();
+      m.qr = null;
+      m.account = pickQq(Object.assign({ loggedIn: true }, d.account || {}), null);
+      m.expire = false;
+      toast(`QQ 音乐登录成功${m.account && m.account.nickname ? '：' + m.account.nickname : ''}`);
+      renderMine();
+      await loadMineLists();
+      loadMineFm(20);
+    } else if (state === 'expired') {
+      stopQrPoll();
+      m.qrExpired = true;
+      $('#mineQrState').textContent = '二维码已过期，点「刷新二维码」重新获取';
+      $('#mineQrState').className = 'ml-qr-state err';
+      $('#mineQrTip').textContent = '过期的码扫不出结果';
+      renderMine();
+    } else if (state === 'failed') {
+      stopQrPoll();
+      m.qrFail = true;
+      $('#mineQrState').textContent = (d && d.msg) || '登录没成功，换一次再试';
+      $('#mineQrState').className = 'ml-qr-state err';
+      renderMine();
+    }
+  } catch (err) {
+    // 单次失败不动状态，接着轮询
+  } finally {
+    m.qrPulling = false;
+  }
+}
+function stopQrPoll() {
+  clearInterval(qrPollTimer); qrPollTimer = null;
+  clearInterval(qrLeftTimer); qrLeftTimer = null;
+  if (S.mine) S.mine.qrEnd = 0;
+}
+function tickQrLeft() {
+  clearInterval(qrLeftTimer);
+  qrLeftTimer = setInterval(() => {
+    const m = S.mine;
+    if (!m || !m.qrEnd) { clearInterval(qrLeftTimer); qrLeftTimer = null; return; }
+    const left = Math.max(0, Math.round((m.qrEnd - Date.now()) / 1000));
+    const el = $('#mineQrLeft');
+    if (el) el.textContent = left ? `二维码 ${left} 秒后过期` : '二维码已过期';
+    if (!left) {
+      clearInterval(qrLeftTimer); qrLeftTimer = null;
+      if (m.qr && !m.qrExpired) {
+        m.qrExpired = true;
+        $('#mineQrState').textContent = '二维码已过期，点「刷新二维码」重新获取';
+        $('#mineQrState').className = 'ml-qr-state err';
+        renderMine();
+      }
+      stopQrPoll();
+    }
+  }, 1000);
+}
+$('#mineQrBtn').onclick = () => mineStartQr();
+$('#mineQrRefresh').onclick = () => mineStartQr();
+
+
 async function loadSources() {
   const d = await api('/api/sources');
   S.sources = d.sources || [];
@@ -603,6 +1294,7 @@ let lazyObs = null, lazyBuf = new Set(), lazyTimer = null, lazyBusy = false;
 function lazyPool() {
   const m = new Map();
   [...S.results, ...S.taste].forEach(it => { if (it && it.sid) m.set(it.sid, it); });
+  S.mine.pool.forEach((it, sid) => { if (it && it.sid && !m.has(sid)) m.set(sid, it); });
   return m;
 }
 function scheduleLazyFlush() {
@@ -875,6 +1567,8 @@ function playTrack(track, queue, index) {
   else if (!S.queue.some(t => (t.sid && t.sid === track.sid) || (t.id && t.id === track.id))) { S.queue = [track]; S.qi = 0; }
   S.cur = track;
   initAudioGraph();
+  // 放的不再是私人FM 队列里的歌（换成榜单/本地/搜索了）就别再自动续FM，免得把别人的队列顶掉
+  if (S.mineFmOn && !(S.queue || []).some(x => trackKey(x) === trackKey(track))) S.mineFmOn = false;
   audio.src = track.url;
   audio.load();
   clearTimeout(PL.stall);
@@ -967,11 +1661,18 @@ $('#fsNext').onclick = () => nextTrack();
 $('#fsPrev').onclick = prevTrack;
 audio.onplay = () => { document.body.classList.add('playing', 'beat'); setPlayIcon(true); };
 audio.onpause = () => { document.body.classList.remove('playing'); setPlayIcon(false); };
-audio.onended = () => {
+audio.onended = () => fmOnEnded();
+/* 私人FM 开着时，先悄悄把后面续上，再走原来的"下一首"逻辑（放完自动续的落点） */
+function fmOnEnded() {
+  const fm = !!S.mineFmOn && !!S.mine && !!S.mine.account;
+  if (fm && S.queue.length - S.qi <= MINE_FM_LOW + 1) {
+    mineMaybeContinue().finally(() => nextTrack(true));
+    return;
+  }
   if (S.loop === 'one') { audio.currentTime = 0; audio.play(); }
   else if (S.loop === 'list' && S.qi >= S.queue.length - 1) { document.body.classList.remove('playing'); setPlayIcon(false); }
   else nextTrack(true);
-};
+}
 audio.onerror = () => {
   setStatus('播放失败', 'err');
   retryStale(S.cur);
@@ -2265,6 +2966,7 @@ function renderQueue(force) {
   box.appendChild(frag);
   box.scrollTop = keepScroll;                 // [本地补丁] 重建也把滚动位置放回去(否则看队列时会被顶回顶部)
   if (qGrew) lgRowsIn('q');
+  refreshMineRows();                          // 私人FM 续进来的歌，列表里的"正在播"高亮跟着走
 }
 
 /* ---- 右键菜单 ---- */
@@ -2517,6 +3219,7 @@ async function init() {
   renderQueue();
   pollTasks(true);
   watchAssets();
+  setInterval(mineTick, 3000);        // 「我的」页在看的解析结果/私人FM 排数
   if (location.hash) restoreRoute(); else loadReco();
   updateLibCount();
   S.inited = true;
@@ -2721,7 +3424,7 @@ function lgNavPill(instant) {
 // 只让列表前几行的文字错峰入场，长歌单不需要逐行读写布局。
 function lgRowsIn(view) {
   const lists = { plone: '#plSongs', reco: '#tasteList', search: '#results',
-    library: '#libList', tasks: '#taskList', q: '#qList' };
+    library: '#libList', tasks: '#taskList', q: '#qList', mine: '#mineFmList' };
   if (!lists[view]) return;
   const box = $(lists[view]);
   box.classList.add('rows-in');

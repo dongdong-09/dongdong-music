@@ -2638,6 +2638,366 @@ def reopen_song(name, singer, duration_s=0):
 
 
 # ---------------------------------------------------------------- HTTP
+# ---------------- 平台账号: QQ 音乐 扫码登录 + 我的歌单 ----------------
+ACCOUNT_PATH = os.path.join(RUNTIME_DIR, 'accounts.json')
+ACC_LOCK = threading.RLock()
+QQ_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+QQ_HEADERS = {'User-Agent': QQ_UA, 'Referer': 'https://y.qq.com/', 'Origin': 'https://y.qq.com'}
+QQ_MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg'
+QQ_PT_APPID = '716027609'          # QQ 互联里 QQ音乐 web 用的 appid
+QQ_PT_AID = '100497308'
+QQ_QR_TTL = 240                     # 本地保底时长(秒); 真实过期以 QQ 返回的 65 为准
+_QQ_QR = {}                         # qrId -> {'s': Session, 'qrsig', 't', 'state', 'msg', 'account'}
+_QQ_QR_SEQ = [0]
+
+
+def acct_load():
+    try:
+        with open(ACCOUNT_PATH, 'r', encoding='utf-8') as fp:
+            d = json.load(fp)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def acct_save(d):
+    try:
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
+        tmp = ACCOUNT_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fp:
+            json.dump(d, fp, ensure_ascii=False, indent=2)
+        os.replace(tmp, ACCOUNT_PATH)
+    except Exception as e:
+        log(f'account: 保存登录态失败 {e}')
+
+
+def qq_cookies():
+    return (acct_load().get('qq') or {}).get('cookies') or None
+
+
+def qq_uin(ck=None):
+    ck = ck or qq_cookies() or {}
+    for k in ('uin', 'musicid', 'wxuin', 'luin'):
+        v = ck.get(k)
+        if v and str(v).lstrip('o').isdigit():
+            return str(v).lstrip('o')
+    return ''
+
+
+def qq_session(ck=None):
+    import requests
+    s = requests.Session()
+    s.headers.update(QQ_HEADERS)
+    if ck:
+        s.cookies.update(ck)
+    return s
+
+
+def qq_qrsig_token(qrsig):
+    '''ptqrtoken = hash33(qrsig), 官方那段 js 的等价物'''
+    e = 0
+    for c in qrsig:
+        e += (e << 5) + ord(c)
+    return 2147483647 & e
+
+
+def qq_qr_new():
+    '''取一张二维码: 返回 (qrId, png bytes). 这一步不需要登录.'''
+    s = qq_session()
+    r = s.get('https://ssl.ptlogin2.qq.com/ptqrshow',
+              params={'appid': QQ_PT_APPID, 'e': '2', 'l': 'M', 's': '3', 'd': '72', 'v': '4',
+                      't': str(int(time.time() * 1000)), 'daid': '383', 'pt_3rd_aid': QQ_PT_AID,
+                      'u1': 'https://graph.qq.com/oauth2.0/login_jump'}, timeout=15)
+    r.raise_for_status()
+    qrsig = s.cookies.get('qrsig')
+    if not qrsig:
+        raise RuntimeError('QQ 没返回 qrsig, 二维码接口可能变了')
+    with ACC_LOCK:
+        _QQ_QR_SEQ[0] += 1
+        qid = f'qq-{int(time.time())}-{_QQ_QR_SEQ[0]}'
+        for old in [k for k, v in _QQ_QR.items() if time.time() - v['t'] > 1800]:
+            _QQ_QR.pop(old, None)
+        _QQ_QR[qid] = {'s': s, 'qrsig': qrsig, 't': time.time(), 'state': 'waiting', 'msg': ''}
+    log('account: QQ 二维码已生成')
+    return qid, r.content
+
+
+def qq_finish_login(ent):
+    '''扫码成功之后: 把跳转走完, 抓 cookie, 再验证一次登录态'''
+    ck = {}
+    try:
+        ent['s'].get('https://graph.qq.com/oauth2.0/login_jump', timeout=15)
+    except Exception as e:
+        log(f'account: login_jump 失败 {e}')
+    for hop in ('https://y.qq.com/', 'https://y.qq.com/n/ryqq/profile'):
+        try:
+            ent['s'].get(hop, timeout=15, allow_redirects=True)
+        except Exception:
+            pass
+        ck = {c.name: c.value for c in ent['s'].cookies}
+        if ck.get('qm_keyst') or ck.get('qqmusic_key'):
+            break
+    ck = {c.name: c.value for c in ent['s'].cookies}
+    names = sorted(ck.keys())
+    log(f'account: QQ 扫码回调后拿到 {len(ck)} 个 cookie: {", ".join(names)}')
+    log('account: 票据检查 qm_keyst=%s qqmusic_key=%s musickey=%s uin=%s' % (
+        bool(ck.get('qm_keyst')), bool(ck.get('qqmusic_key')), bool(ck.get('musickey')), qq_uin(ck) or '-'))
+    if not (ck.get('qm_keyst') or ck.get('qqmusic_key') or ck.get('musickey')):
+        return None, f'没拿到登录票据（cookie: {", ".join(names[:20])}）'
+    prof = qq_profile(ck)
+    if not prof:
+        return None, '登录票据拿到了，但查不到账号信息'
+    acct = acct_load()
+    acct['qq'] = {'cookies': ck, 'uin': prof.get('uin') or qq_uin(ck), 'nickname': prof.get('nickname'),
+                  'avatar': prof.get('avatar'), 'vipType': prof.get('vipType'), 'savedAt': int(time.time())}
+    acct_save(acct)
+    log(f"account: QQ 登录成功 {prof.get('nickname')} ({acct['qq']['uin']})")
+    return acct['qq'], ''
+
+
+def qq_qr_check(qid):
+    with ACC_LOCK:
+        ent = _QQ_QR.get(qid)
+    if not ent:
+        return {'state': 'failed', 'msg': '二维码已失效，点一下重新获取'}
+    if ent['state'] == 'ok':
+        return {'state': 'ok', 'msg': '登录成功', 'account': ent.get('account')}
+    if ent['state'] == 'failed':
+        return {'state': 'failed', 'msg': ent.get('msg') or '登录失败'}
+    if ent['state'] == 'expired' or (ent['state'] == 'waiting' and time.time() - ent['t'] > QQ_QR_TTL):
+        ent['state'] = 'expired'
+        return {'state': 'expired', 'msg': '二维码已过期，点一下刷新'}
+    p = {'u1': 'https://graph.qq.com/oauth2.0/login_jump', 'ptqrtoken': str(qq_qrsig_token(ent['qrsig'])),
+         'ptredirect': '0', 'h': '1', 't': '1', 'g': '1', 'from_ui': '1', 'ptlang': '2052',
+         'action': f'0-0-{int(time.time() * 1000)}', 'js_ver': '20102616', 'js_type': '1', 'login_sig': '',
+         'pt_uistyle': '40', 'aid': QQ_PT_APPID, 'daid': '383', 'pt_3rd_aid': QQ_PT_AID, 'has_onekey': '1'}
+    try:
+        r = ent['s'].get('https://ssl.ptlogin2.qq.com/ptqrlogin', params=p, timeout=15)
+        txt = r.text or ''
+    except Exception as e:
+        return {'state': ent['state'], 'msg': f'查询扫码状态失败: {e}'}
+    m = re.search(r"ptuiCB\('(\d+)','\d+','([^']*)','\d+','([^']*)'", txt)
+    if not m:
+        return {'state': 'waiting', 'msg': '等待扫码…'}
+    code, jump, msg = m.groups()
+    if code == '65':
+        ent['state'] = 'expired'
+        return {'state': 'expired', 'msg': '二维码已过期，点一下刷新'}
+    if code == '66':
+        return {'state': 'waiting', 'msg': '用手机 QQ 扫一下这个二维码'}
+    if code == '67':
+        return {'state': 'scanned', 'msg': '已扫码，请在手机上点确认'}
+    if code != '0':
+        ent['state'] = 'failed'
+        ent['msg'] = clean_text(msg) or f'登录失败({code})'
+        log(f'account: 扫码返回码 {code} {clean_text(msg)}')
+        return {'state': 'failed', 'msg': ent['msg']}
+    log(f'account: 手机上已确认, 回调地址 {jump[:140]}')
+    if jump:
+        try:
+            ent['s'].get(jump, timeout=15, allow_redirects=True)
+        except Exception:
+            pass
+    acc, err = qq_finish_login(ent)
+    if not acc:
+        ent['state'] = 'failed'
+        ent['msg'] = err
+        return {'state': 'failed', 'msg': err}
+    ent['state'] = 'ok'
+    ent['account'] = {'nickname': acc.get('nickname'), 'avatar': acc.get('avatar'), 'uinMasked': qq_mask(acc.get('uin'))}
+    _QQ_QR.pop(qid, None)
+    return {'state': 'ok', 'msg': '登录成功', 'account': ent['account']}
+
+
+def qq_mask(uin):
+    uin = str(uin or '')
+    return (uin[:3] + '****' + uin[-2:]) if len(uin) > 6 else uin
+
+
+def qq_comm(ck=None):
+    uin = qq_uin(ck)
+    return {'ct': '24', 'cv': '0', 'v': '0', 'format': 'json', 'inCharset': 'utf-8', 'outCharset': 'utf-8',
+            'uin': uin, 'qq': uin, 'platform': 'yqq.json', 'needNewCode': '0', 'tmeAppID': 'qqmusic'}
+
+
+def qq_musicu(module, method, param, key='req_0', ck=None, timeout=15):
+    '''musicu.fcg 统一信封: {comm, req_n:{module, method, param}}'''
+    ck = ck or qq_cookies()
+    if not ck:
+        return None
+    s = qq_session(ck)
+    body = {'comm': qq_comm(ck), key: {'module': module, 'method': method, 'param': param}}
+    r = s.post(QQ_MUSICU, json=body, timeout=timeout)
+    d = r.json() or {}
+    blk = d.get(key) or {}
+    if blk.get('code') not in (0, None):
+        log(f'account: musicu {module}.{method} code={blk.get("code")}')
+    return blk.get('data') if isinstance(blk.get('data'), dict) else blk
+
+
+def qq_fcgi(url, params, ck=None, timeout=15):
+    '''老式 c.y.qq.com fcgi: 直接返回 data 字段'''
+    ck = ck or qq_cookies()
+    if not ck:
+        return None
+    s = qq_session(ck)
+    p = {'format': 'json', 'inCharset': 'utf8', 'outCharset': 'utf-8', 'notice': '0',
+         'platform': 'yqq.json', 'needNewCode': '0'}
+    p.update(params)
+    r = s.get(url, params=p, timeout=timeout)
+    d = r.json() or {}
+    if d.get('code') not in (0, None):
+        log(f'account: fcgi {url.split("/")[-1]} code={d.get("code")}')
+    return d.get('data') if isinstance(d.get('data'), dict) else d
+
+
+def qq_profile(ck=None):
+    '''登录态验证 + 昵称/头像/VIP'''
+    ck = ck or qq_cookies()
+    if not ck:
+        return None
+    uin = qq_uin(ck)
+    if not uin:
+        return None
+    d = qq_fcgi('https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg',
+                {'cid': '205360838', 'userid': uin, 'reqfrom': '1', 'reqtype': '0'}, ck=ck)
+    if not isinstance(d, dict):
+        return None
+    cr = d.get('creator') or {}
+    if not cr.get('nick'):
+        return None
+    return {'loggedIn': True, 'uin': uin, 'nickname': clean_text(cr.get('nick')),
+            'avatar': clean_text(cr.get('headpic')), 'vipType': cr.get('vipType') or 0}
+
+
+def qq_track(x):
+    if not isinstance(x, dict):
+        return None
+    name = clean_text(x.get('name')) or clean_text(x.get('title')) or clean_text(x.get('songname'))
+    if not name:
+        return None
+    singers = x.get('singer') or x.get('singers') or []
+    singer = '、'.join(clean_text(s.get('name')) for s in singers if isinstance(s, dict) and clean_text(s.get('name')))
+    singer = singer or clean_text(x.get('singername')) or ''
+    album = x.get('album') or {}
+    amid = clean_text(album.get('mid')) or clean_text(x.get('albummid'))
+    return {'name': name, 'singer': singer, 'album': clean_text(album.get('name')) or clean_text(x.get('albumname')),
+            'mid': clean_text(x.get('mid')) or clean_text(x.get('songmid')),
+            'songId': int(x.get('id') or x.get('songid') or 0),
+            'cover': f'https://y.gtimg.cn/music/photo_new/T002R300x300M000{amid}.jpg' if amid else '',
+            'durationS': int(x.get('interval') or x.get('duration') or 0)}
+
+
+def qq_tracks(raw):
+    return [t for t in (qq_track(x) for x in (raw or [])) if t]
+
+
+def qq_diss_tracks(disstid, dirid=0, offset=0, limit=100):
+    '''歌单/我喜欢 的曲目. disstid=0 + dirid=201 就是"我喜欢".'''
+    disstid, dirid = int(disstid or 0), int(dirid or 0)
+    if disstid:
+        dirid = 0        # 具体歌单只认 disstid; 前端按文件夹号传 1/2 会把结果带偏
+    d = qq_musicu('music.srfDissInfo.DissInfo', 'CgiGetDiss',
+                  {'disstid': disstid, 'dirid': dirid, 'tag': True,
+                   'song_begin': int(offset or 0), 'song_num': int(limit or 100),
+                   'userinfo': True, 'orderlist': True, 'onlysonglist': False})
+    if not isinstance(d, dict):
+        return {'name': '', 'cover': '', 'total': 0, 'tracks': []}
+    info = d.get('dirinfo') or {}
+    songs = d.get('songlist') or []
+    name = clean_text(info.get('title')) or clean_text(info.get('dissname')) or ''
+    cover = clean_text(info.get('picurl')) or clean_text(info.get('logo')) or ''
+    return {'name': name, 'cover': cover, 'total': int(d.get('total_song_num') or len(songs)),
+            'tracks': qq_tracks(songs)}
+
+
+def qq_playlists():
+    '''我创建的歌单 + 我收藏的歌单'''
+    ck = qq_cookies()
+    if not ck:
+        return None
+    uin = qq_uin(ck)
+    created, fav = [], []
+    d = qq_fcgi('https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss',
+                {'hostuin': uin, 'sin': '0', 'size': '200'}, ck=ck)
+    for it in ((d or {}).get('disslist') or []):
+        if not isinstance(it, dict):
+            continue
+        nm = clean_text(it.get('dissname')) or ''
+        if not nm or '背景音乐' in nm:
+            continue
+        created.append({'id': str(it.get('dissid') or ''), 'name': nm,
+                        'cover': clean_text(it.get('logo')) or clean_text(it.get('diss_cover')),
+                        'trackCount': int(it.get('songnum') or 0)})
+    d2 = qq_fcgi('https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg',
+                 {'ct': '20', 'cid': '205360956', 'userid': uin, 'reqtype': '3', 'sin': '0', 'size': '200'}, ck=ck)
+    for it in ((d2 or {}).get('cdlist') or []):
+        if not isinstance(it, dict):
+            continue
+        nm = clean_text(it.get('dissname')) or ''
+        if not nm:
+            continue
+        fav.append({'id': str(it.get('dissid') or ''), 'name': nm,
+                    'cover': clean_text(it.get('logo')) or clean_text(it.get('cover')),
+                    'trackCount': int(it.get('songnum') or it.get('song_cnt') or 0),
+                    'creator': clean_text((it.get('creator') or {}).get('nick') if isinstance(it.get('creator'), dict) else it.get('nickname'))})
+    liked = qq_diss_tracks(0, 201, 0, 1)
+    return {'created': created, 'fav': fav,
+            'liked': {'id': '0', 'dirid': 201, 'name': '我喜欢', 'cover': liked.get('cover') or '',
+                      'trackCount': liked.get('total') or 0}}
+
+
+def qq_daily():
+    '''每日推荐: 首页推荐 feed 里挑动态歌单(subtype 510)'''
+    d = qq_musicu('music.recommend.RecommendFeed', 'get_recommend_feed',
+                  {'direction': 0, 'page': 1, 's_num': 0, 'v_cache': []})
+    dissid = 0
+    if isinstance(d, dict):
+        for card in (d.get('recomPlaylist', {}).get('data', {}).get('v_hot') or []):
+            if isinstance(card, dict) and card.get('content_id'):
+                dissid = str(card.get('content_id'))
+                break
+        if not dissid:
+            for shelf in (d.get('shelves') or d.get('vecShelf') or []):
+                if not isinstance(shelf, dict):
+                    continue
+                if str(shelf.get('subType') or shelf.get('subtype') or '') == '510':
+                    dissid = str(shelf.get('id') or shelf.get('content_id') or '')
+                    break
+    tracks, name = [], ''
+    if dissid:
+        got = qq_diss_tracks(dissid, 0, 0, 60)
+        tracks, name = got.get('tracks') or [], got.get('name') or ''
+    if not tracks:
+        fm = qq_musicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track',
+                       {'id': 99, 'num': 30, 'from': 0, 'scene': 0, 'song_ids': []}) or {}
+        tracks = qq_tracks(fm.get('tracks') or fm.get('v_song') or [])
+        name = name or '每日推荐'
+    return {'date': time.strftime('%Y-%m-%d'), 'name': name or '每日推荐', 'tracks': tracks[:30]}
+
+
+def qq_fm(num=20):
+    d = qq_musicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track',
+                  {'id': 99, 'num': max(1, min(50, int(num or 20))), 'from': 0, 'scene': 0, 'song_ids': []})
+    tracks = qq_tracks((d or {}).get('tracks') or (d or {}).get('v_song') or []) if isinstance(d, dict) else []
+    return {'tracks': tracks}
+
+
+def acct_status():
+    '''登录态总览(目前只有 QQ; 以后加平台往 platforms 里加)'''
+    qq = acct_load().get('qq') or {}
+    logged = bool(qq.get('cookies'))
+    if logged:
+        prof = qq_profile(qq.get('cookies'))
+        if prof:
+            qq = {**qq, **{k: prof.get(k) for k in ('nickname', 'avatar', 'vipType')}}
+        else:
+            logged = False
+    return {'ok': True, 'platforms': {'qq': {
+        'loggedIn': logged, 'nickname': qq.get('nickname') or '', 'avatar': qq.get('avatar') or '',
+        'uinMasked': qq_mask(qq.get('uin')), 'vipType': qq.get('vipType') or 0, 'savedAt': qq.get('savedAt') or 0}}}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'DongDongMusic/1.0'
     protocol_version = 'HTTP/1.1'
@@ -3120,6 +3480,50 @@ class Handler(BaseHTTPRequestHandler):
                     save_playlists()
                 log(f'playlist import: {name} +{added}/{len(songs)}')
                 return self._json({'ok': True, 'listId': lst['id'], 'added': added, 'parsed': len(songs)})
+            if route == '/api/account/status':
+                return self._json(acct_status())
+            if route == '/api/account/qq/qr':
+                import base64
+                try:
+                    qid, png = qq_qr_new()
+                except Exception as e:
+                    log(f'account: 生成二维码失败 {e}')
+                    return self._json({'ok': False, 'error': f'生成二维码失败：{e}'}, 502)
+                return self._json({'ok': True, 'qrId': qid, 'expiresIn': QQ_QR_TTL,
+                                   'png': 'data:image/png;base64,' + base64.b64encode(png).decode()})
+            if route == '/api/account/qq/qr_poll':
+                return self._json({'ok': True, **qq_qr_check(str(body.get('qrId') or ''))})
+            if route == '/api/account/qq/logout':
+                acct = acct_load()
+                acct.pop('qq', None)
+                acct_save(acct)
+                log('account: 已退出 QQ 登录')
+                return self._json({'ok': True})
+            if route == '/api/account/qq/playlists':
+                got = qq_playlists()
+                if got is None:
+                    return self._json({'ok': False, 'loggedIn': False, 'error': '还没登录 QQ 音乐'}, 401)
+                log(f"account: 歌单 创建{len(got.get('created') or [])} 收藏{len(got.get('fav') or [])} "
+                    f"我喜欢{got.get('liked', {}).get('trackCount')}")
+                return self._json({'ok': True, **got})
+            if route == '/api/account/qq/tracks':
+                if not qq_cookies():
+                    return self._json({'ok': False, 'loggedIn': False, 'error': '还没登录 QQ 音乐'}, 401)
+                off = int(body.get('offset') or 0)
+                got = qq_diss_tracks(body.get('id'), body.get('dirid') or 0, off, body.get('limit') or 100)
+                return self._json({'ok': True, 'offset': off, **got})
+            if route == '/api/account/qq/daily':
+                if not qq_cookies():
+                    return self._json({'ok': False, 'loggedIn': False, 'error': '还没登录 QQ 音乐'}, 401)
+                got = qq_daily()
+                log(f"account: 每日推荐 {len(got.get('tracks') or [])} 首")
+                return self._json({'ok': True, **got})
+            if route == '/api/account/qq/fm':
+                if not qq_cookies():
+                    return self._json({'ok': False, 'loggedIn': False, 'error': '还没登录 QQ 音乐'}, 401)
+                got = qq_fm(body.get('num') or 20)
+                log(f"account: 私人FM 续{len(got.get('tracks') or [])} 首")
+                return self._json({'ok': True, **got})
             if route == '/api/reopen':
                 kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'))
                 if kind == 'local':
