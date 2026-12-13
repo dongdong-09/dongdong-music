@@ -274,7 +274,7 @@ body.liquid-on .topic,
 .searchbox input::placeholder { color: var(--ink-mute); }
 .top-right { display: flex; align-items: center; gap: 8px; }
 .top-right .icon { width: auto; min-width: 38px; padding: 0 13px; white-space: nowrap; font-size: 13px; gap: 6px; }
-.pill { font-size: 12px; color: var(--ink-dim); padding: 6px 12px; border-radius: 11px; border: 1px solid var(--line); background: rgba(255, 255, 255, .05); transition: all .3s var(--ease); }
+.pill { font-size: 12px; color: var(--ink-dim); padding: 6px 12px; border-radius: 11px; border: 1px solid var(--line); background: rgba(255, 255, 255, .05); transition: background .3s var(--ease), border-color .3s var(--ease), color .3s var(--ease), transform .3s var(--ease); }
 .pill.ok { color: #c7f9d8; border-color: rgba(52, 211, 153, .4); background: rgba(52, 211, 153, .14); }
 .pill.busy { color: #ffe6b8; border-color: rgba(251, 191, 36, .4); background: rgba(251, 191, 36, .14); }
 .pill.err { color: #ffd2d2; border-color: rgba(248, 113, 113, .45); background: rgba(248, 113, 113, .16); }
@@ -737,7 +737,7 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
   margin-top: 14px; padding: 7px 16px; border-radius: 999px; cursor: pointer;
   border: 1px solid rgba(255, 255, 255, .16); background: rgba(255, 255, 255, .07);
   color: rgba(255, 255, 255, .68); font-size: 13px;
-  transition: all .26s var(--ease);
+  transition: color .26s var(--ease), border-color .26s var(--ease), background .26s var(--ease), transform .26s var(--ease), box-shadow .26s var(--ease);
 }
 .fs-like:hover { color: #fb7185; border-color: rgba(244, 63, 94, .45); transform: translateY(-1px); }
 .fs-like.on { color: #fff; background: linear-gradient(135deg, #f43f5e, #ec4899); border-color: transparent; box-shadow: 0 8px 22px rgba(244, 63, 94, .4); }
@@ -774,7 +774,8 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.35); box-sha
   position: absolute; right: 10px; bottom: 42px; z-index: 2; width: 34px; height: 34px; border-radius: 50%;
   display: grid; place-items: center; opacity: 0; transform: translateY(6px) scale(.9);
   background: linear-gradient(135deg, var(--accent3), var(--accent2)); color: #fff;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, .4); transition: all .3s var(--spring);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, .4);
+  transition: opacity .3s var(--spring), transform .3s var(--spring);
 }
 .plcard:hover .pc-play { opacity: 1; transform: none; }
 
@@ -1243,3 +1244,15 @@ body.no-motion .bg-pic.drift > img { animation: none; }
   .mine-head { flex-wrap: wrap; }
   .mine-acts { margin-left: 0; }
 }
+
+/* ---------------- [本地补丁] 卡片入场: 外壳走 JS 统一时钟, 这里只管内容层 ----------------
+   为什么内容要单独淡入: 玻璃材质(卡片底色 / ::before 那团高光 / .frost 颗粒 /
+   backdrop-filter)一旦参与透明度动画, 就会变成"卡片先出现、模糊随后才补上"。
+   所以入场时只让**内容**淡入; 外壳的位移和缩放由 app.js 的 lgEnterCards 写成
+   transform(和玻璃镜片同一个时钟推进, 见 lgTick/lgReveal), 材质层从第一帧就是满的。
+   .frost 是材质层, 必须排除掉。 */
+@keyframes lgContentIn { from { opacity: 0; } to { opacity: 1; } }
+.lg-enter > *:not(.frost) {
+  animation: lgContentIn .26s var(--arrive) backwards;
+}
+body.no-motion .lg-enter > *:not(.frost) { animation: none !important; }

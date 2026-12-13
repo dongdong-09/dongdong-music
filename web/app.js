@@ -234,7 +234,13 @@ function showView(v) {
     if (changed && k === v) page.dataset.dir = dir;
   }
   if (changed) lgRowsIn(v);
-  lgSync();
+  // [本地补丁] 首帧顺序: 恢复显示 → 同步镜片 → 同步几何 → 立即画一帧 → 之后才开始动画
+  const pg = $('#view-' + v);
+  // 顺序按"先定位置, 再同步几何, 最后画"来: 入场动画的起始 transform 必须在
+  // 首帧绘制**之前**写下去, 否则首帧的镜片几何是动画前的尺寸(实测差 11.2px),
+  // 要到第二帧才对齐。错开顺序后, 首帧就是"玻璃完整 + 和外壳对得上"的。
+  if (changed) lgEnterCards(pg);
+  lgReveal(pg);
   if (v === 'reco') loadReco();
   if (v === 'mine') loadMine();
   if (v === 'tasks') pollTasks(true);
@@ -2369,6 +2375,7 @@ function setLyricsPane(open) {
     pane.classList.remove('hidden', 'closing');
     app.style.gridTemplateColumns = '244px minmax(0, 1fr) 268px';
     $('#btnLyric').classList.add('on');
+    lgReveal();             // [本地补丁] 网格变了, 同一任务里把镜片几何和画布刷成新位置
     // 面板刚显示时高度才有效, 重新算一次居中留白并对齐当前行
     requestAnimationFrame(() => {
       const box = $('#lyricsBody');
@@ -3233,6 +3240,7 @@ function toggleQueue(force) {
     d.classList.remove('hidden', 'closing');
     renderQueue();
     lgRowsIn('q');
+    lgReveal();             // [本地补丁] 抽屉盖上来, 同帧刷新镜片几何
   } else {
     closePanel(d);
   }
@@ -3722,6 +3730,7 @@ async function showWhenReady(appearanceReady) {
       setTimeout(lgSync, 0);
     }
     document.documentElement.classList.remove('dd-boot');
+    lgObserveViews();       // [本地补丁] 异步渲染出来的卡片也走"插入当帧就挂玻璃"
     // Paint the prepared page before the desktop launcher brings the window on-screen.
     let sent = false;
     const reveal = () => {
@@ -3853,6 +3862,8 @@ function lgAdd(elements, edge) {
       lgMap.set(el, lens);
       lensReady.set(lens, ready.get(el));
       el.classList.add('lensed');
+      lgWrapLens(lens);          // [本地补丁] 圆角跟 scale 缩放 + 出滚动区剔除
+      lgHookRenderer(lens.renderer);  // [本地补丁] 接入库的渲染循环(动画先写位置)
       lgCreated++;
     }
   } catch (err) { console.warn('liquidGL 挂镜片失败, 退回 CSS 磨砂', err); }
@@ -3895,6 +3906,378 @@ function lgStop() {                      // 只在彻底关掉时用
   lgMap.clear();
   document.body.classList.remove('liquid-on');
 }
+
+/* ==========================================================================
+   [本地补丁] 卡片动画 × 玻璃渲染: 统一时钟 (材质不动, 外壳动)
+   --------------------------------------------------------------------------
+   要解决的问题: 卡片带位移动画时, CSS 和 GPU 折射各算各的 —— 玻璃滞后、首帧
+   缺折射、滚动区外留残影。这里的做法全部只用活源里真实存在的 API:
+
+   ① 卡片外壳的位移/缩放由 lgAnims 这套管理器写 style.transform: 每帧一次推进,
+      先把所有值算好再批量写, 避免读-写交错触发布局。
+   ② 复用库自己的持续 rAF 循环(renderAll → renderer.render), 钩住 render: 在库
+      读几何**之前**把这一帧的 transform 写完。于是顺序天然是
+         [动画写位置] → [库 updateMetrics 读 rect] → [库裁剪] → [库绘制]
+      不新建第二套循环; 只有 GPU 镜片一个都没建成时才退化成一条轻量 rAF。
+   ③ 镜片圆角跟着外壳的 transform scale 一起缩放(缩放卡片时玻璃圆角不再错位)。
+   ④ 出了滚动容器可视区的镜片整块剔除, 不在滚动区外留残影。
+   ⑤ 打开页面/面板后在同一任务里同步"建镜片 → 读几何 → 画一帧", 首帧就有玻璃;
+      不使用任何 setTimeout 等玻璃加载。GPU 没就绪时 CSS backdrop-filter 一直顶着
+      (style.css 里那些 !important 的基础规则), 所以不会露出清晰背景。
+   ⑥ 入场动画只做外壳的位移/缩放 + 内容层淡入 —— 材质层(卡片底色 / ::before 高光 /
+      .frost 颗粒 / backdrop-filter)永远不参与透明度动画。
+   ========================================================================== */
+const lgAnims = new Map();                 // element → 动画参数(结构见 lgAnimate)
+const lgEntering = new WeakSet();          // 正在走入场动画的卡片
+const lgScrollBoxCache = new WeakMap();    // 卡片 → 最近的滚动容器(或 null)
+const lgScrollRectCache = new Map();       // 滚动容器 → 本帧 rect
+let lgLastTickAt = -1e9;                   // 上一次推进动画的真实时间(节流用)
+let lgHookedLoop = 0;                      // 已接入库渲染循环的渲染器数
+let lgFallbackRaf = 0;                     // 无 GPU 时的降级循环
+let lgFrames = 0;                          // 库渲染循环跑过的帧数(自建, 供探针比对)
+
+/* 入场动画参数(要调手感就改这三个数) */
+const LG_ENTER = { dur: 300, dy: 9, scale: .972, delayStep: 12, delayMax: 72 };
+/* 哪些算"卡片": 与 LG_TARGETS 里那些会挂镜片的元素一致(侧栏/播放栏/面板不算) */
+const LG_ENTER_SEL = '.plcard, .topic, .card, .we-card';
+/* 滚动容器: 卡片实际被裁在谁里面(不写 overflow 的祖先不用找) */
+const LG_SCROLL_HOST = '.view, .list, #fsLines, .lyrics-body';
+
+function lgEase(kind, t) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  if (kind === 'spring') {                 // 轻微回弹: 终点过冲一点点再收住
+    const c1 = 1.35, p = t - 1;
+    return 1 + (c1 + 1) * p * p * p + c1 * p * p;
+  }
+  if (kind === 'linear') return t;
+  return 1 - Math.pow(1 - t, 3);           // 与 --arrive 观感一致: 快速起步, 缓收
+}
+
+function lgWriteTransform(el, x, y, s) {
+  // 值不合法就这一帧先不写(宁可少写, 也不能把外壳写成 NaN —— 写进去浏览器会直接
+  // 丢弃这条 transform, 卡片就卡在半路再也不动了)。收尾交给 lgTick 负责。
+  if (!isFinite(x) || !isFinite(y) || !isFinite(s)) return;
+  el.style.transform = 'translate3d(' + Math.round(x * 100) / 100 + 'px,' +
+    Math.round(y * 100) / 100 + 'px,0) scale(' + Math.round(s * 100000) / 100000 + ')';
+}
+
+/* 注册一个"外壳"动画。start 允许在未来(delay), 但初值立刻写下去 ——
+   这样第一帧看到的就是起始位置, 不会先闪一下终点位置。 */
+function lgAnimate(el, cfg) {
+  const a = {
+    el,
+    // start 不在这里定死: 锚到"真正出帧的那一帧"(见 lgTick)。
+    // 否则切页/开面板那个同步任务本身要是重(新建镜片 + 快照), 动画会在第一帧
+    // 之前就跑完, 卡片看上去根本没入场。
+    start: null,
+    delay: Math.max(0, cfg.delay || 0),
+    duration: Math.max(0, cfg.duration || 0),
+    fromX: cfg.fromX || 0, toX: cfg.toX || 0,
+    fromY: cfg.fromY || 0, toY: cfg.toY || 0,
+    fromScale: cfg.fromScale == null ? 1 : cfg.fromScale,
+    toScale: cfg.toScale == null ? 1 : cfg.toScale,
+    easeXY: cfg.easeXY || 'arrive',
+    easeScale: cfg.easeScale || 'arrive',
+    onDone: cfg.onDone || null,
+  };
+  // 动画期间先关掉元素自己的 CSS transform 过渡: 我们每帧都在写值, 再叠一层
+  // .22s 过渡, 视觉落点会比曲线慢两百来毫秒(玻璃跟着 rect 走所以不会脱节, 但会发闷)。
+  // 结束时会把它原样还回去, hover/按压的手感不受影响。
+  a.prevTransition = el.style.transition;
+  el.style.transition = 'none';
+  lgAnims.set(el, a);
+  lgWriteTransform(el, a.fromX, a.fromY, a.fromScale);
+  lgEnsureLoop();
+  return a;
+}
+function lgCancelAnim(el) {
+  const a = lgAnims.get(el);
+  if (!a) return;
+  lgAnims.delete(el);
+  lgRestoreTransform(el, a.prevTransition);   // 中途取消也要把内联样式和过渡还回去
+}
+
+/* 动画收尾: 去掉内联 transform, 并且这一次样式重算不带过渡
+   (否则 .plcard 自己的 transition 会把"回原位"再演一遍) —— 同 lgNavPill 的做法 */
+function lgRestoreTransform(el, prevTransition) {
+  const prev = prevTransition == null ? el.style.transition : prevTransition;
+  el.style.transition = 'none';
+  el.style.transform = '';
+  void el.offsetWidth;
+  el.style.transition = prev;
+}
+
+/* 每帧: ① 算进度 → ② 批量写位置/缩放 → (库随后读几何) */
+function lgTick(now) {
+  if (!lgAnims.size) return;
+  const writes = [];
+  for (const [el, a] of lgAnims) {
+    if (a.start === null) a.start = now + a.delay;   // 第一帧才起表
+    let t = a.duration <= 0 ? 1 : (now - a.start) / a.duration;
+    if (!isFinite(t)) t = 1;              // 时间异常宁可立刻收尾, 也不把卡片冻在半路
+    const tt = t < 0 ? 0 : (t > 1 ? 1 : t);
+    writes.push([el, a,
+      a.fromX + (a.toX - a.fromX) * lgEase(a.easeXY, tt),
+      a.fromY + (a.toY - a.fromY) * lgEase(a.easeXY, tt),
+      a.fromScale + (a.toScale - a.fromScale) * lgEase(a.easeScale, tt),
+      tt]);
+  }
+  for (const w of writes) lgWriteTransform(w[0], w[2], w[3], w[4]);   // 批量写, 不夹读
+  for (const w of writes) {
+    if (w[5] < 1) continue;
+    lgAnims.delete(w[0]);
+    const a = w[1];
+    if (a.onDone) { try { a.onDone(); } catch (e) { } }
+    // 收尾由管理器统一负责: 清掉内联 transform, 并把动画期间关掉的那个过渡原样还回去
+    lgRestoreTransform(w[0], a.prevTransition);
+  }
+}
+
+/* 接入库的持续渲染循环: 在它读几何之前推进动画。同一个渲染器只钩一次。 */
+function lgHookRenderer(renderer) {
+  if (!renderer || renderer._lgHooked || typeof renderer.render !== 'function') return;
+  renderer._lgHooked = true;
+  const orig = renderer.render;
+  renderer.render = function () {
+    // 节流只看**真实时间**, 绝不用 document.timeline.currentTime 当判据 ——
+    // 实测它会在某些合成器/无头状态下停住不动, 一旦拿它判断"是不是新一帧",
+    // lgTick 就只在第一帧跑一次: 动画停在起始位, 而且永远不释放。
+    const now = performance.now();
+    if (now - lgLastTickAt >= 2) {
+      lgLastTickAt = now;
+      lgScrollRectCache.clear();                 // 每帧重取滚动容器 rect(数量很少)
+      lgTick(now);
+    }
+    const out = orig.apply(this, arguments);
+    lgFrames++;                                  // 自建帧计数(库内部变量拿不到, 探针要用)
+    // 逐帧滞后探针(默认关, 只在 ?dbg/lgLagProbe 时记): 这一帧画完之后,
+    // 把"镜片几何"和"卡片真实 rect"的偏差记下来 —— 动画跟不跟手就看这串数字。
+    if (window.__lgLagProbe) { try { window.__lgLagLog.push(lgProbeLag()); } catch (e) { } }
+    return out;
+  };
+  lgHookedLoop++;
+}
+
+function lgProbeLag() {
+  let worst = 0, n = 0;
+  for (const [el, lens] of lgMap) {
+    if (!el.isConnected || !lens.rectPx) continue;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 1) || lgOutOfScrollClip(el, r)) continue;
+    const p = lens.rectPx;
+    const d = Math.max(
+      Math.abs(r.left - p.left), Math.abs(r.top - p.top),
+      Math.abs(r.width - p.width), Math.abs(r.height - p.height));
+    if (d > worst) worst = d;
+    n++;
+  }
+  // 顺手记一个正在动画的外壳的当前 transform - 这样每一帧的入场曲线都留在日志里
+  let py = null, ps = null;
+  for (const [el] of lgAnims) {
+    const tr = el.style.transform;
+    if (!tr) continue;
+    const m1 = /translate3d\([^,]+,\s*([-\d.]+)px/.exec(tr);
+    const m2 = /scale\(([-\d.]+)\)/.exec(tr);
+    py = m1 ? +m1[1] : null;
+    ps = m2 ? +m2[1] : null;
+    break;
+  }
+  return { t: Math.round(performance.now()), worst: +worst.toFixed(2), n,
+           anims: lgAnims.size, y: py, s: ps };
+}
+
+/* 动画时钟 = 库的渲染循环(见 lgHookRenderer), 这里只做**卡住兜底**:
+   库的循环在某些情况下会停(掉帧、后台化、软件渲染一帧要一两秒), 光等它的话外壳
+   会停在半路再也不动。这里的轻量 rAF 只是盯着时间: 库超过 LG_STALL_MS 没喂帧,
+   就自己走一步并把那一帧画出来; 库在正常喂帧时它一个像素都不做, 动画跑完即退出。
+   GPU 镜片一个都没建成时, 它自然就是唯一的动画循环(§2 的降级路径)。 */
+const LG_STALL_MS = 100;
+function lgEnsureLoop() {
+  if (!lgAnims.size || lgFallbackRaf) return;
+  const step = () => {
+    lgFallbackRaf = 0;
+    if (!lgAnims.size) return;
+    // 时间一律用 performance.now(), 不用 rAF 时间戳: 实测两者能差好几秒
+    // (本机无头环境差 4639.5ms), 两套时钟一混, 动画会在一帧里"瞬间跑完"。
+    const now = performance.now();
+    if (now - lgLastTickAt >= LG_STALL_MS) {
+      lgLastTickAt = now;
+      lgScrollRectCache.clear();
+      lgTick(now);
+      try {
+        const r = window.__liquidGLRenderer__;
+        if (r && !r._destroyed) r.render();       // 库没喂帧, 这一帧得自己补上
+      } catch (e) { }
+    }
+    if (lgAnims.size) lgFallbackRaf = requestAnimationFrame(step);
+  };
+  lgFallbackRaf = requestAnimationFrame(step);
+}
+
+/* 元素当前的真实缩放(含正在跑的过渡/animation 的插值值) */
+function lgScaleOf(el) {
+  const tr = window.getComputedStyle(el).transform;
+  if (!tr || tr === 'none') return 1;
+  const open = tr.indexOf('(');
+  if (open < 0) return 1;
+  const m = tr.slice(open + 1, -1).split(',').map(parseFloat);
+  let a, b, c, d;
+  if (m.length === 16) { a = m[0]; b = m[1]; c = m[4]; d = m[5]; }
+  else if (m.length === 6) { a = m[0]; b = m[1]; c = m[2]; d = m[3]; }
+  else return 1;
+  const k = Math.sqrt(Math.abs(a * d - b * c));
+  return (isFinite(k) && k > 0.0001) ? k : 1;
+}
+
+function lgScrollBoxOf(el) {
+  let box = lgScrollBoxCache.get(el);
+  if (box === undefined) {
+    box = (el.closest && el.closest(LG_SCROLL_HOST)) || null;
+    lgScrollBoxCache.set(el, box);
+  }
+  return box;
+}
+/* 整块落在滚动容器可视区之外(或容器自己隐藏了) → 这一帧不要画 */
+function lgOutOfScrollClip(el, rect) {
+  if (!rect || !(rect.width > .5) || !(rect.height > .5)) return true;
+  const box = lgScrollBoxOf(el);
+  if (!box) return false;
+  let br = lgScrollRectCache.get(box);
+  if (!br) { br = box.getBoundingClientRect(); lgScrollRectCache.set(box, br); }
+  if (!(br.height > 1) || !(br.width > 1)) return true;
+  const m = 2;                                   // 2px 容差, 贴边不算出界
+  return rect.bottom <= br.top + m || rect.top >= br.bottom - m ||
+         rect.right <= br.left + m || rect.left >= br.right - m;
+}
+
+/* 给每个镜片做两件事: 圆角跟着 scale 缩放; 出滚动区就整块剔除。
+   注意是覆盖写(不是累乘), 而且只在 rect/缩放变化时才算圆角 —— 不会越算越大。 */
+function lgWrapLens(lens) {
+  const el = lens.el;
+  if (!lens || lens._lgWrapped || typeof lens.updateMetrics !== 'function') return;
+  lens._lgWrapped = true;
+  const origUM = lens.updateMetrics;
+  lens.updateMetrics = function () {
+    origUM.call(this);
+    const rect = this.rectPx;
+    if (!rect) return;
+    if (lgOutOfScrollClip(el, rect)) {
+      this.rectPx = { left: 0, top: 0, width: 0, height: 0 };
+      this.radiusCss = 0;
+      this.radiusGl = 0;
+      this._lgRadSig = '';
+      return;
+    }
+    const k = lgScaleOf(el);
+    const sig = rect.width + '|' + rect.height + '|' + k;
+    if (sig === this._lgRadSig) return;
+    this._lgRadSig = sig;
+    const style = window.getComputedStyle(el);
+    const raw = String(style.borderTopLeftRadius || '0').split(' ')[0];
+    let r = parseFloat(raw) || 0;
+    if (raw.trim().endsWith('%')) r = Math.min(rect.width, rect.height) * r / 100;
+    r = Math.min(r, Math.min(rect.width, rect.height) * .5);
+    this.radiusCss = r * k;                       // 外壳被 scale 后, 视觉圆角也跟着变
+    this.radiusGl = this.radiusCss * Math.min(2, window.devicePixelRatio || 1);
+  };
+}
+
+/* ⑤ 首帧: 建/复用镜片 → 同一任务里同步几何 → 立刻画一帧。不排队、不 setTimeout。 */
+function lgReveal(root) {
+  if (!startupLayersReady || typeof window.liquidGL !== 'function') return false;
+  lgSync();
+  // 几何逐镜片同步, 但**整幅只画一次** —— 一个镜片一次全屏绘制的话,
+  // 18 张卡片会在同一个任务里画 18 帧, 直接把这一帧拖到几百毫秒, rAF 跟着掉。
+  let any = null;
+  for (const [el, lens] of lgMap) {
+    if (!el.isConnected) continue;
+    if (root && !root.contains(el)) continue;
+    try { lens.updateMetrics(); } catch (e) { }
+    if (!any && lens.renderer && !lens.renderer._destroyed) any = lens.renderer;
+  }
+  const primary = (window.__liquidGLRenderer__ && !window.__liquidGLRenderer__._destroyed)
+    ? window.__liquidGLRenderer__ : any;
+  if (!primary) return false;
+  try { primary.render(); return true; } catch (e) { return false; }
+}
+
+/* ⑦ 入场动画: 只动外壳位置/缩放 + 内容层淡入(内容那层是 CSS, 见 style.css .lg-enter) */
+function lgEnterCards(root) {
+  if (!root || !root.querySelectorAll) return 0;
+  if (document.body.classList.contains('no-motion')) return 0;   // 尊重「动效」开关
+  const list = [...root.querySelectorAll(LG_ENTER_SEL)].filter(el =>
+    el.isConnected && !lgEntering.has(el) && !lgAnims.has(el) &&
+    !el.closest('.hidden') && !el.closest('#lyricsPane, #qDrawer, .sidebar, footer.player'));
+  let i = 0;
+  for (const el of list) {
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 1) || !(r.height > 1)) continue;   // 隐藏/零尺寸的不动
+    const delay = Math.min(LG_ENTER.delayMax, i * LG_ENTER.delayStep);
+    i++;
+    lgEntering.add(el);
+    el.classList.add('lg-enter');
+    lgAnimate(el, {
+      delay,
+      duration: LG_ENTER.dur,
+      fromY: LG_ENTER.dy, toY: 0,
+      fromScale: LG_ENTER.scale, toScale: 1,
+      easeXY: 'arrive', easeScale: 'spring',
+      onDone() {
+        lgEntering.delete(el);
+        el.classList.remove('lg-enter');
+      },
+    });
+  }
+  if (i) lgEnsureLoop();
+  return i;
+}
+
+/* 异步渲染出来的卡片(拉歌单/搜索/推荐回来才插 DOM)也走同一套: 插进去的当帧就挂镜片+画 */
+let lgViewObs = null;
+function lgObserveViews() {
+  if (lgViewObs || typeof MutationObserver === 'undefined') return;
+  lgViewObs = new MutationObserver(muts => {
+    const roots = new Set();
+    for (const m of muts) {
+      for (const n of m.addedNodes) {
+        if (!n || n.nodeType !== 1) continue;
+        if (n.matches && n.matches(LG_ENTER_SEL)) { if (n.parentElement) roots.add(n.parentElement); }
+        else if (n.querySelector && n.querySelector(LG_ENTER_SEL)) roots.add(n);
+      }
+    }
+    if (!roots.size) return;
+    for (const r of roots) { lgReveal(r); lgEnterCards(r); }
+  });
+  document.querySelectorAll('.view').forEach(v => lgViewObs.observe(v, { childList: true, subtree: true }));
+}
+
+/* 自测探针: 卡片真实 rect 与镜片几何的最大偏差 / 圆角 / 缩放 / 是否被裁 */
+window.__lgSyncCheck = () => {
+  const rows = [];
+  let worst = 0, culled = 0;
+  for (const [el, lens] of lgMap) {
+    if (!el.isConnected) continue;
+    const r = el.getBoundingClientRect();
+    const p = lens.rectPx || {};
+    const off = lgOutOfScrollClip(el, r);
+    if (off) culled++;
+    const d = off ? 0 : Math.max(
+      Math.abs(r.left - (p.left || 0)), Math.abs(r.top - (p.top || 0)),
+      Math.abs(r.width - (p.width || 0)), Math.abs(r.height - (p.height || 0)));
+    if (d > worst) worst = d;
+    rows.push({
+      cls: String(el.className || '').slice(0, 28),
+      w: Math.round(r.width), h: Math.round(r.height),
+      lw: Math.round(p.width || 0), lh: Math.round(p.height || 0),
+      r: +(lens.radiusCss || 0).toFixed(2), k: +lgScaleOf(el).toFixed(3),
+      off, d: +d.toFixed(2),
+    });
+  }
+  return { lenses: lgMap.size, worstDelta: +worst.toFixed(2), culled,
+    anims: lgAnims.size, hook: lgHookedLoop, fallback: !!lgFallbackRaf,
+    frames: lgFrames, rows };
+};
 /* 自测探针用: 报"库里那些镜片现在真实持有的参数"(不是我以为的) */
 window.__lgDebug = () => {
   const lens = [...lgMap.values()].find(l => l && l.options);
