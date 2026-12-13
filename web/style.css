@@ -1146,9 +1146,13 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 .mine-tab {
   display: flex; align-items: center; gap: 8px; padding: 8px 15px; border: 0; border-radius: 12px;
   background: none; color: var(--ink-dim); font: inherit; font-size: 13.5px; cursor: pointer; white-space: nowrap;
-  transition: color .18s var(--ease), background .18s var(--ease), box-shadow .18s var(--ease);
+  /* [本地补丁·二阶段] 节奏对齐卡片那套: 颜色/背景 200ms, 位置走"释放 280ms 轻微回弹" */
+  transition: color 200ms var(--ease), background 200ms var(--ease), box-shadow 200ms var(--ease),
+              transform 280ms var(--spring-soft);
 }
-.mine-tab:hover { color: var(--ink); background: rgba(255, 255, 255, .06); }
+.mine-tab:hover { color: var(--ink); background: rgba(255, 255, 255, .06); transition-duration: 200ms; }
+/* 按下(§4) 90ms / .975 —— 和主题卡、歌单卡同一档 */
+.mine-tab:active { transform: scale(.975); transition-duration: 90ms; }
 .mine-tab.on { color: #fff; background: rgba(139, 92, 246, .20); box-shadow: inset 0 0 0 1px rgba(139, 92, 246, .42); }
 .mine-tab .mt-dot {
   width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%;
@@ -1217,7 +1221,10 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 .ml-err { font-size: 12.5px; color: #ff9b9b; line-height: 1.5; }
 
 /* 已登录：账号卡 */
-.mine-body { display: flex; flex-direction: column; gap: 14px; animation: mineFade .3s var(--arrive) backwards; }
+/* [本地补丁·二阶段] 这里原来是 animation: mineFade .3s —— 整块淡入会让账号卡和 FM 盒的
+   玻璃在 300ms 里半透明("卡片先出现、模糊后补上")。外壳位移改由 app.js 的统一时钟负责
+   (.mine-head / .mine-fm 走同一套入场曲线), 材质层从此不参与透明度。 */
+.mine-body { display: flex; flex-direction: column; gap: 14px; }
 @keyframes mineFade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .mine-head { border-radius: 18px; padding: 14px 18px; display: flex; align-items: center; gap: 14px; }
 .mine-ava {
@@ -1280,3 +1287,20 @@ body.no-motion .lg-enter > *:not(.frost) { animation: none !important; }
 @keyframes modalOut { to { transform: scale(.97); } }
 .modal.open > .modal-box { animation: modalIn 260ms var(--arrive) backwards; }
 .modal.closing > .modal-box { animation: modalOut 180ms ease-in forwards; }
+
+/* ---------- [本地补丁·二阶段] 「我的」界面里的内容 ----------
+   账号卡 .mine-head / 私人FM 盒 .mine-fm / 未登录卡 .mine-login 走 app.js 的同一套
+   入场曲线(420ms / 24px / .965→1 / 峰值 1.006), 由 LG_ENTER_SEL 收进来。
+   行级(.row.mine-track 曲目行 / .row.mine-open 操作条)保持行自己的位移语言
+   (右移 3px + 1.004 悬停, 按下 .988), 只把节奏统一成 200/90/280 —— 原来 .row 的
+   基线是 .28s var(--spring) 且 hover/按下都不覆盖时长, 也就是"悬停要 280ms、
+   按下也要 280ms", 按下去是闷的。 */
+.row.mine-track,
+.row.mine-open {
+  transition: background 200ms var(--ease), transform 280ms var(--spring-soft),
+              border-color 200ms var(--ease), box-shadow 240ms var(--ease);
+}
+.row.mine-track:hover,
+.row.mine-open:hover { transition-duration: 200ms; }
+.row.mine-track:active,
+.row.mine-open:active { transform: scale(.988); transition-duration: 90ms; }

@@ -3954,8 +3954,14 @@ const LG_A = {
    cardSpring 的 c1 就取到刚好 1.1713(峰值缩放 1.00599)。lgTick 里还有一道
    maxScale 硬夹, 所以就算以后改缓动也不会弹过头。 */
 const LG_CARD_C1 = 2.35;
-/* 哪些算"卡片": 与 LG_TARGETS 里那些会挂镜片的元素一致(侧栏/播放栏/面板不算) */
-const LG_ENTER_SEL = '.plcard, .topic, .card, .we-card';
+/* 哪些算"卡片": 与 LG_TARGETS 里那些会挂镜片的元素一致(侧栏/播放栏/面板不算)。
+   「我的」界面里除了歌单卡(.plcard)和我喜欢的音乐(.card), 还有三块同类东西一起走
+   同一套入场曲线: 账号卡 .mine-head、私人FM 盒 .mine-fm、未登录卡 .mine-login。
+   都是"玻璃壳", 只动外壳 transform, 材质层不参与。
+   注意**不要**把曲目行 .row.mine-track 收进来: 私人FM / 每日推荐那两张表在曲目解析
+   期间会整表重渲染(实测 12 秒内 4 次 × 20 个节点), 收进来就变成"每几秒滑一次"。
+   行只做交互态(见 style.css 里 .row.mine-track 那组规则), 不做入场。 */
+const LG_ENTER_SEL = '.plcard, .topic, .card, .we-card, .mine-head, .mine-fm, .mine-login';
 /* 这些容器里的卡片不走入场动画(侧栏/播放栏/面板/抽屉) */
 const LG_ENTER_SKIP = '#lyricsPane, #qDrawer, .sidebar, footer.player, #ctxMenu';
 /* 滚动容器: 卡片实际被裁在谁里面(不写 overflow 的祖先不用找) */
