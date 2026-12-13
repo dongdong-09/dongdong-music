@@ -420,6 +420,15 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
 .card p { margin: 0 0 10px; }
 .card .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; animation: none; background: none; border: 0; padding: 0; box-shadow: none; }
 .card .row::before { content: none; }   /* 卡片里的小行不画侧边高亮条 */
+/* 我喜欢的音乐: 左边官方封面, 右边信息 */
+.card.mine-like { display: flex; gap: 14px; align-items: flex-start; }
+.mine-like-cover {
+  flex: 0 0 64px; width: 64px; height: 64px; border-radius: 14px;
+  background-size: cover; background-position: 50% 50%;
+  background-color: var(--line, rgba(255, 255, 255, .1));
+  display: grid; place-items: center; font-size: 22px; line-height: 1;
+}
+.mine-like-main { flex: 1 1 auto; min-width: 0; }
 .card .row:hover { transform: none; background: none; box-shadow: none; }
 
 .topic-cards { grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); }

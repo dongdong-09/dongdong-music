@@ -454,14 +454,19 @@ function renderMine() {
   if (m.liked) {
     const lk = m.liked;
     $('#mineLikedCards').innerHTML = `
-      <div class="card glass">
-        <h3>${esc(lk.name || '我喜欢的音乐')}</h3>
-        <p class="muted">${lk.trackCount == null ? '—' : lk.trackCount + ' 首'}${lk.dirid ? ' · dirid ' + esc(String(lk.dirid)) : ''} · 手机上加过心的都在这儿</p>
-        <div class="row mine-open">
-          <span class="muted grow">点右边的「展开曲目」在页里翻，不用跳走。</span>
-          <button class="ghost" id="mineLikedRefresh">刷新</button>
+      <div class="card glass mine-like">
+        <div class="mine-like-cover">${lk.cover ? '' : '♥'}</div>
+        <div class="mine-like-main">
+          <h3>${esc(lk.name || '我喜欢的音乐')}</h3>
+          <p class="muted">${lk.trackCount == null ? '—' : lk.trackCount + ' 首'}${lk.dirid ? ' · dirid ' + esc(String(lk.dirid)) : ''} · 手机上加过心的都在这儿</p>
+          <div class="row mine-open">
+            <span class="muted grow">点右边的「展开曲目」在页里翻，不用跳走。</span>
+            <button class="ghost" id="mineLikedRefresh">刷新</button>
+          </div>
         </div>
       </div>`;
+    const lkCv = $('#mineLikedCards .mine-like-cover');
+    if (lkCv && lk.cover) lkCv.style.backgroundImage = `url("${lk.cover}")`;
     const dl = $('#mineLikedRefresh'); if (dl) dl.onclick = () => loadMineLists();
   } else {
     $('#mineLikedCards').innerHTML = '<div class="card glass"><h3>我喜欢的音乐</h3><p class="muted">这个账号下没读到「我喜欢」。</p></div>';
@@ -518,13 +523,15 @@ function mineCard(l, i, kind) {
   el.dataset.kind = kind;
   const cover = l.cover || '';
   el.innerHTML = `
-    <div class="pc-art" style="${cover ? `background-image:url("${esc(cover)}")` : ''}">${cover ? '' : '♪'}
+    <div class="pc-art">${cover ? '' : '♪'}
       <span class="pc-play"><svg viewBox="0 0 24 24" class="solid" width="16" height="16"><path d="M8 5l11 7-11 7z"/></svg></span>
     </div>
     <div class="tile-copy">
       <div class="pc-name">${esc(l.name || '未命名歌单')}</div>
       <div class="pc-sub">${l.trackCount == null ? '—' : l.trackCount + ' 首'}${l.creator ? ' · ' + esc(l.creator) : ''}</div>
     </div>`;
+  // 封面必须用属性赋值: 拼进 style="..." 时内层双引号会把属性截断成 url( —— 图就永远是空的
+  if (cover) el.querySelector('.pc-art').style.backgroundImage = `url("${cover}")`;
   el.querySelector('.pc-play').onclick = e => { e.stopPropagation(); minePlayAll(kind, l); };
   el.onclick = () => mineOpenList(kind, l);
   return el;
@@ -537,7 +544,7 @@ function mineRow(t) {
   el._track = t;
   const cover = t.cover || '';
   el.innerHTML = `
-    <div class="thumb" style="${cover ? `background-image:url("${esc(cover)}")` : ''}">${cover ? '' : '♪'}
+    <div class="thumb">${cover ? '' : '♪'}
       <span class="eq" aria-hidden="true"><i></i><i></i><i></i></span></div>
     <div class="col-main">
       <div class="name">${esc(t.name || '未知歌曲')}${state === 'nores' ? '<i class="tag warn">没找到</i>' : ''}</div>
@@ -548,6 +555,7 @@ function mineRow(t) {
       ${heartHtml({ name: t.name, singer: t.singer })}
       <button class="icon sm" data-act="play" title="播放"><svg viewBox="0 0 24 24" class="solid"><path d="${PLAY_PATH}"/></svg></button>
     </div>`;
+  if (cover) el.querySelector('.thumb').style.backgroundImage = `url("${cover}")`;
   const song = { name: t.name, singer: t.singer, album: t.album, durationS: t.durationS || 0, coverUrl: t.cover || '' };
   el.querySelector('[data-heart]').onclick = e => { e.stopPropagation(); toggleLike(song, null, e.currentTarget); };
   const pb = el.querySelector('[data-act=play]');
