@@ -35,7 +35,8 @@ async function api(path, opts) {
   if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
   return data;
 }
-const post = (p, body) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+const postTo = (p, body, signal) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), signal });
+const post = (p, body) => postTo(p, body);
 const fmtTime = s => { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const fmtSize = b => { b = +b || 0; if (!b) return '—'; const u = ['B', 'KB', 'MB', 'GB']; let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; } return (i === 0 ? b + ' B' : b.toFixed(1) + ' ' + u[i]); };
 const fmtDate = t => { const d = new Date(t * 1000); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
@@ -395,6 +396,7 @@ async function loadMineLists() {
     S.mine.fav = fav;
     S.mine.liked = liked;
     if (first) await loadMineDaily();
+    if (!S.mine.fm.length) loadMineFm(MINE_FM_N);      // 进页自动拉一批, 不 await: 先把歌单渲染出来
     renderMine();
   } catch (err) {
     toast('歌单读取失败: ' + err.message);
@@ -488,6 +490,14 @@ function renderMineLogin(m) {
   btn.classList.toggle('hidden', !!m.qr);
   btn.textContent = m.expire ? '重新扫码登录' : '扫码登录';
   rf.classList.toggle('hidden', !(m.qr && (m.qrExpired || m.qrFail)));
+  // Cookie 兜底入口只在"没在展示二维码"时出现，且保持收起（卡片里没有 hidden 类 → 到这一行就是未登录态）
+  const ck = $('#mineCookie');
+  ck.classList.toggle('hidden', !!m.qr);
+  if (m.qr) {
+    ck.classList.remove('open');
+    $('#mineCookieFold').setAttribute('aria-expanded', 'false');
+  }
+  clearCookieErr();
   if (!m.qr) {
     $('#mineLoginHint').textContent = m.expire
       ? '登录已失效，点这里重新扫码：扫完这一页会自动变回账号数据。'
@@ -576,14 +586,17 @@ function renderMineRows(box, list) {
   mineResolve();
 }
 function refreshMineRows() {
+  const m = S.mine;
+  if (!m) return;          // init 里 renderQueue 会先跑一次, 那时 S.mine 还没建, 不挡会让启动整个崩掉
   ['#mineTracks', '#mineDailyList', '#mineFmList'].forEach(sel => {
     const box = $(sel); if (!box) return;
-    const list = sel === '#mineTracks' ? S.mine.dirTracks : sel === '#mineDailyList' ? S.mine.daily : S.mine.fm;
+    const list = sel === '#mineTracks' ? m.dirTracks : sel === '#mineDailyList' ? m.daily : m.fm;
     [...box.children].forEach((el, i) => { if (list[i]) { mineFillRow(el, list[i]); el.classList.toggle('playing', isMineCur(list[i])); } });
   });
 }
 function isMineCur(t) {
   const c = S.cur;
+  if (!c || !S.mine) return false;
   return !!(c && c.kind === 'net' && c.sid && S.mine.pool.get(mineSig(t)) && S.mine.pool.get(mineSig(t)).sid === c.sid);
 }
 function renderMineDaily() {
@@ -964,6 +977,82 @@ function tickQrLeft() {
 }
 $('#mineQrBtn').onclick = () => mineStartQr();
 $('#mineQrRefresh').onclick = () => mineStartQr();
+
+/* ---- 兜底：粘贴 y.qq.com 的 Cookie 登录（只在未登录/失效态出现） ---- */
+let cookieBusy = false;
+$('#mineCookieFold').onclick = () => {
+  const box = $('#mineCookie');
+  const open = !box.classList.contains('open');
+  box.classList.toggle('open', open);
+  $('#mineCookieFold').setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) setTimeout(() => { const ta = $('#mineCookieText'); if (ta) ta.focus(); }, 30);
+};
+/* 兜底的兜底：只在本地"放行或拦下"——空值 / 缺 uin / 缺 qm_keyst 三类就地提示，不打后端。
+   注意：只用于判断，不做任何裁剪或改写；真正发出去的永远是用户粘的整段原文
+   （换票据时 cookie 里还可能要带 login_type 这类项，只留 uin+key 会丢东西）。 */
+function cookieCheck(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: false, msg: '先把 Cookie 粘进来' };
+  const FILL = '[^;\\s&]+';
+  let uin = '', key = '';
+  const takeU = t => { if (!uin) { const m = t.match(new RegExp('(?:^|[?&#;\\s])(?:qqmusic_)?uin=(' + FILL + ')')); if (m) uin = m[1]; } };
+  const takeK = t => { if (!key) { const m = t.match(new RegExp('(?:^|[?&#;\\s])(?:qm_keyst|qqmusic_key|qm_keyst_key)=(' + FILL + ')')); if (m) key = m[1]; } };
+  for (const seg of s.split(/[;\n\r]+/)) { takeU(seg); takeK(seg); }        // 分号/换行分隔的整段 Cookie
+  takeU(s); takeK(s);                                                        // 整段是一个 URL / 一长串
+  if (!uin || !key) return { ok: false, msg: '没在 Cookie 里找到 uin 或 qm_keyst/qqmusic_key，换一段再试' };
+  return { ok: true };                                                       // 只表示"可以发"，不含任何裁剪后的内容
+}
+$('#mineCookieBtn').onclick = async () => {
+  if (cookieBusy) return;
+  const ta = $('#mineCookieText'), btn = $('#mineCookieBtn'), err = $('#mineCookieErr');
+  const raw = (ta.value || '').trim();                // 整段原文（trim 后）——后端自己解析成字典，保留所有 cookie 对
+  const chk = cookieCheck(raw);                       // 本地只做放行/拦下
+  if (!chk.ok) {
+    err.textContent = chk.msg;
+    err.classList.remove('hidden');
+    ta.focus();
+    return;
+  }
+  cookieBusy = true;
+  btn.disabled = true;
+  const was = btn.textContent;
+  btn.textContent = '登录中…';
+  err.classList.add('hidden');
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 20000);   // 最长等 20 秒
+  try {
+    const d = await postTo('/api/account/qq/cookie', { cookie: raw.slice(0, 4096) }, ac.signal);
+    const p = (d && (d.platform || (d.platforms && d.platforms.qq))) || {};
+    const acc = pickQq(Object.assign({ loggedIn: true }, p), null);
+    if (!acc) throw new Error('登录成功但没拿到账号信息');
+    S.mine.account = acc;                              // 复用已登录渲染路径
+    S.mine.account.logged = true;
+    S.mine.expire = false;
+    S.mine.qr = null;
+    stopQrPoll();
+    ta.value = '';
+    clearCookieErr();
+    $('#mineCookie').classList.remove('open');
+    $('#mineCookieFold').setAttribute('aria-expanded', 'false');
+    toast('登录成功');
+    renderMine();
+    await loadMineLists();
+    loadMineFm(20);
+  } catch (e) {
+    const msg = (e && e.name === 'AbortError') ? '登录超时（20 秒），稍后重试' : ((e && e.message) || '登录失败');
+    err.textContent = msg;
+    err.classList.remove('hidden');
+  } finally {
+    clearTimeout(timer);
+    cookieBusy = false;
+    btn.disabled = false;
+    btn.textContent = was;
+  }
+};
+function clearCookieErr() {
+  const err = $('#mineCookieErr');
+  if (err) { err.textContent = ''; err.classList.add('hidden'); }
+}
 
 
 async function loadSources() {

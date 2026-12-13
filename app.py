@@ -2646,6 +2646,9 @@ QQ_HEADERS = {'User-Agent': QQ_UA, 'Referer': 'https://y.qq.com/', 'Origin': 'ht
 QQ_MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg'
 QQ_PT_APPID = '716027609'          # QQ 互联里 QQ音乐 web 用的 appid
 QQ_PT_AID = '100497308'
+# QQ音乐网页版真正在用的回调地址(抓包/逆向实录确认), 里面 login_type=1 表示 QQ 登录
+QQ_OAUTH_REDIR = 'https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https%3A%2F%2Fy.qq.com%2F'
+QQ_OAUTH_SCOPE = 'get_user_info,get_app_friends'
 QQ_QR_TTL = 240                     # 本地保底时长(秒); 真实过期以 QQ 返回的 65 为准
 _QQ_QR = {}                         # qrId -> {'s': Session, 'qrsig', 't', 'state', 'msg', 'account'}
 _QQ_QR_SEQ = [0]
@@ -2704,6 +2707,35 @@ def qq_qrsig_token(qrsig):
 def qq_qr_new():
     '''取一张二维码: 返回 (qrId, png bytes). 这一步不需要登录.'''
     s = qq_session()
+    # 先撞一次授权页: 真浏览器是先打开这个父页面, 再由它里面的登录 iframe 出二维码。
+    # 不先建这个上下文, 后面的 authorize 会一直 302 回自己。
+    # 先打开授权页: 它会 302 到 show?which=Login, 里面那个 xlogin iframe 才是"和授权上下文成对"
+    # 的登录框(s_url=login_jump)。必须用同一个 session 加载它, 否则 pt_login_sig 对不上, 父页面不认。
+    try:
+        rp = s.get('https://graph.qq.com/oauth2.0/authorize',
+                   params={'response_type': 'code', 'client_id': '100497308',
+                           'redirect_uri': QQ_OAUTH_REDIR, 'scope': QQ_OAUTH_SCOPE,
+                           'display': 'pc', 'state': 'state'}, timeout=15, allow_redirects=True)
+        # iframe 地址是页面用 JS 拼的: 字面量基址 + encodeURIComponent(s_url) + &pt_3rd_aid=
+        m = re.search(r"s_url\s*=\s*'([^']*xlogin[^']*)'\s*\+\s*encodeURIComponent", rp.text or '')
+        base = m.group(1) if m else ('https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=%s&daid=383&style=33'
+                                     '&login_text=%%E7%%99%%BB%%E5%%BD%%95&hide_title_bar=1&hide_border=1'
+                                     '&target=self&s_url=' % QQ_PT_APPID)
+        iframe = base + 'https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&pt_3rd_aid=' + QQ_PT_AID
+        rq_if = s.get(iframe, timeout=15)
+        log('account: 授权 iframe 已加载(%s, %d字节), pt_login_sig=%s' % (
+            'JS基址' if m else '内置基址', len(rq_if.text or ''), '有' if s.cookies.get('pt_login_sig') else '没有'))
+    except Exception as e:
+        log(f'account: 预授权页失败 {e}')
+    # 再走一次 xlogin: 它会种下 pt_login_sig, 后面 ptqrlogin 要拿它把登录态绑到 QQ互联 应用上
+    try:
+        s.get('https://xui.ptlogin2.qq.com/cgi-bin/xlogin',
+              params={'appid': QQ_PT_APPID, 'daid': '383', 'style': '33', 'login_text': '登录',
+                      'hide_title_bar': '1', 'hide_border': '1', 'target': 'self',
+                      's_url': 'https://graph.qq.com/oauth2.0/login_jump', 'pt_3rd_aid': QQ_PT_AID,
+                      'pt_uistyle': '40'}, timeout=15)
+    except Exception as e:
+        log(f'account: xlogin 失败 {e}')
     r = s.get('https://ssl.ptlogin2.qq.com/ptqrshow',
               params={'appid': QQ_PT_APPID, 'e': '2', 'l': 'M', 's': '3', 'd': '72', 'v': '4',
                       't': str(int(time.time() * 1000)), 'daid': '383', 'pt_3rd_aid': QQ_PT_AID,
@@ -2717,29 +2749,182 @@ def qq_qr_new():
         qid = f'qq-{int(time.time())}-{_QQ_QR_SEQ[0]}'
         for old in [k for k, v in _QQ_QR.items() if time.time() - v['t'] > 1800]:
             _QQ_QR.pop(old, None)
-        _QQ_QR[qid] = {'s': s, 'qrsig': qrsig, 't': time.time(), 'state': 'waiting', 'msg': ''}
+        _QQ_QR[qid] = {'s': s, 'qrsig': qrsig, 't': time.time(), 'state': 'waiting', 'msg': '',
+                       'login_sig': s.cookies.get('pt_login_sig') or s.cookies.get('pt_login_sig'.upper()) or ''}
     log('account: QQ 二维码已生成')
     return qid, r.content
 
 
-def qq_finish_login(ent):
-    '''扫码成功之后: 把跳转走完, 抓 cookie, 再验证一次登录态'''
-    ck = {}
-    try:
-        ent['s'].get('https://graph.qq.com/oauth2.0/login_jump', timeout=15)
-    except Exception as e:
-        log(f'account: login_jump 失败 {e}')
-    for hop in ('https://y.qq.com/', 'https://y.qq.com/n/ryqq/profile'):
+def qq_finish_login(ent, jump=''):
+    '''扫码成功之后: 走完 ptlogin -> QQ互联授权 -> 音乐域落地, 抓 cookie, 验证登录态'''
+    s = ent['s']
+    s.headers.pop('Origin', None)      # GET 导航带跨源 Origin 会让授权接口自跳转, 直接摘掉
+    chain = []
+
+    def key_ok():
+        c = {x.name: x.value for x in s.cookies}
+        return c.get('qm_keyst') or c.get('qqmusic_key') or c.get('musickey')
+
+    def all_cookie_header():
+        '''整份 cookie 拼成一个头: ptlogin2 种下的票据都在 .ptlogin2.qq.com 域下,
+        requests 按域过滤会一个都不发给 graph.qq.com, 必须手动带上'''
+        return '; '.join('%s=%s' % (c.name, c.value) for c in s.cookies)
+
+    def hdrs_for(url):
+        host = (url.split('/')[2] if '://' in url else '') or 'y.qq.com'
+        return {'Referer': 'https://%s/' % host, 'Cookie': all_cookie_header()}
+
+    def jsjump(text):
+        for pat in (r'''location\.(?:href|replace)\s*\(?\s*['"]([^'"]+)['"]''',
+                    r'''(?:window|top|self)\.location\s*=\s*['"]([^'"]+)['"]''',
+                    r'''<meta[^>]+http-equiv=['"]?refresh['"]?[^>]+url=([^'">\s]+)'''):
+            m = re.search(pat, text or '', re.I)
+            if m:
+                return m.group(1).replace('&amp;', '&')
+        return ''
+
+    def note(tag, r, extra=''):
+        hop = ' » '.join('%s %s' % (h.status_code, (h.headers.get('Location') or '')[:80])
+                         for h in getattr(r, 'history', []))
+        chain.append('%s %s%s -> %s%s' % (tag, r.status_code, (' [' + hop + ']') if hop else '',
+                                          (r.url or '')[:120], extra))
+
+    def walk(url, tag, allow_redirects=True, **kw):
+        if not url:
+            return None
         try:
-            ent['s'].get(hop, timeout=15, allow_redirects=True)
-        except Exception:
-            pass
-        ck = {c.name: c.value for c in ent['s'].cookies}
-        if ck.get('qm_keyst') or ck.get('qqmusic_key'):
+            r = s.get(url, timeout=20, allow_redirects=allow_redirects, headers=hdrs_for(url), **kw)
+        except Exception as e:
+            chain.append(f'{tag} ERR {str(e)[:70]}')
+            return None
+        for _ in range(4):                 # 浏览器会执行 JS/meta 跳转, requests 不会 —— 自己跟
+            nxt = jsjump(getattr(r, 'text', '') or '')
+            if not nxt.startswith('http'):
+                break
+            chain.append('%s ↳JS跳转 -> %s' % (tag, nxt[:120]))
+            try:
+                r = s.get(nxt, timeout=20, allow_redirects=True, headers=hdrs_for(nxt))
+            except Exception as e:
+                chain.append('%s JS跳转 ERR %s' % (tag, str(e)[:60]))
+                break
+        extra = ''
+        ct = r.headers.get('Content-Type') or ''
+        body = r.text or ''
+        if 'html' in ct:
+            m = re.search(r'<title[^>]*>(.*?)</title>', body, re.S | re.I)
+            if m:
+                extra = ' | 标题=' + clean_text(m.group(1))[:36]
+            body = re.sub(r'<[^>]+>', ' ', body)
+        txt = clean_text(body)[:220]
+        if txt:
+            extra += ' | 正文=' + txt
+        note(tag, r, extra)
+        return r
+
+    def post_walk(url, data, tag):
+        try:
+            r = s.post(url, data=data, timeout=20, allow_redirects=False, headers=hdrs_for(url))
+            note(tag, r)
+            return r
+        except Exception as e:
+            chain.append(f'{tag} ERR {str(e)[:70]}')
+            return None
+
+    def find_code(*texts):
+        for t in texts:
+            s2 = str(t or '')
+            for pat in (r'[?&]code=([0-9A-Za-z._-]{8,})',
+                        r'"code"\s*:\s*"([0-9A-Za-z._-]{8,})"',
+                        r"'code'\s*:\s*'([0-9A-Za-z._-]{8,})'"):
+                m = re.search(pat, s2)
+                if m:
+                    return m.group(1)
+        return ''
+
+    def dump_chain():
+        for item in chain:
+            log('account: 跳转 ' + item)
+
+    # 1) check_sig: 走到这一步 jar 里就有 p_skey/superkey/supertoken 了
+    r1 = walk(jump, 'check_sig')
+    code = find_code(getattr(r1, 'url', ''), jump, (getattr(r1, 'text', '') if r1 is not None else ''))
+    # 2) QQ互联授权: 用这些凭证换一次性 code, 音乐域才发票据
+    if not code:
+        auth = 'https://graph.qq.com/oauth2.0/authorize'
+        for redir in (QQ_OAUTH_REDIR,):
+            q = {'response_type': 'code', 'client_id': '100497308', 'redirect_uri': redir,
+                 'scope': QQ_OAUTH_SCOPE, 'display': 'pc', 'state': 'state'}
+            r2 = walk(auth, 'authorize<' + redir.split('/')[2] + '>', params=q)   # 跟完 302(上一版漏了这件要命的事)
+            loc = (r2.headers.get('Location') if r2 is not None else '') or ''
+            code = find_code(loc, (getattr(r2, 'url', '') if r2 is not None else ''),
+                             (getattr(r2, 'text', '') if r2 is not None else ''),
+                             ' '.join(h.headers.get('Location') or '' for h in getattr(r2, 'history', [])))
+            # 落到 fast_authorize(已用 QQ 互联登录、待确认授权): 200 且空 body, 要 POST 一次才放行
+            if not code and r2 is not None and 'fast_authorize' in (r2.url or ''):
+                for payload in ({'authorize': '1'}, {'confirm': '1'}, {'authorize': '1', 'confirm': '1'}):
+                    r3 = post_walk(r2.url, payload, 'fast_authorize<提交%s>' % ','.join(payload))
+                    loc3 = (r3.headers.get('Location') if r3 is not None else '') or ''
+                    code = find_code(loc3, (getattr(r3, 'text', '') if r3 is not None else ''))
+                    if code:
+                        walk(loc3, '授权回跳')
+                        break
+            elif not code and r2 is not None and r2.status_code == 200 and 'which=error' in (r2.url or ''):
+                r3 = post_walk(auth, dict(q, authorize='1'), 'authorize<提交同意>')
+                loc3 = (r3.headers.get('Location') if r3 is not None else '') or ''
+                code = find_code(loc3)
+                if code:
+                    walk(loc3, '授权回跳')
+            if code:
+                chain.append('取到授权码 code=%s…(回调=%s)' % (code[:10], redir.split('/')[2]))
+                if not key_ok():
+                    walk(redir + ('&' if '?' in redir else '?') + 'code=%s&state=%s' % (code, q['state']),
+                         'redirect_uri?code')
+                break
+    if not key_ok():
+        walk('https://graph.qq.com/oauth2.0/login_jump' + ('?code=%s' % code if code else ''), 'login_jump')
+    # 3) 把 code 上报 QQ音乐换 musicid/musickey —— 票据在这一步才真正到手(主节点+两个备用节点)
+    if code and not key_ok():
+        s.cookies.set('login_type', '1', domain='.qq.com')     # 上报时 cookie 里要有 login_type(1=QQ)
+        for node in ('u.y.qq.com', 'szu.y.qq.com', 'shu.y.qq.com'):
+            body = {'comm': {'cv': '4747474', 'v': '4747474', 'ct': '11', 'tmeAppID': 'qqmusic',
+                             'format': 'json', 'inCharset': 'utf-8', 'outCharset': 'utf-8',
+                             'uid': '0', 'tmeLoginType': '2'},
+                    'QQConnectLogin.LoginServer': {'module': 'QQConnectLogin.LoginServer',
+                                                   'method': 'QQLogin', 'param': {'code': code}}}
+            try:
+                rq = s.post('https://%s/cgi-bin/musicu.fcg' % node, json=body, timeout=20,
+                            headers={'Referer': 'https://y.qq.com/', 'Origin': 'https://y.qq.com',
+                                     'Cookie': all_cookie_header()})
+                raw = (rq.text or '')[:400]
+                blk = (rq.json() or {}).get('QQConnectLogin.LoginServer') or {}
+            except Exception as e:
+                chain.append('QQLogin@%s ERR %s' % (node, str(e)[:70]))
+                continue
+            data = blk.get('data') if isinstance(blk.get('data'), dict) else blk
+            mid = data.get('musicid') or data.get('str_musicid') or data.get('musicId') or ''
+            mkey = data.get('musickey') or data.get('musicKey') or data.get('qm_keyst') or ''
+            chain.append('QQLogin@%s http=%s code=%s musicid=%s musickey=%s | %s' % (
+                node, rq.status_code, blk.get('code'), mid or '-', bool(mkey), raw.replace('\n', ' ')))
+            if mkey or (blk.get('code') == 0 and mid):
+                if mkey:
+                    s.cookies.set('qm_keyst', mkey, domain='.qq.com')
+                    s.cookies.set('qqmusic_key', mkey, domain='.qq.com')
+                if mid:
+                    s.cookies.set('uin', str(mid), domain='.qq.com')
+                    s.cookies.set('qqmusic_uin', str(mid), domain='.qq.com')
+                if data.get('refresh_key'):
+                    s.cookies.set('refresh_key', str(data['refresh_key']), domain='.qq.com')
+                break
+    # 4) 音乐域落地页
+    for hop in ('https://y.qq.com/', 'https://y.qq.com/n/ryqq/profile', 'https://y.qq.com/portal/profile.html'):
+        if key_ok():
             break
-    ck = {c.name: c.value for c in ent['s'].cookies}
+        walk(hop, 'y.qq')
+    ck = {c.name: c.value for c in s.cookies}
     names = sorted(ck.keys())
+    dump_chain()
     log(f'account: QQ 扫码回调后拿到 {len(ck)} 个 cookie: {", ".join(names)}')
+    log('account: cookie 域 ' + ', '.join('%s@%s' % (c.name, c.domain) for c in s.cookies)[:900])
     log('account: 票据检查 qm_keyst=%s qqmusic_key=%s musickey=%s uin=%s' % (
         bool(ck.get('qm_keyst')), bool(ck.get('qqmusic_key')), bool(ck.get('musickey')), qq_uin(ck) or '-'))
     if not (ck.get('qm_keyst') or ck.get('qqmusic_key') or ck.get('musickey')):
@@ -2769,7 +2954,8 @@ def qq_qr_check(qid):
         return {'state': 'expired', 'msg': '二维码已过期，点一下刷新'}
     p = {'u1': 'https://graph.qq.com/oauth2.0/login_jump', 'ptqrtoken': str(qq_qrsig_token(ent['qrsig'])),
          'ptredirect': '0', 'h': '1', 't': '1', 'g': '1', 'from_ui': '1', 'ptlang': '2052',
-         'action': f'0-0-{int(time.time() * 1000)}', 'js_ver': '20102616', 'js_type': '1', 'login_sig': '',
+         'action': f'0-0-{int(time.time() * 1000)}', 'js_ver': '20102616', 'js_type': '1',
+         'login_sig': ent.get('login_sig') or '',
          'pt_uistyle': '40', 'aid': QQ_PT_APPID, 'daid': '383', 'pt_3rd_aid': QQ_PT_AID, 'has_onekey': '1'}
     try:
         r = ent['s'].get('https://ssl.ptlogin2.qq.com/ptqrlogin', params=p, timeout=15)
@@ -2793,12 +2979,7 @@ def qq_qr_check(qid):
         log(f'account: 扫码返回码 {code} {clean_text(msg)}')
         return {'state': 'failed', 'msg': ent['msg']}
     log(f'account: 手机上已确认, 回调地址 {jump[:140]}')
-    if jump:
-        try:
-            ent['s'].get(jump, timeout=15, allow_redirects=True)
-        except Exception:
-            pass
-    acc, err = qq_finish_login(ent)
+    acc, err = qq_finish_login(ent, jump)
     if not acc:
         ent['state'] = 'failed'
         ent['msg'] = err
@@ -2845,6 +3026,10 @@ def qq_fcgi(url, params, ck=None, timeout=15):
          'platform': 'yqq.json', 'needNewCode': '0'}
     p.update(params)
     r = s.get(url, params=p, timeout=timeout)
+    try:
+        r.encoding = 'utf-8'      # 这些 fcgi 常不带 charset, requests 会按 latin-1 解出一堆乱码
+    except Exception:
+        pass
     d = r.json() or {}
     if d.get('code') not in (0, None):
         log(f'account: fcgi {url.split("/")[-1]} code={d.get("code")}')
@@ -2923,22 +3108,26 @@ def qq_playlists():
     for it in ((d or {}).get('disslist') or []):
         if not isinstance(it, dict):
             continue
-        nm = clean_text(it.get('dissname')) or ''
-        if not nm or '背景音乐' in nm:
+        nm = clean_text(it.get('diss_name') or it.get('dissname')) or ''
+        tid = str(it.get('tid') or '')
+        dirid = str(it.get('dirid') or '')
+        # tid=0 的是系统目录(QZone背景音乐/本地上传), dirid 201 是我喜欢(单独列); 其余才是真歌单
+        if not nm or not tid or tid == '0' or dirid in ('201', '205', '206'):
             continue
-        created.append({'id': str(it.get('dissid') or ''), 'name': nm,
-                        'cover': clean_text(it.get('logo')) or clean_text(it.get('diss_cover')),
-                        'trackCount': int(it.get('songnum') or 0)})
+        created.append({'id': tid, 'name': nm,
+                        'cover': clean_text(it.get('diss_cover')) or clean_text(it.get('logo')),
+                        'trackCount': int(it.get('song_cnt') or it.get('songnum') or 0)})
     d2 = qq_fcgi('https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg',
                  {'ct': '20', 'cid': '205360956', 'userid': uin, 'reqtype': '3', 'sin': '0', 'size': '200'}, ck=ck)
     for it in ((d2 or {}).get('cdlist') or []):
         if not isinstance(it, dict):
             continue
-        nm = clean_text(it.get('dissname')) or ''
+        nm = clean_text(it.get('diss_name') or it.get('dissname')) or ''
         if not nm:
             continue
-        fav.append({'id': str(it.get('dissid') or ''), 'name': nm,
-                    'cover': clean_text(it.get('logo')) or clean_text(it.get('cover')),
+        fav.append({'id': str(it.get('tid') or it.get('dissid') or ''), 'name': nm,
+                    'cover': (clean_text(it.get('diss_cover')) or clean_text(it.get('logo'))
+                              or clean_text(it.get('cover'))),
                     'trackCount': int(it.get('songnum') or it.get('song_cnt') or 0),
                     'creator': clean_text((it.get('creator') or {}).get('nick') if isinstance(it.get('creator'), dict) else it.get('nickname'))})
     liked = qq_diss_tracks(0, 201, 0, 1)
@@ -2977,10 +3166,32 @@ def qq_daily():
 
 
 def qq_fm(num=20):
-    d = qq_musicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track',
-                  {'id': 99, 'num': max(1, min(50, int(num or 20))), 'from': 0, 'scene': 0, 'song_ids': []})
-    tracks = qq_tracks((d or {}).get('tracks') or (d or {}).get('v_song') or []) if isinstance(d, dict) else []
-    return {'tracks': tracks}
+    '''私人FM: QQ 电台接口一次只吐 5 首左右, 循环攒够 num 首(去重)'''
+    want = max(1, min(50, int(num or 20)))
+    out, seen = [], set()
+
+    def grab():
+        d = qq_musicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track',
+                      {'id': 99, 'num': 5, 'from': 0, 'scene': 0, 'song_ids': []})
+        return qq_tracks((d or {}).get('tracks') or (d or {}).get('v_song') or []) if isinstance(d, dict) else []
+
+    for _ in range(6):
+        got = grab()
+        if not got:
+            break
+        fresh = 0
+        for t in got:
+            key = t.get('id') or '%s|%s' % (t.get('name'), t.get('singer'))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(t)
+            fresh += 1
+        if fresh == 0:            # 一轮全是重复的, 说明电台暂时给不出新的了
+            break
+        if len(out) >= want:
+            break
+    return {'tracks': out[:want]}
 
 
 def acct_status():
@@ -2996,6 +3207,36 @@ def acct_status():
     return {'ok': True, 'platforms': {'qq': {
         'loggedIn': logged, 'nickname': qq.get('nickname') or '', 'avatar': qq.get('avatar') or '',
         'uinMasked': qq_mask(qq.get('uin')), 'vipType': qq.get('vipType') or 0, 'savedAt': qq.get('savedAt') or 0}}}
+
+
+def acct_login_cookie(raw):
+    '''用浏览器里粘来的 Cookie 登录(扫码链路偶尔不下发票据时的兜底)'''
+    raw = str(raw or '').strip()
+    if not raw:
+        return {'ok': False, 'error': '先把 Cookie 粘进来'}
+    ck = {}
+    for part in re.split(r'[;\n\r]+', raw):
+        if '=' in part:
+            k, v = part.split('=', 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                ck[k] = v
+    uin = qq_uin(ck)
+    if not uin or not (ck.get('qm_keyst') or ck.get('qqmusic_key') or ck.get('musickey') or ck.get('p_skey')):
+        return {'ok': False, 'error': '没在 Cookie 里找到 uin 或 qm_keyst/qqmusic_key'}
+    ck['uin'] = uin
+    prof = qq_profile(ck)
+    if not prof:
+        return {'ok': False, 'error': 'Cookie 能解析，但 QQ 音乐那边没认（过期了或没复制全）'}
+    acct = acct_load()
+    acct['qq'] = {'cookies': ck, 'uin': prof.get('uin') or uin, 'nickname': prof.get('nickname'),
+                  'avatar': prof.get('avatar'), 'vipType': prof.get('vipType'), 'savedAt': int(time.time())}
+    acct_save(acct)
+    log(f"account: QQ 用 Cookie 登录成功 {prof.get('nickname')} ({acct['qq']['uin']})")
+    return {'ok': True, 'platform': {
+        'loggedIn': True, 'nickname': prof.get('nickname') or '', 'avatar': prof.get('avatar') or '',
+        'uinMasked': qq_mask(acct['qq']['uin']), 'vipType': prof.get('vipType') or 0,
+        'savedAt': acct['qq']['savedAt']}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3524,6 +3765,9 @@ class Handler(BaseHTTPRequestHandler):
                 got = qq_fm(body.get('num') or 20)
                 log(f"account: 私人FM 续{len(got.get('tracks') or [])} 首")
                 return self._json({'ok': True, **got})
+            if route == '/api/account/qq/cookie':
+                res = acct_login_cookie(body.get('cookie'))
+                return self._json(res, 200 if res.get('ok') else 400)
             if route == '/api/reopen':
                 kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'))
                 if kind == 'local':

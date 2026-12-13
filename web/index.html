@@ -245,6 +245,19 @@
             <div class="ml-count" id="mineQrLeft">—</div>
           </div>
         </div>
+
+        <!-- 兜底：扫码拿不到 cookie 时，直接粘 y.qq.com 的整段 Cookie -->
+        <div class="ml-cookie" id="mineCookie">
+          <button class="ml-fold" id="mineCookieFold" type="button" aria-expanded="false" aria-controls="mineCookieBody">扫码登录不成功？用 Cookie 登录<span class="ml-caret" aria-hidden="true">▾</span></button>
+          <div class="ml-cookie-body" id="mineCookieBody">
+            <textarea id="mineCookieText" rows="3" aria-label="QQ 音乐 Cookie" spellcheck="false" autocomplete="off" placeholder="把 y.qq.com 的完整 Cookie 粘进来，必须含 uin 和 qm_keyst（或 qqmusic_key）"></textarea>
+            <div class="ml-cookie-row">
+              <button class="primary" id="mineCookieBtn" type="button">用 Cookie 登录</button>
+              <span class="muted">获取方法：浏览器打开 y.qq.com 并登录 → F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段</span>
+            </div>
+            <div class="ml-err hidden" id="mineCookieErr"></div>
+          </div>
+        </div>
       </div>
 
       <!-- 已登录 -->
