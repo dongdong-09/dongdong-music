@@ -220,16 +220,18 @@
       <button class="ghost wide hidden" id="plMore">加载更多</button>
     </section>
 
-    <!-- 我的（QQ 音乐账号：扫码登录 / 歌单 / 我喜欢 / 每日推荐 / 私人FM） -->
+    <!-- 我的（多平台账号：QQ 音乐 / 网易云 / 酷狗 / 酷我；扫码登录 / 歌单 / 我喜欢 / 每日推荐 / 私人FM） -->
     <section class="view hidden" id="view-mine">
+      <!-- 平台切换：顺序 qq → netease → kugou → kuwo，小圆点=是否已登录（亮=已登录） -->
+      <div class="mine-tabs glass" id="mineTabs" role="tablist" aria-label="音乐平台"></div>
       <div id="mineLoading" class="empty">正在读取账号状态…</div>
 
       <!-- 从未登录（初始态） / 登录已失效 -->
       <div class="mine-login glass hidden" id="mineLogin">
         <div class="ml-head">
-          <div class="ml-mark">QQ</div>
+          <div class="ml-mark" id="mineMark">QQ</div>
           <div class="ml-txt">
-            <b>QQ 音乐</b>
+            <b id="mineLoginLabel">QQ 音乐</b>
             <span class="muted" id="mineLoginHint">用手机 QQ 扫码登录，登录后这里会显示你的歌单、我喜欢、每日推荐和私人FM</span>
           </div>
         </div>
@@ -246,14 +248,14 @@
           </div>
         </div>
 
-        <!-- 兜底：扫码拿不到 cookie 时，直接粘 y.qq.com 的整段 Cookie -->
+        <!-- 兜底：扫码拿不到 cookie 时，直接粘这个平台的整段 Cookie（不支持扫码的平台这就是唯一入口） -->
         <div class="ml-cookie" id="mineCookie">
           <button class="ml-fold" id="mineCookieFold" type="button" aria-expanded="false" aria-controls="mineCookieBody">扫码登录不成功？用 Cookie 登录<span class="ml-caret" aria-hidden="true">▾</span></button>
           <div class="ml-cookie-body" id="mineCookieBody">
             <textarea id="mineCookieText" rows="3" aria-label="QQ 音乐 Cookie" spellcheck="false" autocomplete="off" placeholder="把 y.qq.com 的完整 Cookie 粘进来，必须含 uin 和 qm_keyst（或 qqmusic_key）"></textarea>
             <div class="ml-cookie-row">
               <button class="primary" id="mineCookieBtn" type="button">用 Cookie 登录</button>
-              <span class="muted">获取方法：浏览器打开 y.qq.com 并登录 → F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段</span>
+              <span class="muted" id="mineCookieHow">获取方法：浏览器打开 y.qq.com 并登录 → F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段</span>
             </div>
             <div class="ml-err hidden" id="mineCookieErr"></div>
           </div>
@@ -297,7 +299,7 @@
           <button class="ghost wide hidden" id="mineTracksMore">加载更多</button>
         </div>
 
-        <div class="mine-sec">
+        <div class="mine-sec" id="mineDailySec">
           <div class="block-title">每日推荐<span class="muted" id="mineDailyN">—</span></div>
           <div class="row mine-open">
             <span class="muted grow" id="mineDailyInfo">每天更新一批，点「展开曲目」看今天这份。</span>
@@ -307,7 +309,7 @@
           <div class="list mine-tracks hidden" id="mineDailyList"></div>
         </div>
 
-        <div class="mine-sec">
+        <div class="mine-sec" id="mineFmSec">
           <div class="mine-fm glass" id="mineFmBox">
             <div class="fm-txt">
               <b>私人FM</b>

@@ -2697,11 +2697,18 @@ def qq_session(ck=None):
 
 
 def qq_qrsig_token(qrsig):
-    '''ptqrtoken = hash33(qrsig), 官方那段 js 的等价物'''
+    '''ptqrtoken = hash33(qrsig, 0), 官方那段 js 的等价物'''
     e = 0
     for c in qrsig:
         e += (e << 5) + ord(c)
     return 2147483647 & e
+
+
+def qq_hash33(s, h=5381):
+    '''官方 getACSRFToken 的等价物: 种子 5381 —— 授权那步的 g_tk 必须用它算, 算错就换不到 code'''
+    for c in (s or ''):
+        h += (h << 5) + ord(c)
+    return 2147483647 & h
 
 
 def qq_qr_new():
@@ -2736,8 +2743,9 @@ def qq_qr_new():
                       'pt_uistyle': '40'}, timeout=15)
     except Exception as e:
         log(f'account: xlogin 失败 {e}')
+    # s=3 只给 111px, 界面拉到 156~192px 显示时模块被插值糊掉、手机扫不出来 → 要 s=8(296px)
     r = s.get('https://ssl.ptlogin2.qq.com/ptqrshow',
-              params={'appid': QQ_PT_APPID, 'e': '2', 'l': 'M', 's': '3', 'd': '72', 'v': '4',
+              params={'appid': QQ_PT_APPID, 'e': '2', 'l': 'M', 's': '8', 'd': '72', 'v': '4',
                       't': str(int(time.time() * 1000)), 'daid': '383', 'pt_3rd_aid': QQ_PT_AID,
                       'u1': 'https://graph.qq.com/oauth2.0/login_jump'}, timeout=15)
     r.raise_for_status()
@@ -2845,75 +2853,160 @@ def qq_finish_login(ent, jump=''):
         for item in chain:
             log('account: 跳转 ' + item)
 
-    # 1) check_sig: 走到这一步 jar 里就有 p_skey/superkey/supertoken 了
-    r1 = walk(jump, 'check_sig')
-    code = find_code(getattr(r1, 'url', ''), jump, (getattr(r1, 'text', '') if r1 is not None else ''))
-    # 2) QQ互联授权: 用这些凭证换一次性 code, 音乐域才发票据
+    # 1) check_sig: 这一跳必须【不跟随】—— p_skey 就在它的响应 Set-Cookie 里, 跟走了就没了
+    mm = re.search(r'[?&]ptsigx=([^&]+)', jump or '')
+    sigx = mm.group(1) if mm else ''
+    mm = re.search(r'[?&]uin=([^&]+)', jump or '')
+    pt_uin = mm.group(1) if mm else ''
+    r1 = None
+    try:
+        r1 = s.get('https://ssl.ptlogin2.graph.qq.com/check_sig',
+                   params={'uin': pt_uin, 'pttype': '1', 'service': 'ptqrlogin', 'nodirect': '0',
+                           'ptsigx': sigx, 's_url': 'https://graph.qq.com/oauth2.0/login_jump',
+                           'ptlang': '2052', 'ptredirect': '100', 'aid': QQ_PT_APPID, 'daid': '383',
+                           'j_later': '0', 'low_login_hour': '0', 'regmaster': '0',
+                           'pt_login_type': '3', 'pt_aid': '0', 'pt_aaid': '16', 'pt_light': '0',
+                           'pt_3rd_aid': QQ_PT_AID},
+                   timeout=20, allow_redirects=False, headers={'Referer': 'https://xui.ptlogin2.qq.com/'})
+        got_pskey = bool(r1.cookies.get('p_skey'))
+        chain.append('check_sig(不跟随) http=%s p_skey=%s uin=%s' % (r1.status_code, got_pskey, pt_uin or '-'))
+        note('check_sig', r1)
+    except Exception as e:
+        chain.append('check_sig ERR %s' % str(e)[:70])
+    p_skey = (r1.cookies.get('p_skey') if r1 is not None else '') or s.cookies.get('p_skey') or ''
+    if not p_skey:
+        # 没拿到 p_skey 就把旧走法(跟随跳转)补一遍, 它会把 p_skey 种进 jar
+        try:
+            r1c = walk(jump, 'check_sig(补跳拿 p_skey)')
+            p_skey = s.cookies.get('p_skey') or (r1c.cookies.get('p_skey') if r1c is not None else '') or ''
+            chain.append('补跳后 p_skey=%s' % bool(p_skey))
+        except Exception as e:
+            chain.append('补跳 ERR %s' % str(e)[:60])
+    ck_sig = '; '.join('%s=%s' % (k, v) for k, v in (r1.cookies.items() if r1 is not None else []))
+
+    def merged_ck():
+        '''授权那步最稳的 cookie: 整个 jar + check_sig 那一跳的(含 p_skey), 后者优先'''
+        pairs = {}
+        for c in s.cookies:
+            pairs[c.name] = c.value
+        if r1 is not None:
+            for k, v in r1.cookies.items():
+                pairs[k] = v
+        if p_skey:
+            pairs['p_skey'] = p_skey
+        return '; '.join('%s=%s' % (k, v) for k, v in pairs.items())
+
+    code = find_code(jump, (r1.text if r1 is not None else ''))
+    # 2) QQ互联授权: POST 表单换一次性 code。from_ptlogin/src/update_auth/openapi/g_tk/auth_time/ui
+    #    这一串一个都不能少 —— 少了 QQ 就回"确认授权"页(fast_authorize), 拿不到 code。
+    #    上一版就是死在这里: 只有 GET + 三个硬猜的 POST, 所以 QQLogin 一次都没执行过。
+    if not code:
+        import uuid as _uuid
+        form = {'response_type': 'code', 'client_id': QQ_PT_AID, 'redirect_uri': QQ_OAUTH_REDIR,
+                'scope': QQ_OAUTH_SCOPE, 'state': 'state', 'switch': '', 'from_ptlogin': '1',
+                'src': '1', 'update_auth': '1', 'openapi': '1010_1030',
+                'g_tk': str(qq_hash33(p_skey)), 'auth_time': str(int(time.time() * 1000)),
+                'ui': str(_uuid.uuid4())}
+        try:
+            r2 = s.post('https://graph.qq.com/oauth2.0/authorize', data=form, timeout=20,
+                        allow_redirects=False,
+                        headers={'Referer': 'https://graph.qq.com/oauth2.0/show?which=Login&display=pc',
+                                 'Cookie': merged_ck() or ck_sig or all_cookie_header()})
+            loc = r2.headers.get('Location') or ''
+            chain.append('authorize(POST) http=%s p_skey=%s location=%s' % (
+                r2.status_code, bool(p_skey), loc[:170]))
+            note('authorize(POST)', r2)
+            code = find_code(loc, r2.text or '')
+            if code:
+                chain.append('取到授权码 code=%s…(POST authorize)' % code[:10])
+                if not key_ok():
+                    walk(loc, '授权回跳')
+        except Exception as e:
+            chain.append('authorize(POST) ERR %s' % str(e)[:70])
+    # 2b) 保底: 上一版的 GET 走法(先跟 302, 落到 fast_authorize 再补 POST)
+    if not code:
+        r1b = walk(jump, 'check_sig(GET跟随)')
+        code = find_code(getattr(r1b, 'url', ''), jump, (getattr(r1b, 'text', '') if r1b is not None else ''))
     if not code:
         auth = 'https://graph.qq.com/oauth2.0/authorize'
         for redir in (QQ_OAUTH_REDIR,):
-            q = {'response_type': 'code', 'client_id': '100497308', 'redirect_uri': redir,
+            q = {'response_type': 'code', 'client_id': QQ_PT_AID, 'redirect_uri': redir,
                  'scope': QQ_OAUTH_SCOPE, 'display': 'pc', 'state': 'state'}
-            r2 = walk(auth, 'authorize<' + redir.split('/')[2] + '>', params=q)   # 跟完 302(上一版漏了这件要命的事)
+            r2 = walk(auth, 'authorize<' + redir.split('/')[2] + '>', params=q)
             loc = (r2.headers.get('Location') if r2 is not None else '') or ''
             code = find_code(loc, (getattr(r2, 'url', '') if r2 is not None else ''),
                              (getattr(r2, 'text', '') if r2 is not None else ''),
                              ' '.join(h.headers.get('Location') or '' for h in getattr(r2, 'history', [])))
-            # 落到 fast_authorize(已用 QQ 互联登录、待确认授权): 200 且空 body, 要 POST 一次才放行
             if not code and r2 is not None and 'fast_authorize' in (r2.url or ''):
-                for payload in ({'authorize': '1'}, {'confirm': '1'}, {'authorize': '1', 'confirm': '1'}):
+                for payload in ({'authorize': '1', 'from_ptlogin': '1', 'src': '1', 'update_auth': '1'},
+                                {'confirm': '1'}, {'authorize': '1', 'confirm': '1'}):
                     r3 = post_walk(r2.url, payload, 'fast_authorize<提交%s>' % ','.join(payload))
                     loc3 = (r3.headers.get('Location') if r3 is not None else '') or ''
                     code = find_code(loc3, (getattr(r3, 'text', '') if r3 is not None else ''))
                     if code:
                         walk(loc3, '授权回跳')
                         break
-            elif not code and r2 is not None and r2.status_code == 200 and 'which=error' in (r2.url or ''):
-                r3 = post_walk(auth, dict(q, authorize='1'), 'authorize<提交同意>')
-                loc3 = (r3.headers.get('Location') if r3 is not None else '') or ''
-                code = find_code(loc3)
-                if code:
-                    walk(loc3, '授权回跳')
             if code:
-                chain.append('取到授权码 code=%s…(回调=%s)' % (code[:10], redir.split('/')[2]))
-                if not key_ok():
-                    walk(redir + ('&' if '?' in redir else '?') + 'code=%s&state=%s' % (code, q['state']),
-                         'redirect_uri?code')
+                chain.append('取到授权码 code=%s…(GET 保底)' % code[:10])
                 break
     if not key_ok():
         walk('https://graph.qq.com/oauth2.0/login_jump' + ('?code=%s' % code if code else ''), 'login_jump')
-    # 3) 把 code 上报 QQ音乐换 musicid/musickey —— 票据在这一步才真正到手(主节点+两个备用节点)
+    # 3) 把 code 上报 QQ音乐换 musicid/musickey —— 票据在这一步才真正到手。
+    #    官方 web 的姿势是 cookie 只带 login_type、comm 里 g_tk 固定 5381; 第三方库则连 p_skey 一起发。
+    #    两种 cookie + 三种信封都试一遍, 一次扫码尽量把票拿到手(拿不到就只能再扫一次, 代价太大)。
     if code and not key_ok():
-        s.cookies.set('login_type', '1', domain='.qq.com')     # 上报时 cookie 里要有 login_type(1=QQ)
-        for node in ('u.y.qq.com', 'szu.y.qq.com', 'shu.y.qq.com'):
-            body = {'comm': {'cv': '4747474', 'v': '4747474', 'ct': '11', 'tmeAppID': 'qqmusic',
-                             'format': 'json', 'inCharset': 'utf-8', 'outCharset': 'utf-8',
-                             'uid': '0', 'tmeLoginType': '2'},
-                    'QQConnectLogin.LoginServer': {'module': 'QQConnectLogin.LoginServer',
-                                                   'method': 'QQLogin', 'param': {'code': code}}}
-            try:
-                rq = s.post('https://%s/cgi-bin/musicu.fcg' % node, json=body, timeout=20,
-                            headers={'Referer': 'https://y.qq.com/', 'Origin': 'https://y.qq.com',
-                                     'Cookie': all_cookie_header()})
-                raw = (rq.text or '')[:400]
-                blk = (rq.json() or {}).get('QQConnectLogin.LoginServer') or {}
-            except Exception as e:
-                chain.append('QQLogin@%s ERR %s' % (node, str(e)[:70]))
-                continue
-            data = blk.get('data') if isinstance(blk.get('data'), dict) else blk
-            mid = data.get('musicid') or data.get('str_musicid') or data.get('musicId') or ''
-            mkey = data.get('musickey') or data.get('musicKey') or data.get('qm_keyst') or ''
-            chain.append('QQLogin@%s http=%s code=%s musicid=%s musickey=%s | %s' % (
-                node, rq.status_code, blk.get('code'), mid or '-', bool(mkey), raw.replace('\n', ' ')))
-            if mkey or (blk.get('code') == 0 and mid):
-                if mkey:
-                    s.cookies.set('qm_keyst', mkey, domain='.qq.com')
-                    s.cookies.set('qqmusic_key', mkey, domain='.qq.com')
-                if mid:
-                    s.cookies.set('uin', str(mid), domain='.qq.com')
-                    s.cookies.set('qqmusic_uin', str(mid), domain='.qq.com')
-                if data.get('refresh_key'):
-                    s.cookies.set('refresh_key', str(data['refresh_key']), domain='.qq.com')
+        clean_ck = 'login_type=1'
+        full_ck = all_cookie_header()
+        inner = {'module': 'QQConnectLogin.LoginServer', 'method': 'QQLogin', 'param': {'code': code}}
+        tries = [('req/干净cookie', {'g_tk': 5381, 'platform': 'yqq', 'ct': 24, 'cv': 0,
+                                     'tmeAppID': 'qqmusic', 'tmeLoginType': 2}, 'req', clean_ck),
+                 ('req0/干净cookie', {'g_tk': 5381, 'platform': 'yqq', 'ct': 24, 'cv': 0,
+                                      'tmeAppID': 'qqmusic', 'tmeLoginType': 2}, 'req_0', clean_ck),
+                 ('模块名/干净cookie', {'g_tk': 5381, 'platform': 'yqq', 'ct': 24, 'cv': 0,
+                                        'tmeAppID': 'qqmusic', 'tmeLoginType': 2},
+                  'QQConnectLogin.LoginServer', clean_ck),
+                 ('req/全cookie', {'cv': '4747474', 'v': '4747474', 'ct': '11', 'tmeAppID': 'qqmusic',
+                                   'format': 'json', 'inCharset': 'utf-8', 'outCharset': 'utf-8',
+                                   'uid': '0', 'tmeLoginType': '2', 'g_tk': qq_hash33(p_skey)}, 'req', full_ck),
+                 ('模块名/全cookie', {'cv': '4747474', 'v': '4747474', 'ct': '11', 'tmeAppID': 'qqmusic',
+                                      'format': 'json', 'inCharset': 'utf-8', 'outCharset': 'utf-8',
+                                      'uid': '0', 'tmeLoginType': '2', 'g_tk': qq_hash33(p_skey)},
+                  'QQConnectLogin.LoginServer', full_ck)]
+        for tag, comm, key_name, ckh in tries:
+            for node in ('u.y.qq.com', 'szu.y.qq.com', 'shu.y.qq.com'):
+                body = {'comm': dict(comm), key_name: dict(inner)}
+                try:
+                    rq = s.post('https://%s/cgi-bin/musicu.fcg' % node, json=body, timeout=20,
+                                headers={'Referer': 'https://y.qq.com/', 'Origin': 'https://y.qq.com',
+                                         'Cookie': ckh})
+                    raw = (rq.text or '')[:300]
+                    js = rq.json() or {}
+                    blk = js.get('QQConnectLogin.LoginServer') or js.get('req') or js.get('req_0') or {}
+                except Exception as e:
+                    chain.append('QQLogin@%s<%s> ERR %s' % (node, tag, str(e)[:60]))
+                    continue
+                for c in rq.cookies:
+                    try:
+                        s.cookies.set(c.name, c.value, domain='.qq.com')
+                    except Exception:
+                        pass
+                data = blk.get('data') if isinstance(blk.get('data'), dict) else blk
+                mid = data.get('musicid') or data.get('str_musicid') or data.get('musicId') or ''
+                mkey = data.get('musickey') or data.get('musicKey') or data.get('qm_keyst') or ''
+                chain.append('QQLogin@%s<%s> http=%s code=%s musicid=%s musickey=%s | %s' % (
+                    node, tag, rq.status_code, blk.get('code'), mid or '-', bool(mkey), raw.replace('\n', ' ')))
+                if mkey or (blk.get('code') == 0 and mid):
+                    if mkey:
+                        s.cookies.set('qm_keyst', mkey, domain='.qq.com')
+                        s.cookies.set('qqmusic_key', mkey, domain='.qq.com')
+                        s.cookies.set('musickey', mkey, domain='.qq.com')
+                    if mid:
+                        s.cookies.set('uin', str(mid), domain='.qq.com')
+                        s.cookies.set('qqmusic_uin', str(mid), domain='.qq.com')
+                    if data.get('refresh_key'):
+                        s.cookies.set('refresh_key', str(data['refresh_key']), domain='.qq.com')
+                    break
+            if key_ok():
                 break
     # 4) 音乐域落地页
     for hop in ('https://y.qq.com/', 'https://y.qq.com/n/ryqq/profile', 'https://y.qq.com/portal/profile.html'):
@@ -3137,48 +3230,65 @@ def qq_playlists():
 
 
 def qq_daily():
-    '''每日推荐: 首页推荐 feed 里挑动态歌单(subtype 510)'''
-    d = qq_musicu('music.recommend.RecommendFeed', 'get_recommend_feed',
-                  {'direction': 0, 'page': 1, 's_num': 0, 'v_cache': []})
-    dissid = 0
-    if isinstance(d, dict):
-        for card in (d.get('recomPlaylist', {}).get('data', {}).get('v_hot') or []):
-            if isinstance(card, dict) and card.get('content_id'):
-                dissid = str(card.get('content_id'))
-                break
-        if not dissid:
-            for shelf in (d.get('shelves') or d.get('vecShelf') or []):
-                if not isinstance(shelf, dict):
-                    continue
-                if str(shelf.get('subType') or shelf.get('subtype') or '') == '510':
-                    dissid = str(shelf.get('id') or shelf.get('content_id') or '')
+    '''每日推荐: 首页推荐 feed 里挑动态歌单(subtype 510);
+    上游被连打时会整轮吐空 —— 空就短歇一下重来, 免得界面闪成 0 首'''
+    def once():
+        d = qq_musicu('music.recommend.RecommendFeed', 'get_recommend_feed',
+                      {'direction': 0, 'page': 1, 's_num': 0, 'v_cache': []})
+        dissid, nm = 0, ''
+        if isinstance(d, dict):
+            for card in (d.get('recomPlaylist', {}).get('data', {}).get('v_hot') or []):
+                if isinstance(card, dict) and card.get('content_id'):
+                    dissid = str(card.get('content_id'))
                     break
-    tracks, name = [], ''
-    if dissid:
-        got = qq_diss_tracks(dissid, 0, 0, 60)
-        tracks, name = got.get('tracks') or [], got.get('name') or ''
-    if not tracks:
+            if not dissid:
+                for shelf in (d.get('shelves') or d.get('vecShelf') or []):
+                    if not isinstance(shelf, dict):
+                        continue
+                    if str(shelf.get('subType') or shelf.get('subtype') or '') == '510':
+                        dissid = str(shelf.get('id') or shelf.get('content_id') or '')
+                        break
+        if dissid:
+            got = qq_diss_tracks(dissid, 0, 0, 60)
+            nm = got.get('name') or ''
+            tr = got.get('tracks') or []
+            if tr:
+                return tr, nm
         fm = qq_musicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track',
                        {'id': 99, 'num': 30, 'from': 0, 'scene': 0, 'song_ids': []}) or {}
-        tracks = qq_tracks(fm.get('tracks') or fm.get('v_song') or [])
-        name = name or '每日推荐'
+        return qq_tracks(fm.get('tracks') or fm.get('v_song') or []), nm
+
+    tracks, name = [], ''
+    for attempt in range(3):
+        tracks, name = once()
+        if tracks:
+            break
+        if attempt < 2:
+            time.sleep(0.35)
     return {'date': time.strftime('%Y-%m-%d'), 'name': name or '每日推荐', 'tracks': tracks[:30]}
 
 
 def qq_fm(num=20):
-    '''私人FM: QQ 电台接口一次只吐 5 首左右, 循环攒够 num 首(去重)'''
+    '''私人FM: QQ 电台接口一次只吐 5 首左右, 循环攒够 num 首(去重);
+    被连打时它偶尔整轮吐空 —— 空一次不算完(原来这里直接 break, 冷启动必闪 0 首)'''
     want = max(1, min(50, int(num or 20)))
     out, seen = [], set()
+    empty_streak = 0
 
     def grab():
         d = qq_musicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track',
                       {'id': 99, 'num': 5, 'from': 0, 'scene': 0, 'song_ids': []})
         return qq_tracks((d or {}).get('tracks') or (d or {}).get('v_song') or []) if isinstance(d, dict) else []
 
-    for _ in range(6):
+    for _ in range(12):
         got = grab()
         if not got:
-            break
+            empty_streak += 1
+            if empty_streak >= 3:      # 连着三轮都空, 那才是真给不出来
+                break
+            time.sleep(0.4)
+            continue
+        empty_streak = 0
         fresh = 0
         for t in got:
             key = t.get('id') or '%s|%s' % (t.get('name'), t.get('singer'))
@@ -3195,18 +3305,31 @@ def qq_fm(num=20):
 
 
 def acct_status():
-    '''登录态总览(目前只有 QQ; 以后加平台往 platforms 里加)'''
-    qq = acct_load().get('qq') or {}
-    logged = bool(qq.get('cookies'))
-    if logged:
-        prof = qq_profile(qq.get('cookies'))
-        if prof:
-            qq = {**qq, **{k: prof.get(k) for k in ('nickname', 'avatar', 'vipType')}}
-        else:
-            logged = False
-    return {'ok': True, 'platforms': {'qq': {
-        'loggedIn': logged, 'nickname': qq.get('nickname') or '', 'avatar': qq.get('avatar') or '',
-        'uinMasked': qq_mask(qq.get('uin')), 'vipType': qq.get('vipType') or 0, 'savedAt': qq.get('savedAt') or 0}}}
+    '''登录态总览: 每个平台一条; 前端按 supports 决定显示哪些区块'''
+    acct = acct_load()
+    out = {}
+    for p in ACCT_PLATFORMS:
+        key = p['key']
+        rec = acct.get(key) or {}
+        logged = bool(rec.get('cookies'))
+        if logged and key == 'qq':          # QQ 自带轻量 profile 校验, 顺手刷新昵称/头像
+            prof = qq_profile(rec.get('cookies'))
+            if prof:
+                rec = {**rec, **{f: prof.get(f) for f in ('nickname', 'avatar', 'vipType')}}
+            else:
+                logged = False
+        out[key] = {
+            'key': key, 'label': p['label'], 'mark': p['mark'],
+            'mode': p.get('mode') or 'account',
+            'supports': {'qr': p['qr'], 'daily': p['daily'], 'fm': p['fm']},
+            'cookieHint': p['cookieHint'],
+            'loggedIn': logged,
+            'nickname': rec.get('nickname') or '',
+            'avatar': rec.get('avatar') or '',
+            'uinMasked': acct_mask(key, rec),
+            'vipType': rec.get('vipType') or 0,
+            'savedAt': rec.get('savedAt') or 0}
+    return {'ok': True, 'platforms': out}
 
 
 def acct_login_cookie(raw):
@@ -3237,6 +3360,1029 @@ def acct_login_cookie(raw):
         'loggedIn': True, 'nickname': prof.get('nickname') or '', 'avatar': prof.get('avatar') or '',
         'uinMasked': qq_mask(acct['qq']['uin']), 'vipType': prof.get('vipType') or 0,
         'savedAt': acct['qq']['savedAt']}}
+
+
+# ---------------- 多平台账号: 网易云 / 酷狗 / 酷我 ----------------
+# 统一契约: POST /api/account/<平台>/<动作>, 动作 ∈ qr / qr_poll / logout / playlists / tracks / daily / fm / cookie
+# 每个平台把自己的实现塞进 ACCT_IMPL[平台], 函数签名统一 f(body) -> dict(直接回给前端的 JSON)
+ACCT_PLATFORMS = [
+    {'key': 'qq', 'label': 'QQ 音乐', 'mark': 'QQ', 'qr': True, 'daily': True, 'fm': True, 'mode': 'account',
+     'cookieHint': '把 y.qq.com 的完整 Cookie 粘进来，必须含 uin 和 qm_keyst（或 qqmusic_key）'},
+    {'key': 'netease', 'label': '网易云音乐', 'mark': '云', 'qr': True, 'daily': True, 'fm': True, 'mode': 'account',
+     'cookieHint': '把 music.163.com 的完整 Cookie 粘进来，必须含 MUSIC_U'},
+    {'key': 'kugou', 'label': '酷狗音乐', 'mark': '狗', 'qr': True, 'daily': False, 'fm': False, 'mode': 'account',
+     'cookieHint': '把 kugou.com 的完整 Cookie 粘进来（含 token 和 userid）'},
+    {'key': 'kuwo', 'label': '酷我音乐', 'mark': '我', 'qr': False, 'daily': False, 'fm': False, 'mode': 'collect',
+     'cookieHint': '酷我没有账号体系，这里放的是酷我官方推荐歌单，点开就能听'},
+]
+ACCT_BY_KEY = {p['key']: p for p in ACCT_PLATFORMS}
+ACCT_IMPL = {}                      # 平台 -> {动作: 函数}, 由下面各平台的实现段填充
+ACCT_ACTIONS = ('qr', 'qr_poll', 'logout', 'playlists', 'tracks', 'daily', 'fm', 'cookie', 'add', 'remove')
+
+
+def acct_mask(key, rec):
+    '''账号显示用的打码: QQ 走它自己的规则, 其它平台保留头尾'''
+    if key == 'qq':
+        return qq_mask((rec or {}).get('uin'))
+    uid = str((rec or {}).get('uid') or '')
+    if not uid:
+        return ''
+    if len(uid) <= 5:
+        return uid[0] + '*' * max(0, len(uid) - 1)
+    return uid[:3] + '*' * 4 + uid[-2:]
+
+
+def acct_rec(key):
+    return acct_load().get(key) or {}
+
+
+def acct_cookies_of(key):
+    return (acct_load().get(key) or {}).get('cookies') or None
+
+
+def acct_put(key, cookies, **info):
+    '''存登录态: cookies 必存, uid/nickname/avatar/vipType 有就存'''
+    acct = acct_load()
+    rec = {'cookies': cookies, 'savedAt': int(time.time())}
+    for f in ('uid', 'uin', 'nickname', 'avatar', 'vipType'):
+        v = info.get(f)
+        if v not in (None, ''):
+            rec[f] = v
+    acct[key] = rec
+    acct_save(acct)
+    return rec
+
+
+def acct_drop(key):
+    acct = acct_load()
+    acct.pop(key, None)
+    acct_save(acct)
+
+
+def acct_login_reply(key, prof):
+    '''登录成功后回给前端的那段(形状和 acct_status 里的平台对象一致)'''
+    p = ACCT_BY_KEY.get(key) or {}
+    return {'key': key, 'label': p.get('label') or key, 'mark': p.get('mark') or '',
+            'mode': p.get('mode') or 'account',
+            'supports': {'qr': p.get('qr', True), 'daily': p.get('daily', False), 'fm': p.get('fm', False)},
+            'cookieHint': p.get('cookieHint') or '',
+            'loggedIn': True, 'nickname': prof.get('nickname') or '', 'avatar': prof.get('avatar') or '',
+            'uinMasked': acct_mask(key, prof), 'vipType': prof.get('vipType') or 0,
+            'savedAt': int(time.time())}
+
+
+def acct_need_login(key):
+    p = ACCT_BY_KEY.get(key) or {}
+    return {'ok': False, 'loggedIn': False, 'error': f"还没登录{p.get('label') or key}"}
+
+
+def acct_track(name, singer, album='', sid=0, cover='', durationS=0, mid=''):
+    '''统一曲目形状, 和 QQ 那边保持一致, 前端才能复用'''
+    name = clean_text(name) or ''
+    if not name:
+        return None
+    return {'name': name, 'singer': clean_text(singer) or '', 'album': clean_text(album) or '',
+            'mid': str(mid or ''), 'songId': int(sid or 0), 'cover': cover or '',
+            'durationS': int(durationS or 0)}
+
+
+def acct_parse_cookie(raw):
+    '''把浏览器里粘来的整段 Cookie 拆成 dict'''
+    ck = {}
+    for part in re.split(r'[;\n\r]+', str(raw or '')):
+        if '=' in part:
+            k, v = part.split('=', 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                ck[k] = v
+    return ck
+
+
+def acct_dispatch(key, action, body):
+    '''返回 None = 这个平台整体没实现(交给上层 404); 其余情况都回一个 JSON dict'''
+    impl = ACCT_IMPL.get(key)
+    if not impl:
+        return None
+    fn = impl.get(action)
+    if not fn:
+        p = ACCT_BY_KEY.get(key) or {}
+        return {'ok': False, 'error': f"{p.get('label') or key} 还没有「{action}」这个接口"}
+    try:
+        return fn(body or {})
+    except Exception as e:
+        log(f'account: {key}/{action} 出错 {type(e).__name__}: {e}')
+        return {'ok': False, 'error': f'{e}'}
+
+
+# (平台, 动作, 参数) -> (时间, 上一次非空的返回): 上游被连打时会偶尔吐空, 拿它兜一下
+_ACCT_LASTGOOD = {}
+
+
+def acct_keep_good(key, act, resp, tag=''):
+    '''daily/fm 这类"每次都该有内容"的接口, 短时间内被连打时上游会偶尔返回空列表
+    (实测: 同一秒两个 QQ 每日推荐, 一个 5 首一个 0 首)。
+    只有"这次空 + 10 分钟内有非空结果"才拿旧的顶上, 所以用户真的没内容时不会被掩盖。'''
+    if not isinstance(resp, dict) or act not in ('daily', 'fm'):
+        return resp
+    k = (key, act, tag)
+    now = time.time()
+    if resp.get('tracks'):
+        _ACCT_LASTGOOD[k] = (now, resp)
+        return resp
+    old = _ACCT_LASTGOOD.get(k)
+    if old and now - old[0] < 600:
+        log(f'account: {key}/{act} 上游这次给空, 拿 {int(now - old[0])} 秒前的 '
+            f'{len(old[1].get("tracks") or [])} 首顶上')
+        return {**old[1], 'stale': True}
+    return resp
+
+
+# 二维码会话: qrId -> {t, state, msg, ttl, ...平台自己要存的东西}
+_ACCT_QR = {}
+_ACCT_QR_SEQ = [0]
+
+
+def acct_qr_new(key, ttl=240, **extra):
+    _ACCT_QR_SEQ[0] += 1
+    qid = f'{key}-{int(time.time())}-{_ACCT_QR_SEQ[0]}'
+    for old in [k for k, v in _ACCT_QR.items() if time.time() - v.get('t', 0) > 1800]:
+        _ACCT_QR.pop(old, None)
+    ent = {'t': time.time(), 'state': 'waiting', 'msg': '', 'ttl': ttl, 'key': key}
+    ent.update(extra)
+    _ACCT_QR[qid] = ent
+    return qid
+
+
+def acct_qr_get(qid):
+    return _ACCT_QR.get(str(qid or ''))
+
+
+def qr_png_big(raw, min_side=260):
+    '''平台自己返回的二维码图有时只有一百多像素(QQ 旧参数只有 111px), 放到界面上就被插值糊成一片、
+    手机扫不出来。小于 min_side 就用最近邻整数倍放大 —— 模块边缘保持锐利, 扫起来最稳。'''
+    if not raw:
+        return raw
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw))
+        w, h = im.size
+        side = min(w, h)
+        if side >= min_side:
+            return raw
+        k = max(2, -(-min_side // side))
+        buf = io.BytesIO()
+        im.convert('RGB').resize((w * k, h * k), Image.NEAREST).save(buf, format='PNG')
+        log(f'account: 二维码 {w}x{h} 偏小, 最近邻放大 {k}x → {w * k}x{h * k}')
+        return buf.getvalue()
+    except Exception as e:
+        log(f'account: 二维码放大失败 {e}')
+        return raw
+
+
+def acct_qr_png(text, box=8):
+    '''把二维码内容画成 PNG(网易云这类平台图要自己生成; qrcode 缺失时返回空)'''
+    import io as _io
+    try:
+        import qrcode
+    except Exception as e:
+        log(f'account: 没有 qrcode 库, 画不出二维码 {e}')
+        return b''
+    try:
+        q = qrcode.QRCode(version=None, box_size=box, border=2,
+                          error_correction=qrcode.constants.ERROR_CORRECT_M)
+        q.add_data(text)
+        q.make(fit=True)
+        img = q.make_image(fill_color='black', back_color='white')
+        buf = _io.BytesIO()
+        img.save(buf, format='PNG')
+        return buf.getvalue()
+    except Exception as e:
+        log(f'account: 生成二维码失败 {e}')
+        return b''
+
+
+def acct_cookie_login(key, raw, verify):
+    '''通用 Cookie 兜底登录: 解析 -> 平台自己校验 -> 落盘 -> 回复'''
+    raw = str(raw or '').strip()
+    if not raw:
+        return {'ok': False, 'error': '先把 Cookie 粘进来'}
+    ck = acct_parse_cookie(raw)
+    if not ck:
+        return {'ok': False, 'error': '这段 Cookie 里没解析出键值对'}
+    prof = verify(ck)
+    if not prof:
+        return {'ok': False, 'error': 'Cookie 能解析，但平台那边没认（过期了或没复制全）'}
+    rec = acct_put(key, ck, **prof)
+    p = ACCT_BY_KEY.get(key) or {}
+    log(f"account: {p.get('label') or key} 用 Cookie 登录成功 {prof.get('nickname')} ({prof.get('uid')})")
+    return {'ok': True, 'platform': acct_login_reply(key, rec)}
+
+
+# ---------------- 网易云音乐 ----------------
+# 读接口先试老的 /api/, 不行再走 weapi 加密(网页版真正在用的那条); 登录那条风控严, 必须能退到 weapi
+NCM_TTL = 300
+NCM_MODULUS = ('00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e4176'
+               '29ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b'
+               '424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7')
+NCM_PUBKEY = '010001'
+NCM_NONCE = '0CoJUm6Qyw8W8jud'
+NCM_IV = '0102030405060708'
+NCM_HEADERS = {
+    'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+                   'Chrome/122.0.0.0 Safari/537.36'),
+    'Referer': 'https://music.163.com/',
+    'Origin': 'https://music.163.com',
+    'Accept': '*/*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+}
+
+
+def ncm_session(ck=None):
+    import requests
+    s = requests.Session()
+    s.headers.update(NCM_HEADERS)
+    s.cookies.update({'os': 'pc', 'appver': '8.9.70', 'osver': '', 'deviceId': 'dongdongmusic'})
+    if ck:
+        s.cookies.update(ck)
+    return s
+
+
+def ncm_aes(text, key):
+    '''weapi 那两层 AES-CBC'''
+    import base64
+    from Crypto.Cipher import AES
+    raw = text.encode('utf-8')
+    pad = 16 - len(raw) % 16
+    raw += bytes([pad]) * pad
+    return base64.b64encode(AES.new(key.encode('utf-8'), AES.MODE_CBC, NCM_IV.encode('utf-8')).encrypt(raw)).decode()
+
+
+def ncm_rsa(secret):
+    '''把随机密钥倒过来当大整数, 用网易那个公开指数/模数加密'''
+    num = int(secret[::-1].encode('utf-8').hex(), 16)
+    return format(pow(num, int(NCM_PUBKEY, 16), int(NCM_MODULUS, 16)), 'x').zfill(256)
+
+
+def ncm_weapi(s, path, payload=None, timeout=15):
+    text = json.dumps(payload or {}, ensure_ascii=False)
+    secret = ''.join(random.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+                     for _ in range(16))
+    data = {'params': ncm_aes(ncm_aes(text, NCM_NONCE), secret), 'encSecKey': ncm_rsa(secret)}
+    r = s.post('https://music.163.com/weapi' + path, data=data, timeout=timeout)
+    r.encoding = 'utf-8'
+    try:
+        return r.json()
+    except Exception:
+        return {'_status': r.status_code, '_raw': r.text[:200]}
+
+
+def ncm_api(s, path, payload=None, timeout=15):
+    '''先老的 /api/, 拿不到 code=200 再退 weapi; 返回最后拿到的那个 dict(可能带诊断字段)'''
+    payload = payload or {}
+    got = {}
+    try:
+        r = s.get('https://music.163.com/api' + path, params=payload, timeout=timeout)
+        r.encoding = 'utf-8'
+        got = r.json()
+    except Exception as e:
+        got = {'_err': f'{type(e).__name__}: {e}'}
+    if isinstance(got, dict) and got.get('code') == 200:
+        return got
+    try:
+        w = ncm_weapi(s, path, payload, timeout=timeout)
+        if isinstance(w, dict) and w.get('code') == 200:
+            return w
+        if isinstance(w, dict) and w.get('code'):
+            got = w                      # weapi 的报错更有参考价值
+    except Exception as e:
+        log(f'  ncm weapi {path} 失败 {type(e).__name__}: {e}')
+    return got if isinstance(got, dict) else {}
+
+
+def ncm_song(x):
+    if not isinstance(x, dict):
+        return None
+    ar = x.get('ar') or x.get('artists') or []
+    al = x.get('al') or x.get('album') or {}
+    if not isinstance(al, dict):
+        al = {}
+    dur = int(x.get('dt') or x.get('duration') or 0)
+    return acct_track(x.get('name'), '、'.join(a.get('name') for a in ar
+                                               if isinstance(a, dict) and a.get('name')),
+                      al.get('name'), x.get('id'), al.get('picUrl') or '', dur // 1000)
+
+
+def ncm_api_post(s, path, data=None, timeout=20):
+    '''要 POST 表单的接口(v3/song/detail 这类), 同样先 /api/ 再 weapi'''
+    data = data or {}
+    got = {}
+    try:
+        r = s.post('https://music.163.com/api' + path, data=data, timeout=timeout)
+        r.encoding = 'utf-8'
+        got = r.json()
+    except Exception as e:
+        got = {'_err': f'{type(e).__name__}: {e}'}
+    if isinstance(got, dict) and got.get('code') == 200:
+        return got
+    try:
+        w = ncm_weapi(s, path, data, timeout=timeout)
+        if isinstance(w, dict) and w.get('code') == 200:
+            return w
+        if isinstance(w, dict) and w.get('code'):
+            got = w
+    except Exception as e:
+        log(f'  ncm weapi(POST) {path} 失败 {type(e).__name__}: {e}')
+    return got if isinstance(got, dict) else {}
+
+
+def ncm_songs(rows):
+    return [t for t in (ncm_song(x) for x in (rows or [])) if t]
+
+
+def ncm_profile(ck=None):
+    '''能拿到 profile 就说明登录态有效'''
+    ck = ck or acct_cookies_of('netease')
+    if not ck:
+        return None
+    d = ncm_api(ncm_session(ck), '/nuser/account/get', {})
+    prof = (d or {}).get('profile') or {}
+    uid = prof.get('userId') or prof.get('userid')
+    if not uid:
+        return None
+    return {'uid': str(uid), 'nickname': prof.get('nickname') or '',
+            'avatar': prof.get('avatarUrl') or '', 'vipType': int(prof.get('vipType') or 0)}
+
+
+def ncm_qr_new():
+    '''拿 unikey; 风控(-462)就退到 weapi'''
+    s = ncm_session()
+    key, err = '', ''
+    try:
+        r = s.post('https://music.163.com/api/login/qrcode/unikey',
+                   data={'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
+        r.encoding = 'utf-8'
+        d = r.json()
+        key = (d or {}).get('unikey') or ''
+        if not key:
+            err = json.dumps(d, ensure_ascii=False)[:160]
+    except Exception as e:
+        err = f'{type(e).__name__}: {e}'
+    if not key:
+        try:
+            d2 = ncm_weapi(s, '/login/qrcode/unikey', {'type': 1})
+            key = (d2 or {}).get('unikey') or ''
+            if not key:
+                err = (err + ' | weapi: ' + json.dumps(d2, ensure_ascii=False)[:160]).strip(' |')
+        except Exception as e:
+            err = (err + f' | weapi 失败 {type(e).__name__}: {e}').strip(' |')
+    if not key:
+        raise RuntimeError(f'网易云没给二维码（多为风控）: {err[:200]}')
+    png = acct_qr_png('https://music.163.com/login?codekey=' + key)
+    if not png:
+        raise RuntimeError('本机画不出二维码（缺 qrcode 库）')
+    qid = acct_qr_new('netease', ttl=NCM_TTL, unikey=key, cookies=s.cookies.get_dict())
+    log(f'account: 网易云二维码已生成 {key[:12]}…')
+    return qid, png
+
+
+def ncm_qr_check(qid):
+    ent = acct_qr_get(qid)
+    if not ent:
+        return {'state': 'failed', 'error': '二维码会话丢了，重新生成一张'}
+    if ent.get('state') == 'ok':
+        return {'state': 'ok', 'nickname': ent.get('nickname') or ''}
+    if time.time() - ent.get('t', 0) > ent.get('ttl', NCM_TTL):
+        ent['state'] = 'expired'
+        return {'state': 'expired'}
+    s = ncm_session(ent.get('cookies') or {})
+    key = ent.get('unikey') or ''
+    d = {}
+    try:
+        r = s.post('https://music.163.com/api/login/qrcode/client/login',
+                   data={'key': key, 'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
+        r.encoding = 'utf-8'
+        d = r.json()
+    except Exception as e:
+        d = {'_err': f'{type(e).__name__}: {e}'}
+    code = (d or {}).get('code')
+    if code not in (800, 801, 802, 803):
+        try:
+            d2 = ncm_weapi(s, '/login/qrcode/client/login', {'key': key, 'type': 1})
+            if isinstance(d2, dict) and d2.get('code'):
+                d, code = d2, d2.get('code')
+        except Exception:
+            pass
+    if code == 800:
+        ent['state'] = 'expired'
+        return {'state': 'expired'}
+    if code == 802:
+        if ent.get('state') != 'scanned':
+            log('account: 网易云已扫码, 等手机点确认')
+        ent['state'] = 'scanned'
+        return {'state': 'scanned'}
+    if code not in (800, 801, 802, 803) and ent.get('_dbg') != code:
+        # 规范里没有的返回码 / 网络错: 记一行, 免得扫了没反应又查不到原因
+        ent['_dbg'] = code
+        log('account: 网易云轮询异常 code=%s %s' % (code, json.dumps(d, ensure_ascii=False)[:220]))
+    if code != 803:
+        return {'state': 'waiting'}
+    raw = (d or {}).get('cookie') or ''          # 803 时票据就在这个字段里(是一整段 cookie 串)
+    ck = acct_parse_cookie(raw)
+    if not ck:
+        ent['state'] = 'failed'
+        return {'state': 'failed', 'error': '扫码成功了，但没拿到票据（cookie 字段是空的）'}
+    prof = ncm_profile(ck)
+    if not prof:
+        ent['state'] = 'failed'
+        return {'state': 'failed', 'error': '票据拿到了，但网易云没认（可能网络被风控）'}
+    acct_put('netease', ck, **prof)
+    ent['state'] = 'ok'
+    ent['nickname'] = prof.get('nickname') or ''
+    log(f"account: 网易云扫码登录成功 {prof.get('nickname')} ({prof.get('uid')})")
+    return {'state': 'ok', 'nickname': prof.get('nickname') or '', 'platform': prof}
+
+
+def ncm_playlists():
+    ck = acct_cookies_of('netease')
+    if not ck:
+        return None
+    rec = acct_rec('netease')
+    uid = rec.get('uid') or (ncm_profile(ck) or {}).get('uid')
+    if not uid:
+        return None
+    d = ncm_api(ncm_session(ck), '/user/playlist',
+                {'uid': uid, 'offset': 0, 'limit': 1000, 'includeVideo': 'true'})
+    rows = (d or {}).get('playlist') or []
+    created, fav, liked = [], [], {}
+    for it in rows:
+        if not isinstance(it, dict) or not it.get('name'):
+            continue
+        one = {'id': str(it.get('id') or ''), 'name': clean_text(it.get('name')),
+               'cover': clean_text(it.get('coverImgUrl')), 'trackCount': int(it.get('trackCount') or 0),
+               'dirid': 0}
+        creator = it.get('creator') if isinstance(it.get('creator'), dict) else {}
+        if creator.get('nickname'):
+            one['creator'] = clean_text(creator.get('nickname'))
+        if it.get('specialType') == 5:                   # 我喜欢的音乐
+            liked = {'id': one['id'], 'name': one['name'] or '我喜欢的音乐', 'cover': one['cover'],
+                     'trackCount': one['trackCount'], 'dirid': 0}
+        elif it.get('subscribed'):
+            fav.append(one)
+        elif it.get('specialType') in (0, None):
+            created.append(one)
+    if not liked:
+        liked = {'id': '', 'name': '我喜欢的音乐', 'cover': '', 'trackCount': 0, 'dirid': 0}
+    return {'created': created, 'fav': fav, 'liked': liked}
+
+
+def ncm_tracks(pid, offset=0, limit=100):
+    '''分页走"详情取全量 trackIds -> v3/song/detail 批量取歌":
+    /api/playlist/track/all 已 404, 而详情接口的 n 参数不可信(要 1000 首可能只给 6 首)'''
+    ck = acct_cookies_of('netease')
+    if not ck:
+        return None
+    s = ncm_session(ck)
+    pid = int(pid or 0)
+    d = ncm_api(s, '/v6/playlist/detail', {'id': pid, 'n': 1, 's': 8})
+    pl = (d or {}).get('playlist') or {}
+    name = clean_text(pl.get('name'))
+    cover = clean_text(pl.get('coverImgUrl'))
+    ids = []
+    for it in (pl.get('trackIds') or []):
+        if isinstance(it, dict) and it.get('id'):
+            ids.append(int(it['id']))
+    if not ids:
+        ids = [int(t.get('id')) for t in (pl.get('tracks') or [])
+               if isinstance(t, dict) and t.get('id')]
+    total = int(pl.get('trackCount') or len(ids))
+    off = max(0, int(offset or 0))
+    page = ids[off:off + int(limit or 100)]
+    songs = []
+    for i in range(0, len(page), 200):                   # 批量取(500/批实测也行, 200 更稳)
+        chunk = page[i:i + 200]
+        c = json.dumps([{'id': x} for x in chunk], ensure_ascii=False)
+        got = ncm_api_post(s, '/v3/song/detail', {'c': c})
+        songs.extend((got or {}).get('songs') or [])
+    return {'name': name, 'cover': cover, 'total': total, 'tracks': ncm_songs(songs)}
+
+
+def ncm_daily():
+    ck = acct_cookies_of('netease')
+    if not ck:
+        return None
+    s = ncm_session(ck)
+    # 只有 weapi 的 v3 这条路能拿到日推(老 /api/ 和 /weapi/ 不带 v3 都是 code 301)
+    d = ncm_api(s, '/v3/discovery/recommend/songs', {'total': 'true'})
+    songs = ((d or {}).get('data') or {}).get('dailySongs') or (d or {}).get('recommend') or []
+    if not songs:
+        d2 = ncm_api(s, '/v1/discovery/recommend/songs', {'limit': 30})
+        songs = ((d2 or {}).get('data') or {}).get('dailySongs') or (d2 or {}).get('recommend') or []
+    return {'date': time.strftime('%Y-%m-%d'), 'name': '每日推荐', 'tracks': ncm_songs(songs)[:30]}
+
+
+def ncm_fm(num=20):
+    '''网易云私人FM(/api/radio/get)实测一次只给 1 首, 只能慢慢攒'''
+    ck = acct_cookies_of('netease')
+    if not ck:
+        return None
+    want = max(1, min(60, int(num or 20)))
+    out, seen = [], set()
+    for _ in range(min(45, want + 10)):
+        d = ncm_api(ncm_session(ck), '/radio/get', {})
+        rows = (d or {}).get('data') or []
+        if not rows:
+            break
+        fresh = 0
+        for t in ncm_songs(rows):
+            key = t.get('songId') or f"{t.get('name')}|{t.get('singer')}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(t)
+            fresh += 1
+        if fresh == 0 or len(out) >= want:
+            break
+    return {'tracks': out[:want]}
+
+
+def ncm_action_tracks(body):
+    if not acct_cookies_of('netease'):
+        return acct_need_login('netease')
+    off = int(body.get('offset') or 0)
+    got = ncm_tracks(body.get('id'), off, body.get('limit') or 100)
+    if got is None:
+        return acct_need_login('netease')
+    return {'ok': True, 'offset': off, **got}
+
+
+def ncm_action_playlists(body):
+    got = ncm_playlists()
+    if got is None:
+        return acct_need_login('netease')
+    log(f"account: 网易云歌单 创建{len(got.get('created') or [])} 收藏{len(got.get('fav') or [])} "
+        f"我喜欢{got.get('liked', {}).get('trackCount')}")
+    return {'ok': True, **got}
+
+
+def ncm_action_daily(body):
+    if not acct_cookies_of('netease'):
+        return acct_need_login('netease')
+    got = ncm_daily() or {'date': '', 'name': '', 'tracks': []}
+    log(f"account: 网易云每日推荐 {len(got.get('tracks') or [])} 首")
+    return {'ok': True, **got}
+
+
+def ncm_action_fm(body):
+    if not acct_cookies_of('netease'):
+        return acct_need_login('netease')
+    got = ncm_fm(body.get('num') or 20) or {'tracks': []}
+    log(f"account: 网易云私人FM {len(got.get('tracks') or [])} 首")
+    return {'ok': True, **got}
+
+
+def ncm_action_qr(body):
+    import base64
+    try:
+        qid, png = ncm_qr_new()
+    except Exception as e:
+        log(f'account: 网易云生成二维码失败 {e}')
+        return {'ok': False, 'error': f'生成二维码失败：{e}'}
+    return {'ok': True, 'qrId': qid, 'expiresIn': NCM_TTL,
+            'png': 'data:image/png;base64,' + base64.b64encode(qr_png_big(png)).decode()}
+
+
+def ncm_action_logout(body):
+    acct_drop('netease')
+    log('account: 已退出网易云登录')
+    return {'ok': True}
+
+
+ACCT_IMPL['netease'] = {
+    'qr': ncm_action_qr,
+    'qr_poll': lambda body: {'ok': True, **ncm_qr_check(body.get('qrId'))},
+    'logout': ncm_action_logout,
+    'playlists': ncm_action_playlists,
+    'tracks': ncm_action_tracks,
+    'daily': ncm_action_daily,
+    'fm': ncm_action_fm,
+    'cookie': lambda body: acct_cookie_login('netease', body.get('cookie'), ncm_profile),
+}
+
+
+# ---------------- 酷我音乐: 只给酷我官方的推荐歌单 ----------------
+# 实测: wapi.kuwo.cn 裸请求即通(歌单详情/曲目/推荐), 不需要 csrf/kw_token/Referer;
+# www 域那套 /api/www/user/* 已整体下线 —— 登录和导入都不做, 这里只读官方推荐
+KWO_BASE = 'https://wapi.kuwo.cn/api/www'
+KWO_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+          'Chrome/122.0.0.0 Safari/537.36')
+
+
+def kwo_get(path, params=None, timeout=15):
+    import requests
+    try:
+        r = requests.get(KWO_BASE + path, params={**(params or {}), 'httpsStatus': 1}, timeout=timeout,
+                         headers={'User-Agent': KWO_UA, 'Referer': 'https://www.kuwo.cn/'})
+        r.encoding = 'utf-8'
+        return r.json()
+    except Exception as e:
+        log(f'  kuwo {path} 出错 {type(e).__name__}: {e}')
+        return {}
+
+
+def kwo_song(x):
+    if not isinstance(x, dict):
+        return None
+    return acct_track(x.get('name'), x.get('artist'), x.get('album'), x.get('rid'),
+                      x.get('pic') or '', x.get('duration'))
+
+
+def kwo_action_playlists(body):
+    '''酷我没有账号也没有导入: 能给的只有它自己的推荐歌单(created 永远空)'''
+    fav = []
+    d = kwo_get('/rcm/index/playlist', {'id': 93, 'pn': 1, 'rn': 12})
+    for x in ((d.get('data') or {}).get('list') or []):
+        if isinstance(x, dict) and x.get('id') and x.get('name'):
+            fav.append({'id': str(x.get('id')), 'name': clean_text(x.get('name')),
+                        'cover': clean_text(x.get('img')), 'trackCount': int(x.get('total') or 0),
+                        'creator': clean_text(x.get('uname'))})
+    log(f'account: 酷我推荐 {len(fav)} 张')
+    return {'ok': True, 'mode': 'collect', 'created': [], 'fav': fav,
+            'liked': {'id': '', 'name': '我喜欢', 'cover': '', 'trackCount': 0, 'dirid': 0}}
+
+
+def kwo_action_tracks(body):
+    pid = str(body.get('id') or '')
+    if not pid.isdigit():
+        return {'ok': False, 'error': '歌单号不对'}
+    limit = max(1, min(300, int(body.get('limit') or 100)))
+    off = max(0, int(body.get('offset') or 0))
+    d = kwo_get('/playlist/playListInfo', {'pid': pid, 'pn': off // limit + 1, 'rn': limit})
+    data = d.get('data') or {}
+    rows = data.get('musicList') or []
+    return {'ok': True, 'offset': off, 'name': clean_text(data.get('name')),
+            'cover': clean_text(data.get('img')), 'total': int(data.get('total') or len(rows)),
+            'tracks': [t for t in (kwo_song(x) for x in rows) if t]}
+
+
+ACCT_IMPL['kuwo'] = {                            # 酷我: 只读推荐歌单 + 曲目, 没有登录, 也没有导入
+    'playlists': kwo_action_playlists,
+    'tracks': kwo_action_tracks,
+}
+
+
+# ---------------- 酷狗音乐 ----------------
+# 签名: md5(salt + sort("k=v").join("") + body + salt)
+#   web salt 用于 login-user.kugou.com(出码/轮询); and salt 用于 gateway.kugou.com(曲目/歌单/账号),
+#   而 gateway 那套要靠 x-router 指路 —— 少了就是 404/502
+KG_WEB_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt'
+KG_AND_SALT = 'OIlwieks28dk2k092lksi2UIkp'
+KG_SRCAPPID = 2919
+KG_APPID = 1005
+KG_QR_APPID = 1014          # 建码时用的 web appid(和上面 1005 不同是酷狗自己的规矩)
+KG_CLIENTVER = 20489
+# 1024 位公钥模数(从酷狗 H5 客户端 crypto.js 的 PEM 解出来, 与 DER 逐字节对上), 自己 pow() 就够, 不依赖加密库
+KG_RSA_N = ('C8006ED03842D2628209BD314984CA5ED6CFE06E30C95F9D4704D9C49791D7A935BA950ECB0BC8EBF5F5994F0BAC927A7E'
+            'B151B3C1DE343303FA539C83136ECCFD7D7E511E2DBCE18EAA9F784C9B50D443E75865979E0A5E216E46C684066A8D6'
+            'B998580BBAA22D73F5790286BB14742E83244E44DB6D707FFE162C5C7002D45')
+KG_DEVICE_PATH = os.path.join(RUNTIME_DIR, 'kugou_device.json')
+KG_UA_PC = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+            'Chrome/131.0.0.0 Safari/537.36')
+KG_UA_AND = 'KuGou2012-20489-AndroidPhone-0-0-0-0-0-0-0'
+
+
+def kg_device():
+    '''mid/uuid/dfid 固化成同一个设备身份: gateway 那套签名要用它, 每次都换容易被拒'''
+    dev = getattr(kg_device, '_cache', None)
+    if dev:
+        return dev
+    try:
+        with open(KG_DEVICE_PATH, 'r', encoding='utf-8') as fp:
+            dev = json.load(fp)
+    except Exception:
+        dev = None
+    if not isinstance(dev, dict) or not dev.get('mid'):
+        hexs = '0123456789abcdef'
+        alnum = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        dev = {'mid': ''.join(random.choice(hexs) for _ in range(32)),
+               'dfid': ''.join(random.choice(alnum) for _ in range(25))}
+        dev['uuid'] = dev['mid']
+        try:
+            os.makedirs(RUNTIME_DIR, exist_ok=True)
+            with open(KG_DEVICE_PATH, 'w', encoding='utf-8') as fp:
+                json.dump(dev, fp, indent=2)
+        except Exception as e:
+            log(f'account: 保存酷狗设备身份失败 {e}')
+    kg_device._cache = dev
+    return dev
+
+
+def kg_sign(params, salt, body=''):
+    s = ''.join(sorted(f'{k}={v}' for k, v in (params or {}).items() if k != 'signature'))
+    return hashlib.md5((salt + s + body + salt).encode('utf-8')).hexdigest()
+
+
+def kg_raw_rsa(plain):
+    '''cryptoRSAEncrypt: 明文右侧补 0x00 到 128 字节 -> 大端 raw RSA -> 大写 hex 补到 256 位'''
+    padded = plain + b'\x00' * max(0, 128 - len(plain))
+    num = int.from_bytes(padded, 'big')
+    return format(pow(num, 65537, int(KG_RSA_N, 16)), 'x').upper().zfill(256)
+
+
+def kg_common(extra=None):
+    dev = kg_device()
+    p = {'dfid': dev['dfid'], 'mid': dev['mid'], 'uuid': dev['uuid'],
+         'appid': KG_APPID, 'clientver': KG_CLIENTVER, 'clienttime': int(time.time())}
+    if extra:
+        p.update(extra)
+    return p
+
+
+def kg_gateway(path, params, body=None, router='', timeout=25):
+    import requests
+    dev = kg_device()
+    headers = {'User-Agent': KG_UA_AND, 'dfid': dev['dfid'], 'mid': dev['mid']}
+    if router:
+        headers['x-router'] = router
+    try:
+        if body is None:
+            r = requests.get('https://gateway.kugou.com' + path, params=params, headers=headers, timeout=timeout)
+        else:
+            headers['Content-Type'] = 'application/json'
+            r = requests.post('https://gateway.kugou.com' + path, params=params, data=body,
+                              headers=headers, timeout=timeout)
+        r.encoding = 'utf-8'
+        return r.json()
+    except Exception as e:
+        log(f'  kugou {path} 出错 {type(e).__name__}: {e}')
+        return {}
+
+
+def kg_qr_new():
+    '''出码: web 签名; 图是酷狗直接给的 data:image/png;base64 串, 不用自己画。
+    参数照 MakcRe/KuGouMusicApi 那份生产实现: 建码用 web 的 appid=1014 并带上 qrcode_txt,
+    查状态用 appid=1005 —— 两个 appid 不一样是它本来的设计(会话按 qrcode 字符串认, 实测都查得到)。'''
+    import requests
+    dev = kg_device()
+    p = {'appid': KG_QR_APPID, 'type': 1, 'plat': 4, 'srcappid': KG_SRCAPPID, 'clientver': KG_CLIENTVER,
+         'clienttime': int(time.time()), 'mid': dev['mid'], 'uuid': dev['uuid'],
+         'qrcode_txt': 'https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=%d&' % KG_APPID}
+    p['signature'] = kg_sign(p, KG_WEB_SALT)
+    r = requests.get('https://login-user.kugou.com/v2/qrcode', params=p, timeout=15,
+                     headers={'User-Agent': KG_UA_PC})
+    r.encoding = 'utf-8'
+    d = r.json()
+    data = d.get('data') if isinstance(d.get('data'), dict) else {}
+    qr = str(data.get('qrcode') or '')
+    img = str(data.get('qrcode_img') or '')
+    if not qr:
+        raise RuntimeError(f"酷狗没给二维码: {json.dumps(d, ensure_ascii=False)[:160]}")
+    if img.startswith('data:image'):
+        try:
+            import base64 as _b64
+            head, _sep, b64s = img.partition(',')
+            img = head + ',' + _b64.b64encode(qr_png_big(_b64.b64decode(b64s))).decode()
+        except Exception as e:
+            log(f'account: 酷狗二维码放大失败 {e}')
+    if not img:
+        # 酷狗这个 qrcode_img 时有时无(同样参数这次就没有), 所以图自己画:
+        # 内容照它 H5 登录页拼 —— 这条 URL 是我用 pyzbar 反解真实客户端返回的那张图拿到的
+        import base64
+        png = acct_qr_png('https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=%d&qrcode=%s'
+                          % (KG_APPID, qr))
+        if png:
+            img = 'data:image/png;base64,' + base64.b64encode(qr_png_big(png)).decode()
+    if not img:
+        raise RuntimeError(f"酷狗没给二维码: {json.dumps(d, ensure_ascii=False)[:160]}")
+    qid = acct_qr_new('kugou', ttl=300, qrcode=qr)
+    log(f'account: 酷狗二维码已生成 {qr[:12]}…')
+    return qid, img
+
+
+def kg_qr_check(qid):
+    '''状态: 0 过期 / 1 等扫码 / 2 扫了待确认 / 4 成功(带 token+userid)'''
+    import requests
+    ent = acct_qr_get(qid)
+    if not ent:
+        return {'state': 'failed', 'error': '二维码会话丢了，重新生成一张'}
+    if ent.get('state') == 'ok':
+        return {'state': 'ok', 'nickname': ent.get('nickname') or ''}
+    if time.time() - ent.get('t', 0) > ent.get('ttl', 300):
+        ent['state'] = 'expired'
+        return {'state': 'expired'}
+    dev = kg_device()
+    p = {'plat': 4, 'appid': KG_APPID, 'srcappid': KG_SRCAPPID, 'qrcode': ent.get('qrcode') or '',
+         'clientver': KG_CLIENTVER, 'clienttime': int(time.time()), 'dfid': dev['dfid'],
+         'mid': dev['mid'], 'uuid': dev['uuid']}
+    p['signature'] = kg_sign(p, KG_WEB_SALT)
+    r = requests.get('https://login-user.kugou.com/v2/get_userinfo_qrcode', params=p, timeout=15,
+                     headers={'User-Agent': KG_UA_PC})
+    r.encoding = 'utf-8'
+    d = r.json()
+    data = d.get('data') if isinstance(d.get('data'), dict) else {}
+    st = str(data.get('status'))
+    if st == '0':
+        ent['state'] = 'expired'
+        return {'state': 'expired'}
+    if st == '2':
+        ent['state'] = 'scanned'
+        return {'state': 'scanned'}
+    if st != '4':
+        return {'state': 'waiting'}
+    token = str(data.get('token') or '')
+    userid = str(data.get('userid') or data.get('uid') or '')
+    if not token or not userid:
+        return {'state': 'scanned',
+                'error': f'扫码过了但没给票据: {json.dumps(data, ensure_ascii=False)[:140]}'}
+    ck = {'token': token, 'userid': userid}
+    prof = kg_profile(ck) or {}
+    prof.setdefault('uid', userid)
+    prof.setdefault('nickname', str(data.get('nickname') or ''))
+    prof.setdefault('avatar', str(data.get('pic') or ''))
+    acct_put('kugou', ck, **prof)
+    ent['state'] = 'ok'
+    ent['nickname'] = prof.get('nickname') or ''
+    log(f"account: 酷狗扫码登录成功 {prof.get('nickname')} ({userid})")
+    return {'state': 'ok', 'nickname': prof.get('nickname') or ''}
+
+
+def kg_profile(ck=None):
+    '''能拿到 data 就说明 token 有效(20017 = token 无效, 说明签名那套全对)'''
+    ck = ck if isinstance(ck, dict) else (acct_cookies_of('kugou') or {})
+    token, userid = str(ck.get('token') or ''), str(ck.get('userid') or '')
+    if not token or not userid:
+        return None
+    ct = int(time.time())
+    inner = json.dumps({'token': token, 'clienttime': ct}, separators=(',', ':'))
+    body = json.dumps({'visit_time': ct, 'usertype': 1, 'p': kg_raw_rsa(inner.encode('utf-8')),
+                       'userid': int(userid) if userid.isdigit() else userid},
+                      separators=(',', ':'))
+    p = kg_common({'plat': 1, 'token': token, 'userid': userid})
+    p['signature'] = kg_sign(p, KG_AND_SALT, body)
+    d = kg_gateway('/v2/get_my_info', p, body=body, router='usercenter.kugou.com')
+    if d.get('status') == 1 and isinstance(d.get('data'), dict):
+        info = d['data']
+        return {'uid': str(info.get('userid') or userid),
+                'nickname': str(info.get('nickname') or info.get('username') or info.get('name') or ''),
+                'avatar': str(info.get('pic') or info.get('headimg') or info.get('img') or ''),
+                'vipType': int(info.get('vip_type') or info.get('viptype') or 0)}
+    log(f"account: 酷狗 get_my_info 没通过 error_code={d.get('error_code')} "
+        f"{json.dumps(d, ensure_ascii=False)[:160]}")
+    return None
+
+
+def kg_looks_like_list(x):
+    if not isinstance(x, dict):
+        return False
+    keys = set(x.keys())
+    idk = {'global_collection_id', 'listid', 'specialid', 'slid', 'list_id', 'collection_id'}
+    namek = {'listname', 'specialname', 'name', 'list_name', 'title'}
+    return bool(keys & idk) and bool(keys & namek)
+
+
+def kg_walk_lists(obj, out=None, depth=0):
+    '''get_all_list 的返回结构官方没文档、也没有真 token 验证过, 所以到处找"看起来像歌单"的对象'''
+    if out is None:
+        out = []
+    if depth > 6:
+        return out
+    if isinstance(obj, dict):
+        if kg_looks_like_list(obj):
+            out.append(obj)
+        for v in obj.values():
+            kg_walk_lists(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            kg_walk_lists(v, out, depth + 1)
+    return out
+
+
+def kg_list_id(x, userid=''):
+    gcid = str(x.get('global_collection_id') or x.get('collection_id') or '')
+    if gcid:
+        return gcid
+    slid = x.get('slid') or x.get('specialid') or x.get('listid') or x.get('list_id')
+    if slid and userid:
+        return f'collection_3_{userid}_{slid}_0'
+    return str(slid or '')
+
+
+def kg_playlists():
+    ck = acct_cookies_of('kugou') or {}
+    token, userid = str(ck.get('token') or ''), str(ck.get('userid') or '')
+    if not token or not userid:
+        return None
+    body = json.dumps({'userid': int(userid) if userid.isdigit() else userid, 'token': token,
+                       'total_ver': 979, 'type': 2, 'page': 1, 'pagesize': 100},
+                      separators=(',', ':'))
+    p = kg_common({'plat': 1, 'token': token, 'userid': userid})
+    p['signature'] = kg_sign(p, KG_AND_SALT, body)
+    d = kg_gateway('/v7/get_all_list', p, body=body, router='cloudlist.service.kugou.com')
+    rows = kg_walk_lists(d)
+    if not rows:
+        log('account: 酷狗 get_all_list 没解析出歌单, 原始返回 = '
+            + json.dumps(d, ensure_ascii=False)[:600])
+        return {'created': [], 'fav': [],
+                'liked': {'id': '', 'name': '我喜欢', 'cover': '', 'trackCount': 0, 'dirid': 0}}
+    created, liked, seen = [], {}, set()
+    for x in rows:
+        lid = kg_list_id(x, userid)
+        nm = clean_text(x.get('listname') or x.get('specialname') or x.get('name') or x.get('title'))
+        if not lid or not nm or lid in seen:
+            continue
+        seen.add(lid)
+        one = {'id': lid, 'name': nm,
+               'cover': clean_text(x.get('pic') or x.get('imgurl') or x.get('img') or x.get('cover')),
+               'trackCount': int(x.get('songcount') or x.get('song_count') or x.get('count')
+                                 or x.get('total') or 0)}
+        who = clean_text(x.get('nickname') or x.get('username'))
+        if who:
+            one['creator'] = who
+        if '喜欢' in nm:                       # 酷狗没有独立红心接口, 我喜欢就是一张默认歌单
+            liked = {'id': lid, 'name': nm, 'cover': one['cover'],
+                     'trackCount': one['trackCount'], 'dirid': 0}
+        else:
+            created.append(one)
+    if not liked:
+        liked = {'id': '', 'name': '我喜欢', 'cover': '', 'trackCount': 0, 'dirid': 0}
+    return {'created': created, 'fav': [], 'liked': liked}
+
+
+def kg_song(x):
+    if not isinstance(x, dict):
+        return None
+    raw = clean_text(x.get('name')) or ''
+    singer = ''
+    si = x.get('singerinfo')
+    if isinstance(si, list) and si and isinstance(si[0], dict):
+        singer = clean_text(si[0].get('name')) or ''
+    title = raw
+    if singer and raw.startswith(singer + ' - '):        # 这接口的 name 是"歌手 - 歌名"
+        title = raw[len(singer) + 3:]
+    elif ' - ' in raw and not singer:
+        singer, title = raw.split(' - ', 1)
+    album = x.get('albuminfo') if isinstance(x.get('albuminfo'), dict) else {}
+    return acct_track(title, singer, album.get('name'),
+                      x.get('audio_id') or x.get('album_audio_id') or x.get('mixsongid') or 0,
+                      clean_text(x.get('cover')) or clean_text(x.get('img')),
+                      int(x.get('timelen') or 0) // 1000)
+
+
+def kg_tracks(gcid, offset=0, limit=30):
+    '''曲目: and 签名, 只带 dfid/mid 两个头 —— 千万别加 x-router'''
+    p = kg_common({'area_code': 1, 'begin_idx': int(offset or 0), 'plat': 1, 'type': 1, 'mode': 1,
+                   'personal_switch': 1, 'pagesize': max(1, min(100, int(limit or 30))),
+                   'extend_fields': 'abtags,hot_cmt,popularization',
+                   'global_collection_id': str(gcid)})
+    p['signature'] = kg_sign(p, KG_AND_SALT, '')         # extend_fields 用未编码的原值进签名
+    d = kg_gateway('/pubsongs/v2/get_other_list_file_nofilt', p)
+    data = d.get('data') if isinstance(d.get('data'), dict) else {}
+    info = data.get('list_info') if isinstance(data.get('list_info'), dict) else {}
+    songs = data.get('songs') or []
+    return {'name': clean_text(info.get('listname') or info.get('name') or info.get('specialname')),
+            'cover': clean_text(info.get('pic') or info.get('imgurl')),
+            'total': int(data.get('count') or info.get('songcount') or len(songs)),
+            'tracks': [t for t in (kg_song(x) for x in songs) if t]}
+
+
+def kg_action_qr(body):
+    try:
+        qid, img = kg_qr_new()
+    except Exception as e:
+        log(f'account: 酷狗生成二维码失败 {e}')
+        return {'ok': False, 'error': f'生成二维码失败：{e}'}
+    return {'ok': True, 'qrId': qid, 'expiresIn': 300, 'png': img}
+
+
+def kg_action_playlists(body):
+    got = kg_playlists()
+    if got is None:
+        return acct_need_login('kugou')
+    log(f"account: 酷狗歌单 {len(got.get('created') or [])} 张, "
+        f"我喜欢 {got.get('liked', {}).get('trackCount')}")
+    return {'ok': True, **got}
+
+
+def kg_action_tracks(body):
+    if not acct_cookies_of('kugou'):
+        return acct_need_login('kugou')
+    off = int(body.get('offset') or 0)
+    return {'ok': True, 'offset': off, **kg_tracks(body.get('id'), off, body.get('limit') or 30)}
+
+
+def kg_action_logout(body):
+    acct_drop('kugou')
+    log('account: 已退出酷狗登录')
+    return {'ok': True}
+
+
+ACCT_IMPL['kugou'] = {
+    'qr': kg_action_qr,
+    'qr_poll': lambda body: {'ok': True, **kg_qr_check(body.get('qrId'))},
+    'logout': kg_action_logout,
+    'playlists': kg_action_playlists,
+    'tracks': kg_action_tracks,
+    'cookie': lambda body: acct_cookie_login('kugou', body.get('cookie'), kg_profile),
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3731,7 +4877,8 @@ class Handler(BaseHTTPRequestHandler):
                     log(f'account: 生成二维码失败 {e}')
                     return self._json({'ok': False, 'error': f'生成二维码失败：{e}'}, 502)
                 return self._json({'ok': True, 'qrId': qid, 'expiresIn': QQ_QR_TTL,
-                                   'png': 'data:image/png;base64,' + base64.b64encode(png).decode()})
+                                   'png': 'data:image/png;base64,'
+                                          + base64.b64encode(qr_png_big(png)).decode()})
             if route == '/api/account/qq/qr_poll':
                 return self._json({'ok': True, **qq_qr_check(str(body.get('qrId') or ''))})
             if route == '/api/account/qq/logout':
@@ -3756,18 +4903,32 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/account/qq/daily':
                 if not qq_cookies():
                     return self._json({'ok': False, 'loggedIn': False, 'error': '还没登录 QQ 音乐'}, 401)
-                got = qq_daily()
+                got = acct_keep_good('qq', 'daily', qq_daily())
                 log(f"account: 每日推荐 {len(got.get('tracks') or [])} 首")
                 return self._json({'ok': True, **got})
             if route == '/api/account/qq/fm':
                 if not qq_cookies():
                     return self._json({'ok': False, 'loggedIn': False, 'error': '还没登录 QQ 音乐'}, 401)
-                got = qq_fm(body.get('num') or 20)
+                got = acct_keep_good('qq', 'fm', qq_fm(body.get('num') or 20),
+                                     tag=str(body.get('num') or 20))
                 log(f"account: 私人FM 续{len(got.get('tracks') or [])} 首")
                 return self._json({'ok': True, **got})
             if route == '/api/account/qq/cookie':
                 res = acct_login_cookie(body.get('cookie'))
                 return self._json(res, 200 if res.get('ok') else 400)
+            # 其它平台(网易云/酷狗/酷我)走统一分发: /api/account/<平台>/<动作>
+            m_acct = re.match(r'^/api/account/([a-z0-9_]+)/([a-z_]+)$', route)
+            if m_acct and m_acct.group(1) in ACCT_IMPL:
+                act = m_acct.group(2)
+                res = acct_dispatch(m_acct.group(1), act, body)
+                if act in ('daily', 'fm'):
+                    res = acct_keep_good(m_acct.group(1), act, res,
+                                         tag=str((body or {}).get('num') or ''))
+                if res is not None:
+                    code = 200
+                    if res.get('ok') is False:
+                        code = 401 if res.get('loggedIn') is False else 400
+                    return self._json(res, code)
             if route == '/api/reopen':
                 kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'))
                 if kind == 'local':

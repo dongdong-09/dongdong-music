@@ -23,6 +23,7 @@ const S = {
   topicLoading: new Set(),
   fs: false, inited: false, audioReady: false,
   mine: null,
+  mp: '', mpStates: {},        // 「我的」页: 当前平台键 + 各平台各自那一份状态
 };
 
 const audio = $('#audio');
@@ -32,7 +33,12 @@ async function api(path, opts) {
   const r = await fetch(path, opts);
   let data = null;
   try { data = await r.json(); } catch (e) { data = null; }
-  if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+  if (!r.ok) {
+    // 带上状态码和原始 body: 调用方要区分"没登录(401)"和别的失败（我的页据此切回重新登录卡）
+    const err = new Error((data && data.error) || ('HTTP ' + r.status));
+    err.status = r.status; err.data = data;
+    throw err;
+  }
   return data;
 }
 const postTo = (p, body, signal) => api(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), signal });
@@ -278,15 +284,83 @@ function restoreRoute() {
 }
 
 /* ============================================================
-   我的（QQ 音乐账号：扫码登录 / 歌单 / 我喜欢 / 每日推荐 / 私人FM）
-   接口契约见后端 /api/account/*
+   我的（多平台账号：QQ 音乐 / 网易云 / 酷狗 / 酷我）
+   接口契约见后端 /api/account/<p>/*，<p> = qq | netease | kugou | kuwo
+   状态按平台分开存：S.mpStates[p] 是那一个平台的一份状态，S.mine 永远指向「当前平台」那一份，
+   其它渲染代码继续读 S.mine，不用知道平台这回事。
    ============================================================ */
-const MINE_EMPTY = () => ({
-  ready: false, loading: false, expire: false, account: null,
+const MP_ORDER = ['qq', 'netease', 'kugou', 'kuwo'];     // tab 顺序就是契约里的键顺序
+const MP_SUPPORTS = { qr: true, daily: true, fm: true };  // 服务端没说就当支持（等于升级前 QQ 的行为）
+/* 平台表兜底：status 里给了同名字段就用服务端的，没给到（比如后端还没上线的平台）就用这里的 */
+const MP_FALLBACK = {
+  qq: {
+    label: 'QQ 音乐', mark: 'QQ', qrTip: '用手机 QQ 或 QQ 音乐扫一下',
+    loginHint: '用手机 QQ 扫码登录，登录后这里会显示你的歌单、我喜欢、每日推荐和私人FM',
+    cookieHint: '把 y.qq.com 的完整 Cookie 粘进来，必须含 uin 和 qm_keyst（或 qqmusic_key）',
+    cookieHow: '获取方法：浏览器打开 y.qq.com 并登录 → F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段',
+  },
+  netease: {
+    label: '网易云音乐', mark: '网易', qrTip: '用网易云音乐 App 扫一下',
+    loginHint: '用网易云音乐 App 扫码登录，登录后这里会显示你的歌单、我喜欢、每日推荐和私人FM',
+    cookieHint: '把 music.163.com 的完整 Cookie 粘进来（至少含 MUSIC_U）',
+    cookieHow: '获取方法：浏览器打开 music.163.com 并登录 → F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段',
+  },
+  kugou: {
+    label: '酷狗音乐', mark: '酷狗', qrTip: '用酷狗音乐 App 扫一下',
+    loginHint: '用酷狗音乐 App 扫码登录，登录后这里会显示你的歌单和推荐',
+    cookieHint: '把 kugou.com 的完整 Cookie 粘进来（至少含 token 和 userid）',
+    cookieHow: '获取方法：浏览器打开 kugou.com 并登录 → F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段',
+  },
+  kuwo: {
+    // 酷我网页版没有账号体系，也没有导入歌单的能力：这个平台走 collect，只放官方推荐歌单（fav），
+    // 登录卡和「我创建的歌单」整块都不渲染。cookieHint 现在的语义 = 那一行说明文字。
+    label: '酷我音乐', mark: '酷我', qrTip: '',
+    loginHint: '酷我网页版没有账号体系了：把歌单链接贴进索引就行。',
+    cookieHint: '酷我没有账号体系，这里放的是酷我官方推荐歌单，点开就能听',
+    cookieHow: '',
+  },
+};
+const mpRaw = new Map();      // key -> 服务端 status 里那个平台对象（原样留着，渲染时按字段取）
+function mpInfo(p) {
+  p = p || 'qq';
+  const srv = mpRaw.get(p) || {};
+  const fb = MP_FALLBACK[p] || {};
+  return {
+    key: p,
+    // account = 要登录（QQ/网易云/酷狗）；collect = 免登录，拿歌单链接当索引（酷我）。
+    // 读不到 mode 就按 account 走，别因为后端没给字段就把登录卡弄丢
+    mode: srv.mode === 'collect' ? 'collect' : 'account',
+    label: srv.label || fb.label || p,
+    mark: srv.mark || fb.mark || p.slice(0, 2).toUpperCase(),
+    qrTip: srv.qrTip || fb.qrTip || '用手机 App 扫一下',
+    loginHint: srv.hint || srv.loginHint || fb.loginHint || '用手机 App 扫码登录，登录后这里会显示你的歌单和推荐',
+    cookieHint: srv.cookieHint || fb.cookieHint || '把这个平台的完整 Cookie 粘进来',
+    cookieHow: srv.cookieHow || fb.cookieHow || '获取方法：浏览器登录后 F12 → Network → 随便点一个请求 → 复制请求头里的 Cookie 整段',
+    // 能力按后端给的值走：daily/fm 为 false 的整段不显示，qr 为 false 的只留 Cookie 入口
+    supports: Object.assign({}, MP_SUPPORTS, srv.supports || {}),
+  };
+}
+/* tab 列表：契约顺序 qq → netease → kugou → kuwo；服务端多给出来的键排在后面（不会丢） */
+function mpList() {
+  const extra = [...mpRaw.keys()].filter(k => MP_ORDER.indexOf(k) < 0);
+  return MP_ORDER.concat(extra).map(mpInfo);
+}
+const acct = (p, act) => `/api/account/${encodeURIComponent(p || 'qq')}/${act}`;
+const mineIsCollect = (p) => mpInfo(p || S.mp).mode === 'collect';
+/* 一个平台一份状态：切平台就是换这一份，S.mine 指过去 */
+const MINE_EMPTY = (p) => ({
+  key: p || 'qq',
+  ready: false, loading: false, listsBusy: false, expire: false, account: null,
   created: [], fav: [], liked: null, dir: '', dirId: '', dirTracks: [], dirTotal: 0, dirMore: false, dailyOpen: false,
   daily: [], dailyDate: '', fm: [], played: 0, real: '', pool: new Map(),
   qr: null, qrEnd: 0, qrExpired: false, qrFail: false,
 });
+function mineState(p) { return S.mpStates[p] || (S.mpStates[p] = MINE_EMPTY(p)); }
+/* 默认平台 = 第一个已登录的平台，都没有就 qq */
+function defaultMinePlatform() {
+  const hit = mpList().find(x => { const st = S.mpStates[x.key]; return !!(st && st.account); });
+  return hit ? hit.key : 'qq';
+}
 const MINE_PAGE = 50;        // 歌单一次拉多少首（滚到底 / 加载更多再拉下一页）
 const MINE_FM_N = 20;        // 私人FM 一批多少首
 const MINE_FM_LOW = 3;       // 队列里剩这么少就悄悄续一批
@@ -328,124 +402,309 @@ function saveMinePref(patch) {
   remember('mine', p);
 }
 
-async function loadMine() {
-  if (S.mine && S.mine.ready) { renderMine(); return; }
-  S.mine = MINE_EMPTY();
-  $('#mineLoading').classList.remove('hidden');
-  try {
-    const d = await post('/api/account/status');
-    S.mine.ready = true;
-    applyMineStatus(d);
-  } catch (err) {
-    S.mine.ready = true;
-    S.mine.expire = true;
-    renderMine();
-  }
-}
+/* status 一次带上所有平台：平台元信息（标签/角标/能力）记进 mpRaw，每个平台的登录态写回它自己那一份 */
 function applyMineStatus(d) {
-  const qq = (d && d.platforms && d.platforms.qq) || {};
-  // 从未登录的机器后端也是 loggedIn:false，只有 savedAt>0 才是"曾经登录过" —— 别把初始态当失效
-  const everLogged = (+qq.savedAt > 0) || !!(S.mine.account && S.mine.account.logged);
-  S.mine.account = pickQq(qq, S.mine.account);
-  if (S.mine.account) {
-    S.mine.account.logged = true;
-    S.mine.expire = false;
-    renderMine();
-    loadMineLists();
-    return;
-  }
-  S.mine.expire = everLogged;         // 曾经登录过才算"失效"
-  stopQrPoll();                       // 没登录：二维码那一摊收干净，回到初始态/失效态卡片
-  renderMine();
+  const plats = (d && d.platforms) || {};
+  Object.keys(plats).forEach(k => { if (plats[k] && typeof plats[k] === 'object') mpRaw.set(k, plats[k]); });
+  mpList().forEach(info => {
+    const p = plats[info.key] || {};
+    const st = mineState(info.key);
+    // 从未登录的机器后端也是 loggedIn:false，只有 savedAt>0 才是"曾经登录过" —— 别把初始态当失效
+    const everLogged = (+p.savedAt > 0) || !!(st.account && st.account.logged);
+    const acc = pickPlat(p, st.account, info);
+    st.account = acc;
+    if (acc) st.expire = false;
+    else if (plats[info.key]) st.expire = everLogged;   // 曾经登录过才算"失效"
+  });
+  renderMineTabs();
 }
-function pickQq(q, old) {
-  if (!q || !q.loggedIn) return null;
+/* 一个平台的账号信息：字段形状四个平台一样，昵称兜底带上平台标签 */
+function pickPlat(p, old, info) {
+  if (!p || !p.loggedIn) return null;
   const prev = old || {};
+  const label = (info && info.label) || 'QQ 音乐';
   return {
-    nickname: q.nickname || prev.nickname || 'QQ 音乐用户',
-    avatar: q.avatar || q.avatarUrl || prev.avatar || '',
-    uinMasked: q.uinMasked || q.uin || prev.uinMasked || '',
-    vipType: (q.vipType == null ? prev.vipType : q.vipType),
-    savedAt: +q.savedAt || +prev.savedAt || 0,
+    nickname: p.nickname || prev.nickname || (label + '用户'),
+    avatar: p.avatar || p.avatarUrl || prev.avatar || '',
+    uinMasked: p.uinMasked || p.uin || prev.uinMasked || '',
+    vipType: (p.vipType == null ? prev.vipType : p.vipType),
+    savedAt: +p.savedAt || +prev.savedAt || 0,
     logged: true,
   };
 }
-/* 任何一个接口回 "没登录" 都从这里走：页内直接变成重新扫码，不静默失败 */
-function mineExpired() {
-  stopQrPoll();
-  S.mine.expire = true;
-  S.mine.account = null;
-  S.mine.created = []; S.mine.fav = []; S.mine.liked = null;
-  S.mine.daily = []; S.mine.fm = []; S.mine.dirTracks = []; S.mine.pool.clear();
+/* 拉一次全平台状态：首次进「我的」时顺带按契约定默认平台（第一个已登录的，都没有就 qq） */
+async function mineFetchStatus(pickDefault) {
+  const d = await post('/api/account/status');
+  applyMineStatus(d);
+  if (pickDefault || !S.mp) S.mp = defaultMinePlatform();
+  const m = mineState(S.mp);
+  m.ready = true;
+  return m;
+}
+async function loadMine() {
+  if (!S.mp) {                                   // 第一次进「我的」：先看全平台状态再定 tab
+    $('#mineLoading').classList.remove('hidden');
+    let err = null;
+    try { await mineFetchStatus(true); } catch (e) { err = e; }
+    if (err) {                                   // 状态都读不到：落在 qq 的失效卡片上，别白屏
+      S.mp = 'qq';
+      const m0 = mineState('qq');
+      m0.ready = true; m0.expire = true;
+    }
+    S.mine = mineState(S.mp);
+    renderMineTabs();
+    renderMine();
+    if (S.mine.account || mineIsCollect(S.mp)) loadMineLists();
+    return;
+  }
+  const m = S.mine = mineState(S.mp);
+  if (m.ready) {                                 // 这个平台的状态已经清楚：直接渲染（歌单没拉过就补一下）
+    renderMine();
+    if ((m.account || mineIsCollect(m.key)) && !m.real && !m.listsBusy) loadMineLists();
+    else if (m.account && !mineIsCollect(m.key)) {
+      // 上次拉到一半就切走了：进页补一次，别让每日推荐/私人FM 一直停在占位文案
+      if (mpInfo(m.key).supports.daily !== false && !m.dailyDate) {
+        loadMineDaily(m).then(() => { if (m === S.mine) renderMine(); });
+      }
+      if (mpInfo(m.key).supports.fm !== false && !m.fm.length) loadMineFm(MINE_FM_N, m);
+    }
+    return;
+  }
+  $('#mineLoading').classList.remove('hidden');
+  let err = null;
+  try { await mineFetchStatus(false); } catch (e) { err = e; }
+  m.ready = true;
+  if (err) m.expire = true;
+  renderMineTabs();
   renderMine();
-  toast('QQ 音乐登录已失效，重新扫码一次');
+  if (m.account || mineIsCollect(m.key)) loadMineLists();
+}
+/* 任何一个接口回 "没登录" 都从这里走：页内直接变成重新登录，不静默失败 */
+function mineExpired() {
+  const m = S.mine;
+  if (!m) return;
+  stopQrPoll();
+  m.expire = true;
+  m.account = null;
+  m.created = []; m.fav = []; m.liked = null;
+  m.daily = []; m.fm = []; m.dirTracks = []; m.pool.clear();
+  renderMineTabs();
+  renderMine();
+  toast(`${mpInfo(m.key).label}登录已失效，重新登录一次`);
 }
 
 /* ---- 账号状态 / 歌单 ---- */
-async function loadMineLists() {
-  if (!S.mine.account) { S.mine.expire = true; renderMine(); return; }
+async function loadMineLists(target) {
+  const m = target || S.mine;
+  if (!m) return;
+  const collect = mineIsCollect(m.key);              // collect 模式免登录，永远不进"失效"分支
+  if (!m.account && !collect) { m.expire = true; if (m === S.mine) renderMine(); return; }
+  if (m.listsBusy) return;
+  m.listsBusy = true;
   try {
-    const d = await post('/api/account/qq/playlists');
-    if (d.loggedIn === false || d.state === 'expired') { mineExpired(); return; }
+    const d = await post(acct(m.key, 'playlists'));
+    if (!collect && (d.loggedIn === false || d.state === 'expired')) { if (m === S.mine) mineExpired(); return; }
     const created = Array.isArray(d.created) ? d.created : [];
     const fav = Array.isArray(d.fav) ? d.fav : [];
     const liked = (d.liked && typeof d.liked === 'object') ? d.liked : null;
-    const first = !S.mine.real;
-    S.mine.real = [created.map(x => x.id).join(','), fav.map(x => x.id).join(','), liked ? (liked.dirid || 0) : -1].join('|');
-    S.mine.created = created;
-    S.mine.fav = fav;
-    S.mine.liked = liked;
-    if (first) await loadMineDaily();
-    if (!S.mine.fm.length) loadMineFm(MINE_FM_N);      // 进页自动拉一批, 不 await: 先把歌单渲染出来
-    renderMine();
+    const first = !m.real;
+    m.real = [created.map(x => x.id).join(','), fav.map(x => x.id).join(','), liked ? (liked.dirid || 0) : -1].join('|');
+    m.created = created;
+    m.fav = fav;
+    m.liked = liked;
+    // 每日推荐 / 私人FM 按平台能力拉：不支持的整段不显示，也别白打接口
+    if (first && !collect && mpInfo(m.key).supports.daily !== false) await loadMineDaily(m);
+    if (!collect && mpInfo(m.key).supports.fm !== false && !m.fm.length) loadMineFm(MINE_FM_N, m);  // 进页自动拉一批, 不 await
+    if (m === S.mine) renderMine();
   } catch (err) {
-    toast('歌单读取失败: ' + err.message);
-    renderMine();
+    if (m === S.mine) { toast('歌单读取失败: ' + err.message); renderMine(); }
+  } finally {
+    m.listsBusy = false;
   }
 }
 /* 歌单曲目 / 每日推荐 / 私人FM 都是同一份曲目形状 */
-async function mineFetchTracks(path, body) {
-  const d = await post(path, body || {});
-  if (d.loggedIn === false || d.state === 'expired') throw Object.assign(new Error('expired'), { expired: true });
-  return {
-    tracks: Array.isArray(d.tracks) ? d.tracks : [],
-    total: d.total || 0, name: d.name || '',
-  };
-}
-async function loadMineDaily() {
+async function mineFetchTracks(path, body, p) {
+  const collect = mineIsCollect(p);
   try {
-    const d = await post('/api/account/qq/daily');
-    if (d.loggedIn === false || d.state === 'expired') { mineExpired(); return; }
+    const d = await post(path, body || {});
+    if (!collect && (d.loggedIn === false || d.state === 'expired')) {
+      throw Object.assign(new Error('expired'), { expired: true });
+    }
+    return {
+      tracks: Array.isArray(d.tracks) ? d.tracks : [],
+      total: d.total || 0, name: d.name || '',
+    };
+  } catch (err) {
+    // 契约: 未登录时数据接口回 401 {loggedIn:false} —— 和 body 里写着"没登录"一样按失效处理
+    if (err && !collect && !err.expired && (err.status === 401 || /还没登录/.test(err.message || ''))) err.expired = true;
+    throw err;
+  }
+}
+async function loadMineDaily(target) {
+  const m = target || S.mine;
+  if (!m) return;
+  try {
+    const d = await post(acct(m.key, 'daily'));
+    if (d.loggedIn === false || d.state === 'expired') { if (m === S.mine) mineExpired(); return; }
     const tracks = Array.isArray(d.tracks) ? d.tracks : [];
     tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
-    S.mine.daily = tracks;
-    S.mine.dailyDate = d.date || '';
-    minePoolAdd(S.mine, tracks);
+    m.daily = tracks;
+    m.dailyDate = d.date || '';
+    minePoolAdd(m, tracks);
   } catch (err) {
-    if (err.expired) mineExpired();
+    if (err.expired && m === S.mine) mineExpired();
   }
 }
 
 /* ---- 渲染 ---- */
+/* ===== collect 模式（免登录·歌单索引）：酷我网页版没有账号体系 ===== */
+/* 硬要求：酷我 tab 上「登录相关的东西一个都不留」——不是 display:none，是压根不挂在 DOM 里。
+   做法是把整块节点摘下来（引用和事件监听都留在内存里），切到账号平台时再原样挂回去。 */
+const mineParked = {};
+function mineParkedEl(id) {
+  if (!mineParked[id]) { const n = document.getElementById(id); if (!n) return null; mineParked[id] = n; }
+  return mineParked[id];
+}
+function mineMount(id, show, anchorId) {           // show=true 挂回 anchor 之前, false 从 DOM 摘掉
+  const n = mineParkedEl(id);
+  const anchor = anchorId ? document.getElementById(anchorId) : null;
+  const host = anchor ? anchor.parentElement : null;
+  if (!n || !host) return n;
+  if (show) { if (!n.isConnected) host.insertBefore(n, anchor); }
+  else if (n.isConnected) n.remove();
+  return n;
+}
+function mineMountAccount(show) {                  // 账号卡（连「退出登录」一起）是 #mineBody 的第一个孩子
+  const n = mineParkedEl('mineAccount');
+  const body = document.getElementById('mineBody');
+  if (!n || !body) return n;
+  if (show) { if (!n.isConnected) body.insertBefore(n, body.firstChild); }
+  else if (n.isConnected) n.remove();
+  return n;
+}
+const mineCreatedSec = () => { const e = $('#mineCreated'); return e && e.closest('.mine-sec'); };
+const mineFavSec = () => { const e = $('#mineFav'); return e && e.closest('.mine-sec'); };
+const mineLikedSec = () => { const e = $('#mineLikedCards'); return e && e.closest('.mine-sec'); };
+/* 只改标题里的那段文字，别把 <span id="mineCreatedN"> 这些计数/说明节点一起冲掉 */
+function setBlockTitle(sec, text) {
+  const t = sec && sec.querySelector('.block-title');
+  if (!t) return;
+  for (const n of t.childNodes) if (n.nodeType === 3 && n.nodeValue.trim()) { if (n.nodeValue !== text) n.nodeValue = text; return; }
+  t.insertBefore(document.createTextNode(text), t.firstChild);
+}
+/* collect 模式就一句话说明（文案用后端给的 cookieHint，别自己编） */
+function ensureCollectNote() {
+  let note = $('#mineCollectNote');
+  if (note) return note;
+  const body = $('#mineBody');
+  if (!body) return null;
+  note = document.createElement('div');
+  note.id = 'mineCollectNote';
+  note.className = 'muted mine-note hidden';
+  body.insertBefore(note, body.firstChild);
+  return note;
+}
+/* 按平台模式收尾：酷我(collect) 只剩「酷我推荐」+ 曲目展开，登录/导入相关的一律不出现 */
+function paintMineMode(info) {
+  const collect = info.mode === 'collect';
+  const note = ensureCollectNote();
+  if (note) {
+    note.textContent = info.cookieHint || '这个平台没有账号体系，这里放的是官方推荐歌单，点开就能听。';
+    note.classList.toggle('hidden', !collect);
+  }
+  // 「我创建的歌单」在 collect 模式没有数据来源（后端恒给空），整块不显示
+  const csec = mineCreatedSec(); if (csec) csec.classList.toggle('hidden', collect);
+  setBlockTitle(mineFavSec(), collect ? '酷我推荐' : '我收藏的歌单');
+  const fEmpty = $('#mineFavEmpty');
+  if (fEmpty) fEmpty.textContent = collect ? '酷我推荐暂时没取到。' : '这个账号还没有收藏的歌单。';
+  const dsec = $('#mineDailySec'); if (dsec) dsec.classList.toggle('hidden', collect || info.supports.daily === false);
+  const fsec = $('#mineFmSec'); if (fsec) fsec.classList.toggle('hidden', collect || info.supports.fm === false);
+  // 「我喜欢的音乐」整块收掉；但下面共用的曲目列表（#mineTracks / 加载更多）得留着给歌单展开用
+  const lsec = mineLikedSec();
+  if (lsec) { const t = lsec.querySelector('.block-title'); if (t) t.style.display = collect ? 'none' : ''; }
+  const lcards = $('#mineLikedCards'); if (lcards) lcards.classList.toggle('hidden', collect);
+  if (collect) { const lrow = $('#mineLikedRow'); if (lrow) lrow.classList.add('hidden'); }
+  // 账号卡（含「退出登录」）不在这里处理：collect 时 renderMine 已经把它整个摘出 DOM 了
+}
+/* 平台切换条：顺序固定 qq → netease → kugou → kuwo，小圆点亮=这个平台已登录 */
+function renderMineTabs() {
+  const box = $('#mineTabs');
+  if (!box) return;
+  const list = mpList();
+  const sig = list.map(x => x.key + ':' + x.label + ':' + x.mark).join('|');
+  if (box.dataset.sig !== sig) {                 // 标签变了才重建，平时只改状态，别把动效打碎
+    box.innerHTML = list.map(x => `<button class="mine-tab" type="button" data-p="${esc(x.key)}" role="tab">` +
+      `<i class="mt-dot" aria-hidden="true"></i><span class="mt-lbl">${esc(x.label)}</span></button>`).join('');
+    box.dataset.sig = sig;
+    box.querySelectorAll('.mine-tab').forEach(b => b.onclick = () => switchMinePlatform(b.dataset.p));
+  }
+  box.querySelectorAll('.mine-tab').forEach(b => {
+    const p = b.dataset.p, st = S.mpStates[p], on = p === S.mp, logged = !!(st && st.account);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+    const pi = mpInfo(p);
+    b.title = `${pi.label} · ${pi.mode === 'collect' ? '免登录（官方推荐歌单）' : (logged ? '已登录' : '未登录')}`;
+    const dot = b.querySelector('.mt-dot');
+    if (dot) dot.classList.toggle('on', logged);
+  });
+}
+/* 切平台：换一份状态 → 重渲染 → 这个平台还没对齐过服务端状态就按需拉一次 */
+function switchMinePlatform(p) {
+  if (!p || p === S.mp || !mpList().some(x => x.key === p)) return;
+  stopQrPoll();
+  const old = S.mine;
+  if (old) { old.qr = null; old.qrEnd = 0; old.qrExpired = false; old.qrFail = false; }   // 走的时候二维码那一摊收干净
+  const ta = $('#mineCookieText'); if (ta) ta.value = '';      // 别把上一个平台的 Cookie 发到别的平台去
+  clearCookieErr();
+  S.mp = p;
+  S.mine = mineState(p);
+  renderMineTabs();
+  renderMine();
+  loadMine();
+  lgSync();
+}
+/* 登录卡换皮 + 按能力隐藏整段（每日推荐 / 私人FM 看 supports，扫码按钮在登录卡里处理） */
+function paintMineSkin(info) {
+  const mark = $('#mineMark'); if (mark) mark.textContent = info.mark;
+  const lab = $('#mineLoginLabel'); if (lab) lab.textContent = info.label;
+  const card = $('#mineLogin'); if (card) card.dataset.p = info.key;      // 角标底色跟着平台走
+  const dsec = $('#mineDailySec'); if (dsec) dsec.classList.toggle('hidden', info.supports.daily === false);
+  const fsec = $('#mineFmSec'); if (fsec) fsec.classList.toggle('hidden', info.supports.fm === false);
+  const qrBox = $('#mineQrBody'); if (qrBox) qrBox.setAttribute('aria-label', info.label + '登录二维码');
+  const qrImg = $('#mineQrImg'); if (qrImg) qrImg.alt = info.label + '登录二维码';
+  const ta = $('#mineCookieText');
+  if (ta) { ta.placeholder = info.cookieHint; ta.setAttribute('aria-label', info.label + ' Cookie'); }
+  const how = $('#mineCookieHow'); if (how) how.textContent = info.cookieHow;
+}
 function renderMine() {
   const m = S.mine;
   if (!m) return;
+  const info = mpInfo(m.key || S.mp);
+  const collect = info.mode === 'collect';
+  renderMineTabs();
+  // collect 平台：登录卡 + 账号卡（退出登录在里面）整个从 DOM 里摘掉，别只是藏起来
+  const login = mineMount('mineLogin', !collect, 'mineBody');
+  mineMountAccount(!collect);
+  paintMineSkin(info);
   $('#mineLoading').classList.add('hidden');
-  const login = $('#mineLogin'), body = $('#mineBody');
-  const needLogin = !!m.expire || !m.account;
-  login.classList.toggle('hidden', !needLogin);
+  const body = $('#mineBody');
+  // collect 模式免登录：不收登录卡，直接把数据体当"已登录"渲染（退出登录也没有）
+  const needLogin = !collect && (!!m.expire || !m.account);
+  if (login) login.classList.toggle('hidden', !needLogin);
   body.classList.toggle('hidden', needLogin);
-  if (needLogin) { renderMineLogin(m); return; }
+  if (needLogin) { renderMineLogin(m, info); return; }
 
   const a = m.account;
-  const ava = $('#mineAva');
-  ava.style.backgroundImage = a.avatar ? `url("${a.avatar}")` : '';
-  ava.textContent = a.avatar ? '' : '♪';
-  $('#mineNick').textContent = a.nickname || 'QQ 音乐用户';
-  const tags = [];
-  if (a.uinMasked) tags.push('QQ ' + a.uinMasked);
-  tags.push(a.vipType ? (typeof a.vipType === 'string' ? a.vipType : 'VIP') : '普通账号');
-  $('#mineSub').textContent = tags.join(' · ');
+  if (a) {
+    const ava = $('#mineAva');
+    ava.style.backgroundImage = a.avatar ? `url("${a.avatar}")` : '';
+    ava.textContent = a.avatar ? '' : '♪';
+    $('#mineNick').textContent = a.nickname || (info.label + '用户');
+    const tags = [];
+    if (a.uinMasked) tags.push(info.mark + ' ' + a.uinMasked);
+    tags.push(a.vipType ? (typeof a.vipType === 'string' ? a.vipType : 'VIP') : '普通账号');
+    $('#mineSub').textContent = tags.join(' · ');
+  }
 
   renderMineCards($('#mineCreated'), $('#mineCreatedEmpty'), m.created, 'created');
   $('#mineCreatedN').textContent = m.created.length ? `${m.created.length} 张` : '—';
@@ -488,11 +747,14 @@ function renderMine() {
   renderMineFm();
 
   $('#mineTracksMore').classList.toggle('hidden', !m.dirMore);
+  paintMineMode(info);       // 放在最后：collect 的标题/区块/输入行要盖住上面这些默认渲染
 }
-function renderMineLogin(m) {
+function renderMineLogin(m, info) {
+  info = info || mpInfo(m.key);
   const box = $('#mineQrBody'), btn = $('#mineQrBtn'), rf = $('#mineQrRefresh');
+  const canQr = info.supports.qr !== false;
   box.classList.toggle('hidden', !m.qr);
-  btn.classList.toggle('hidden', !!m.qr);
+  btn.classList.toggle('hidden', !!m.qr || !canQr);       // 不支持扫码的平台不给这个按钮，只留 Cookie 入口
   btn.textContent = m.expire ? '重新扫码登录' : '扫码登录';
   rf.classList.toggle('hidden', !(m.qr && (m.qrExpired || m.qrFail)));
   // Cookie 兜底入口只在"没在展示二维码"时出现，且保持收起（卡片里没有 hidden 类 → 到这一行就是未登录态）
@@ -502,11 +764,16 @@ function renderMineLogin(m) {
     ck.classList.remove('open');
     $('#mineCookieFold').setAttribute('aria-expanded', 'false');
   }
+  // 折叠条文案：不支持扫码时它就是唯一入口
+  const fold = $('#mineCookieFold');
+  if (fold) fold.innerHTML = esc(canQr ? '扫码登录不成功？用 Cookie 登录' : '这个平台只能用 Cookie 登录') +
+    '<span class="ml-caret" aria-hidden="true">▾</span>';
   clearCookieErr();
   if (!m.qr) {
-    $('#mineLoginHint').textContent = m.expire
-      ? '登录已失效，点这里重新扫码：扫完这一页会自动变回账号数据。'
-      : '用手机 QQ 扫码登录，登录后这里会显示你的歌单、我喜欢、每日推荐和私人FM';
+    $('#mineLoginHint').textContent = !canQr
+      ? (m.expire ? `${info.label}只能用 Cookie 登录，重新粘一次就行。`
+        : `${info.label}只能用 Cookie 登录：把 Cookie 粘进来，登录后就能看到歌单和推荐。`)
+      : (m.expire ? '登录已失效，点这里重新扫码：扫完这一页会自动变回账号数据。' : info.loginHint);
   }
 }
 function renderMineCards(box, emptyBox, lists, kind) {
@@ -639,21 +906,19 @@ async function mineOpenList(kind, l) {
     m.dir = ''; m.dirTracks = []; m.dirMore = false; renderMine(); return;
   }
   m.dir = kind; m.dirId = l.id; m.dirTracks = []; m.dirTotal = 0; m.dirMore = false; m.loadingDir = true; renderMine();  try {
-    const r = await mineFetchTracks('/api/account/qq/tracks', { id: l.id, dirid: kind === 'created' ? 1 : 2, offset: 0, limit: MINE_PAGE });
+    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: l.id, dirid: kind === 'created' ? 1 : 2, offset: 0, limit: MINE_PAGE }, m.key);
     r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
     minePoolAdd(m, r.tracks);
     m.dirTracks = r.tracks;
     m.dirTotal = r.total || r.tracks.length;
     m.dirMore = r.tracks.length < (r.total || r.tracks.length);
-    saveMinePref({ dirId: l.id, dirKind: kind, dirName: l.name });
+    saveMinePref({ p: m.key, dirId: l.id, dirKind: kind, dirName: l.name });
   } catch (err) {
-    if (err.expired) { mineExpired(); return; }
-    toast('这张歌单读不出来: ' + err.message);
+    if (err.expired) { if (m === S.mine) mineExpired(); return; }
+    if (m === S.mine) toast('这张歌单读不出来: ' + err.message);
   } finally {
     m.loadingDir = false;
-    renderMine();
-    mineResolve();
-    lgSync();
+    if (m === S.mine) { renderMine(); mineResolve(); lgSync(); }
   }
 }
 $('#mineLikedOpen').onclick = async () => {
@@ -663,20 +928,18 @@ $('#mineLikedOpen').onclick = async () => {
   m.dir = 'liked'; m.dirId = m.liked.id || 0; m.dirTracks = []; m.dirTotal = m.liked.trackCount || 0; m.dirMore = false;
   m.loadingDir = true; renderMine();
   try {
-    const r = await mineFetchTracks('/api/account/qq/tracks', { id: m.liked.id || 0, dirid: m.liked.dirid || 201, offset: 0, limit: MINE_PAGE });
+    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: m.liked.id || 0, dirid: m.liked.dirid || 201, offset: 0, limit: MINE_PAGE }, m.key);
     r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
     minePoolAdd(m, r.tracks);
     m.dirTracks = r.tracks;
     m.dirTotal = r.total || r.tracks.length;
     m.dirMore = r.tracks.length < (r.total || r.tracks.length);
   } catch (err) {
-    if (err.expired) { mineExpired(); return; }
-    toast('「我喜欢」读不出来: ' + err.message);
+    if (err.expired) { if (m === S.mine) mineExpired(); return; }
+    if (m === S.mine) toast('「我喜欢」读不出来: ' + err.message);
   } finally {
     m.loadingDir = false;
-    renderMine();
-    mineResolve();
-    lgSync();
+    if (m === S.mine) { renderMine(); mineResolve(); lgSync(); }
   }
 };
 $('#mineTracksMore').onclick = async () => {
@@ -687,17 +950,15 @@ $('#mineTracksMore').onclick = async () => {
   try {
     const dirid = m.dir === 'liked' ? (m.liked && m.liked.dirid) || 201 : (m.dir === 'created' ? 1 : 2);
     const id = m.dir === 'liked' ? (m.liked && m.liked.id) || 0 : m.dirId;
-    const r = await mineFetchTracks('/api/account/qq/tracks', { id, dirid, offset: m.dirTracks.length, limit: MINE_PAGE });
+    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id, dirid, offset: m.dirTracks.length, limit: MINE_PAGE }, m.key);
     r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
     minePoolAdd(m, r.tracks);
     m.dirTracks = m.dirTracks.concat(r.tracks);
     m.dirMore = m.dirTracks.length < (r.total || m.dirTotal);
-    renderMine();
-    mineResolve();
-    lgSync();
+    if (m === S.mine) { renderMine(); mineResolve(); lgSync(); }
   } catch (err) {
-    if (err.expired) { mineExpired(); return; }
-    toast('加载更多失败: ' + err.message);
+    if (err.expired) { if (m === S.mine) mineExpired(); return; }
+    if (m === S.mine) toast('加载更多失败: ' + err.message);
   } finally {
     m.loadingDir = false;
     box.textContent = '加载更多';
@@ -711,12 +972,15 @@ $('#mineDailyOpen').onclick = () => {
   renderMineDaily(); lgSync();
 };
 $('#mineLogout').onclick = async () => {
-  try { await post('/api/account/qq/logout'); } catch (e) { }
-  S.mine.account = null;
-  S.mine.liked = null; S.mine.created = []; S.mine.fav = [];
-  S.mine.dir = ''; S.mine.dirTracks = []; S.mine.daily = []; S.mine.fm = [];
-  S.mine.pool.clear(); S.mine.real = '';
-  toast('已退出 QQ 音乐账号');
+  const m = S.mine;
+  const info = mpInfo(m.key);
+  try { await post(acct(m.key, 'logout')); } catch (e) { }
+  m.account = null;
+  m.liked = null; m.created = []; m.fav = [];
+  m.dir = ''; m.dirTracks = []; m.daily = []; m.fm = [];
+  m.pool.clear(); m.real = ''; m.expire = false;
+  renderMineTabs();                 // 小圆点跟着灭
+  toast(`已退出 ${info.label}账号`);
   loadMine();
 };
 
@@ -731,7 +995,7 @@ async function playMineTrack(t, el) {
   const list = S.queue && S.queue.length ? S.queue : (m.dirTracks.length ? m.dirTracks : m.daily);
   const idx = list.findIndex(x => mineSig(x) === key);
   if (list.length) { S.queue = list; S.qi = idx < 0 ? 0 : idx; queueSave(); }
-  S.cur = { kind: 'net', name: t.name, singer: t.singer, album: t.album, cover: t.cover || '', durationS: t.durationS || 0, sourceLabel: 'QQ 音乐' };
+  S.cur = { kind: 'net', name: t.name, singer: t.singer, album: t.album, cover: t.cover || '', durationS: t.durationS || 0, sourceLabel: mpInfo(m.key).label };
   paintNow(S.cur);
   setStatus('解析中…', 'busy');
   mineResolving.add(key);
@@ -818,41 +1082,40 @@ function minePlayAll(kind, l) {
   const m = S.mine;
   if (kind === 'daily') return playMineQueue('每日推荐', m.daily.slice());
   if (kind === 'liked') return playMineQueue('我喜欢的音乐', m.dirTracks.slice());
-  return playMineQueue(l.name || 'QQ 歌单', mineListsOf(m, l, kind));
+  return playMineQueue(l.name || (mpInfo(m.key).label + '歌单'), mineListsOf(m, l, kind));
 }
 /* 没展开过这张歌单时，先按 id 拉一页再播（不然会误播上一次展开的那张） */
 async function mineListsOf(m, l, kind) {
   if (m.dir && m.dirId === l.id && m.dirTracks.length) return m.dirTracks.slice();
   try {
-    const r = await mineFetchTracks('/api/account/qq/tracks', { id: l.id, dirid: kind === 'fav' ? 2 : 1, offset: 0, limit: MINE_PAGE });
+    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: l.id, dirid: kind === 'fav' ? 2 : 1, offset: 0, limit: MINE_PAGE }, m.key);
     r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
     minePoolAdd(m, r.tracks);
     return r.tracks;
   } catch (err) {
-    if (err.expired) { mineExpired(); return []; }
-    toast('这张歌单读不出来: ' + err.message);
+    if (err.expired) { if (m === S.mine) mineExpired(); return []; }
+    if (m === S.mine) toast('这张歌单读不出来: ' + err.message);
     return [];
   }
 }
 
 /* ---- 私人FM：进页拉 20 首，剩 ≤3 首时静默续 ---- */
 let fmLastPull = 0;
-async function loadMineFm(num) {
-  const m = S.mine;
-  if (!m.account || m.fmBusy) return;
+async function loadMineFm(num, target) {
+  const m = target || S.mine;
+  if (!m || !m.account || m.fmBusy) return;
+  if (mpInfo(m.key).supports.fm === false) return;     // 这个平台没有私人FM：整段都不显示，也别打接口
   m.fmBusy = true;
   try {
-    const r = await mineFetchTracks('/api/account/qq/fm', { num: num || MINE_FM_N });
+    const r = await mineFetchTracks(acct(m.key, 'fm'), { num: num || MINE_FM_N }, m.key);
     const fresh = r.tracks.filter(t => !m.fm.some(x => mineSig(x) === mineSig(t)));
     fresh.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
     minePoolAdd(m, fresh);
     m.fm = m.fm.concat(fresh);
-    renderMineFm();
-    lgSync();
-    mineResolve();
+    if (m === S.mine) { renderMineFm(); lgSync(); mineResolve(); }
   } catch (err) {
-    if (err.expired) { mineExpired(); return; }
-    $('#mineFmSub').textContent = '私人FM 拉取失败: ' + err.message;
+    if (err.expired) { if (m === S.mine) mineExpired(); return; }
+    if (m === S.mine) $('#mineFmSub').textContent = '私人FM 拉取失败: ' + err.message;
   } finally {
     m.fmBusy = false;
   }
@@ -890,11 +1153,16 @@ async function mineMaybeContinue() {
 let qrPollTimer = null, qrLeftTimer = null;
 async function mineStartQr() {
   stopQrPoll();
-  const m = S.mine || (S.mine = MINE_EMPTY());
+  const m = S.mine || (S.mine = mineState(S.mp || 'qq'));
+  const info = mpInfo(m.key);
+  if (info.supports.qr === false) {                 // 只支持 Cookie 的平台：按钮不给，兜底提示一条
+    clearCookieErr();
+    return toast(`${info.label}只能用 Cookie 登录`);
+  }
   m.qrLoading = true;
   $('#mineQrState').textContent = '正在获取二维码…';
   try {
-    const d = await post('/api/account/qq/qr');
+    const d = await post(acct(m.key, 'qr'));
     if (!d || !d.png) throw new Error(d && d.error ? d.error : '没拿到二维码');
     m.qr = { id: d.qrId, png: d.png };
     m.qrExpired = false; m.qrFail = false;
@@ -902,7 +1170,7 @@ async function mineStartQr() {
     $('#mineQrImg').src = d.png;
     $('#mineQrState').textContent = '等待扫码';
     $('#mineQrState').className = 'ml-qr-state busy';
-    $('#mineQrTip').textContent = '用手机 QQ 或 QQ 音乐扫一下';
+    $('#mineQrTip').textContent = info.qrTip;
     renderMine();
     tickQrLeft();
     qrPollTimer = setInterval(minePollQr, 2000);
@@ -920,7 +1188,7 @@ async function minePollQr() {
   if (m.qrPulling) return;
   m.qrPulling = true;
   try {
-    const d = await post('/api/account/qq/qr_poll', { qrId: m.qr.id });
+    const d = await post(acct(m.key, 'qr_poll'), { qrId: m.qr.id });
     const state = (d && d.state) || 'waiting';
     if (state === 'waiting') {
       $('#mineQrState').textContent = '等待扫码';
@@ -932,12 +1200,13 @@ async function minePollQr() {
     } else if (state === 'ok') {
       stopQrPoll();
       m.qr = null;
-      m.account = pickQq(Object.assign({ loggedIn: true }, d.account || {}), null);
+      if (d.platform) mpRaw.set(m.key, Object.assign({}, mpRaw.get(m.key) || {}, d.platform));
+      m.account = pickPlat(Object.assign({ loggedIn: true }, d.account || {}), null, mpInfo(m.key));
       m.expire = false;
-      toast(`QQ 音乐登录成功${m.account && m.account.nickname ? '：' + m.account.nickname : ''}`);
-      renderMine();
-      await loadMineLists();
-      loadMineFm(20);
+      toast(`${mpInfo(m.key).label}登录成功${m.account && m.account.nickname ? '：' + m.account.nickname : ''}`);
+      if (m === S.mine) { renderMineTabs(); renderMine(); }
+      await loadMineLists(m);
+      loadMineFm(20, m);
     } else if (state === 'expired') {
       stopQrPoll();
       m.qrExpired = true;
@@ -986,7 +1255,7 @@ function tickQrLeft() {
 $('#mineQrBtn').onclick = () => mineStartQr();
 $('#mineQrRefresh').onclick = () => mineStartQr();
 
-/* ---- 兜底：粘贴 y.qq.com 的 Cookie 登录（只在未登录/失效态出现） ---- */
+/* ---- 兜底：粘贴这个平台的整段 Cookie 登录（只在未登录/失效态出现；不支持扫码的平台这就是唯一入口） ---- */
 let cookieBusy = false;
 $('#mineCookieFold').onclick = () => {
   const box = $('#mineCookie');
@@ -995,12 +1264,17 @@ $('#mineCookieFold').onclick = () => {
   $('#mineCookieFold').setAttribute('aria-expanded', open ? 'true' : 'false');
   if (open) setTimeout(() => { const ta = $('#mineCookieText'); if (ta) ta.focus(); }, 30);
 };
-/* 兜底的兜底：只在本地"放行或拦下"——空值 / 缺 uin / 缺 qm_keyst 三类就地提示，不打后端。
+/* 兜底的兜底：只在本地"放行或拦下"——空值 / 缺票据字段三类就地提示，不打后端。
    注意：只用于判断，不做任何裁剪或改写；真正发出去的永远是用户粘的整段原文
-   （换票据时 cookie 里还可能要带 login_type 这类项，只留 uin+key 会丢东西）。 */
-function cookieCheck(raw) {
+   （换票据时 cookie 里还可能要带 login_type 这类项，只留 uin+key 会丢东西）。
+   QQ 的票据字段名是确定的（uin + qm_keyst/qqmusic_key），其它平台各写各的，本地只粗筛，真伪交给后端。 */
+function cookieCheck(raw, p) {
   const s = String(raw || '').trim();
   if (!s) return { ok: false, msg: '先把 Cookie 粘进来' };
+  if (p && p !== 'qq') {
+    if (!/[=;]/.test(s)) return { ok: false, msg: '这不太像一段 Cookie：至少要看到 name=value 这样的键值对' };
+    return { ok: true };
+  }
   const FILL = '[^;\\s&]+';
   let uin = '', key = '';
   const takeU = t => { if (!uin) { const m = t.match(new RegExp('(?:^|[?&#;\\s])(?:qqmusic_)?uin=(' + FILL + ')')); if (m) uin = m[1]; } };
@@ -1012,9 +1286,11 @@ function cookieCheck(raw) {
 }
 $('#mineCookieBtn').onclick = async () => {
   if (cookieBusy) return;
+  const m = S.mine;
+  const info = mpInfo(m.key);
   const ta = $('#mineCookieText'), btn = $('#mineCookieBtn'), err = $('#mineCookieErr');
   const raw = (ta.value || '').trim();                // 整段原文（trim 后）——后端自己解析成字典，保留所有 cookie 对
-  const chk = cookieCheck(raw);                       // 本地只做放行/拦下
+  const chk = cookieCheck(raw, m.key);                // 本地只做放行/拦下
   if (!chk.ok) {
     err.textContent = chk.msg;
     err.classList.remove('hidden');
@@ -1029,23 +1305,25 @@ $('#mineCookieBtn').onclick = async () => {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 20000);   // 最长等 20 秒
   try {
-    const d = await postTo('/api/account/qq/cookie', { cookie: raw.slice(0, 4096) }, ac.signal);
-    const p = (d && (d.platform || (d.platforms && d.platforms.qq))) || {};
-    const acc = pickQq(Object.assign({ loggedIn: true }, p), null);
+    const d = await postTo(acct(m.key, 'cookie'), { cookie: raw.slice(0, 4096) }, ac.signal);
+    const p = (d && (d.platform || (d.platforms && d.platforms[m.key]))) || {};
+    if (d && d.platform) mpRaw.set(m.key, Object.assign({}, mpRaw.get(m.key) || {}, d.platform));
+    const acc = pickPlat(Object.assign({ loggedIn: true }, p), null, info);
     if (!acc) throw new Error('登录成功但没拿到账号信息');
-    S.mine.account = acc;                              // 复用已登录渲染路径
-    S.mine.account.logged = true;
-    S.mine.expire = false;
-    S.mine.qr = null;
+    m.account = acc;                                   // 复用已登录渲染路径
+    m.account.logged = true;
+    m.expire = false;
+    m.qr = null;
     stopQrPoll();
     ta.value = '';
     clearCookieErr();
     $('#mineCookie').classList.remove('open');
     $('#mineCookieFold').setAttribute('aria-expanded', 'false');
-    toast('登录成功');
+    toast(`${info.label}登录成功`);
+    renderMineTabs();
     renderMine();
-    await loadMineLists();
-    loadMineFm(20);
+    await loadMineLists(m);
+    loadMineFm(20, m);
   } catch (e) {
     const msg = (e && e.name === 'AbortError') ? '登录超时（20 秒），稍后重试' : ((e && e.message) || '登录失败');
     err.textContent = msg;
@@ -1391,7 +1669,7 @@ let lazyObs = null, lazyBuf = new Set(), lazyTimer = null, lazyBusy = false;
 function lazyPool() {
   const m = new Map();
   [...S.results, ...S.taste].forEach(it => { if (it && it.sid) m.set(it.sid, it); });
-  S.mine.pool.forEach((it, sid) => { if (it && it.sid && !m.has(sid)) m.set(sid, it); });
+  if (S.mine) S.mine.pool.forEach((it, sid) => { if (it && it.sid && !m.has(sid)) m.set(sid, it); });
   return m;
 }
 function scheduleLazyFlush() {

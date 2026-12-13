@@ -1131,8 +1131,25 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 .we-badge.still { background: rgba(251, 191, 36, .16); color: #fcd34d; }
 
 /* ============================================================
-   我的（QQ 音乐账号）
+   我的（多平台账号：QQ 音乐 / 网易云 / 酷狗 / 酷我）
    ============================================================ */
+/* 平台切换条：小圆点亮=这个平台已登录，暗=没登录 */
+.mine-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px; border-radius: 16px; }
+.mine-tab {
+  display: flex; align-items: center; gap: 8px; padding: 8px 15px; border: 0; border-radius: 12px;
+  background: none; color: var(--ink-dim); font: inherit; font-size: 13.5px; cursor: pointer; white-space: nowrap;
+  transition: color .18s var(--ease), background .18s var(--ease), box-shadow .18s var(--ease);
+}
+.mine-tab:hover { color: var(--ink); background: rgba(255, 255, 255, .06); }
+.mine-tab.on { color: #fff; background: rgba(139, 92, 246, .20); box-shadow: inset 0 0 0 1px rgba(139, 92, 246, .42); }
+.mine-tab .mt-dot {
+  width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%;
+  background: rgba(255, 255, 255, .16); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18);
+  transition: background .18s var(--ease), box-shadow .18s var(--ease);
+}
+.mine-tab .mt-dot.on { background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, .85); }
+/* collect 模式（酷我）：只剩一行说明文字，文案来自后端 cookieHint */
+.mine-note { font-size: 12.5px; line-height: 1.6; }
 /* 未登录 / 登录已失效 */
 .mine-login { border-radius: 18px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
 .ml-head { display: flex; align-items: center; gap: 12px; }
@@ -1141,6 +1158,10 @@ body.no-motion .bg-pic.drift > img { animation: none; }
   font-size: 13px; font-weight: 700; letter-spacing: .5px; color: #fff;
   background: linear-gradient(140deg, #31c27c, #1a9c66); box-shadow: 0 8px 22px rgba(49, 194, 124, .34);
 }
+/* 角标底色跟着平台走（QQ 的绿色就是上面那条默认值） */
+.mine-login[data-p="netease"] .ml-mark { background: linear-gradient(140deg, #f0544f, #c1302c); box-shadow: 0 8px 22px rgba(240, 84, 79, .32); }
+.mine-login[data-p="kugou"] .ml-mark { background: linear-gradient(140deg, #35b3ea, #1b7fb5); box-shadow: 0 8px 22px rgba(53, 179, 234, .30); }
+.mine-login[data-p="kuwo"] .ml-mark { background: linear-gradient(140deg, #ffc93c, #dda012); box-shadow: 0 8px 22px rgba(255, 201, 60, .28); }
 .ml-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .ml-txt b { font-size: 15px; }
 .ml-act { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -1149,10 +1170,10 @@ body.no-motion .bg-pic.drift > img { animation: none; }
   animation: mineFade .3s var(--arrive) backwards;
 }
 .ml-qr-box {
-  width: 192px; height: 192px; flex: 0 0 192px; border-radius: 14px; padding: 8px; box-sizing: border-box;
+  width: 232px; height: 232px; flex: 0 0 232px; border-radius: 14px; padding: 8px; box-sizing: border-box;
   background: #fff; display: grid; place-items: center; box-shadow: 0 10px 26px rgba(0, 0, 0, .4);
 }
-.ml-qr-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.ml-qr-box img { width: 100%; height: 100%; object-fit: contain; display: block; image-rendering: -webkit-optimize-contrast; }
 .ml-qr-side { display: flex; flex-direction: column; gap: 4px; min-width: 160px; }
 .ml-qr-state { font-size: 14px; color: #fff; }
 .ml-qr-state.busy { color: var(--accent3); }
@@ -1218,7 +1239,7 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 .mine-fm .mine-acts { margin-left: auto; }
 .mine-loading { opacity: .6; pointer-events: none; }
 @media (max-width: 860px) {
-  .ml-qr-box { width: 156px; height: 156px; flex: 0 0 156px; }
+  .ml-qr-box { width: 200px; height: 200px; flex: 0 0 200px; }
   .mine-head { flex-wrap: wrap; }
   .mine-acts { margin-left: 0; }
 }
