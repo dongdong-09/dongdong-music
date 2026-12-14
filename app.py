@@ -3623,12 +3623,12 @@ def ncm_rsa(secret):
     return format(pow(num, int(NCM_PUBKEY, 16), int(NCM_MODULUS, 16)), 'x').zfill(256)
 
 
-def ncm_weapi(s, path, payload=None, timeout=15):
+def ncm_weapi(s, path, payload=None, timeout=15, headers=None):
     text = json.dumps(payload or {}, ensure_ascii=False)
     secret = ''.join(random.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
                      for _ in range(16))
     data = {'params': ncm_aes(ncm_aes(text, NCM_NONCE), secret), 'encSecKey': ncm_rsa(secret)}
-    r = s.post('https://music.163.com/weapi' + path, data=data, timeout=timeout)
+    r = s.post('https://music.163.com/weapi' + path, data=data, timeout=timeout, headers=headers or {})
     r.encoding = 'utf-8'
     try:
         return r.json()
@@ -3719,13 +3719,14 @@ def ncm_chain_id():
     return 'v1_unknown-%d_web_login_%d' % (random.randint(100000, 999999), int(time.time() * 1000))
 
 
-def ncm_scan_url(key):
+def ncm_scan_url(key, chain=None):
     '''二维码里该编码的地址。必须是 APP 现在认的这条 —— 实测官方登录页画的就是它:
       /st/platform/scanlogin?codekey=<unikey>&chainId=...&hdw_device=web&hdw_appid=web&hitExp=1
     老写法 /login?codekey=<unikey> 已经不认了: 码和 key 都正常、轮询一直 801 等扫码,
     APP 扫了不产生任何扫码事件(日志里连 802 都不会有)。'''
+    chain = chain or ncm_chain_id()
     return ('https://music.163.com/st/platform/scanlogin?codekey=%s&chainId=%s'
-            '&hdw_device=web&hdw_appid=web&hitExp=1' % (key, ncm_chain_id()))
+            '&hdw_device=web&hdw_appid=web&hitExp=1' % (key, chain))
 
 
 def ncm_qr_new():
@@ -3756,11 +3757,13 @@ def ncm_qr_new():
             err = (err + f' | 明文失败 {type(e).__name__}: {e}').strip(' |')
     if not key:
         raise RuntimeError(f'网易云没给二维码（多为风控）: {err[:200]}')
-    png = acct_qr_png(ncm_scan_url(key))
+    chain = ncm_chain_id()
+    png = acct_qr_png(ncm_scan_url(key, chain))
     if not png:
         raise RuntimeError('本机画不出二维码（缺 qrcode 库）')
-    qid = acct_qr_new('netease', ttl=NCM_TTL, unikey=key, cookies=s.cookies.get_dict())
-    log(f'account: 网易云二维码已生成 {key[:12]}…（{via}）')
+    # chain 必须一起存: 轮询时要原样用 x-login-chain-id 头回传, 服务端才认得出这条链路
+    qid = acct_qr_new('netease', ttl=NCM_TTL, unikey=key, chain=chain, cookies=s.cookies.get_dict())
+    log(f'account: 网易云二维码已生成 {key[:12]}… 链路 {chain[-13:]}（{via}）')
     return qid, png
 
 
@@ -3775,9 +3778,14 @@ def ncm_qr_check(qid):
         return {'state': 'expired'}
     s = ncm_session(ent.get('cookies') or {})
     key = ent.get('unikey') or ''
+    # 官方实现(ctWebLogin 前端包实录)轮询时回传这三样, 少一样扫码事件就落不到这条链路上:
+    #   header x-login-chain-id=二维码里那个 chainId / X-loginMethod=QrCode / payload 带 noCheckToken
+    # 缺了 chainId 的表现: 手机扫码后能到 802(已扫码), 但点确认永远到不了 803, 也就是"扫了登不上"。
+    hd = {'X-loginMethod': 'QrCode', 'x-login-chain-id': ent.get('chain') or ''}
+    payload = {'key': key, 'type': 1, 'noCheckToken': True, 'ydDeviceToken': ''}
     d, code = {}, None
     try:
-        d2 = ncm_weapi(s, '/login/qrcode/client/login', {'key': key, 'type': 1})   # 官方页也是走 weapi
+        d2 = ncm_weapi(s, '/login/qrcode/client/login', payload, headers=hd)   # 官方页也是走 weapi
         if isinstance(d2, dict) and d2.get('code'):
             d, code = d2, d2.get('code')
     except Exception as e:
@@ -3785,28 +3793,37 @@ def ncm_qr_check(qid):
     if code is None:
         try:
             r = s.post('https://music.163.com/api/login/qrcode/client/login',
-                       data={'key': key, 'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
+                       data=dict(payload, timestamp=int(time.time() * 1000)), timeout=15, headers=hd)
             r.encoding = 'utf-8'
             d = r.json()
             code = (d or {}).get('code')
         except Exception as e:
             d = {'_err': f'明文 {type(e).__name__}: {e}'}
             code = None
-    if code == 800:
+    if code in (800, 810):                    # 800 老规范过期 / 810 官方枚举 QrCodeStatus.EXPIRED
         ent['state'] = 'expired'
         return {'state': 'expired'}
+    if code == 811:                            # 官方枚举 QrCodeStatus.CLOSED: 手机那边取消了
+        ent['state'] = 'failed'
+        return {'state': 'failed', 'msg': '手机上取消了这次登录，重新扫一次'}
+    if code == 8821:                           # 风控要二次验证(官方这时会弹安全验证)
+        ent['state'] = 'failed'
+        log('account: 网易云要二次验证 code=8821 %s' % json.dumps(d, ensure_ascii=False)[:200])
+        return {'state': 'failed', 'msg': '网易云要你先过安全验证，手机上按提示验证完再扫一次'}
     if code == 802:
         if ent.get('state') != 'scanned':
             log('account: 网易云已扫码, 等手机点确认')
         ent['state'] = 'scanned'
         return {'state': 'scanned'}
-    if code not in (800, 801, 802, 803) and ent.get('_dbg') != code:
+    if code not in (800, 801, 802, 803, 810, 811, 8821) and ent.get('_dbg') != code:
         # 规范里没有的返回码 / 网络错: 记一行, 免得扫了没反应又查不到原因
         ent['_dbg'] = code
         log('account: 网易云轮询异常 code=%s %s' % (code, json.dumps(d, ensure_ascii=False)[:220]))
     if code != 803:
         return {'state': 'waiting'}
-    raw = (d or {}).get('cookie') or ''          # 803 时票据就在这个字段里(是一整段 cookie 串)
+    raw = ((d or {}).get('cookie') or (d or {}).get('cookies')
+           or ((d or {}).get('data') or {}).get('cookie') or '')   # 803 时票据就在 cookie 字段里(一整段)
+    log('account: 网易云扫码确认到位(803), cookie 字段 %d 字节' % len(raw))
     ck = acct_parse_cookie(raw)
     if not ck:
         ent['state'] = 'failed'
