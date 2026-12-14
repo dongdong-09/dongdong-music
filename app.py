@@ -3713,35 +3713,54 @@ def ncm_profile(ck=None):
             'avatar': prof.get('avatarUrl') or '', 'vipType': int(prof.get('vipType') or 0)}
 
 
+def ncm_chain_id():
+    '''官方那张码里带的链路号, 形状: v1_unknown-<随机6位>_web_login_<毫秒时间戳>
+    (连开两次官方登录页实测: 第二段每次都变=随机, 尾段就是当次毫秒时间戳)'''
+    return 'v1_unknown-%d_web_login_%d' % (random.randint(100000, 999999), int(time.time() * 1000))
+
+
+def ncm_scan_url(key):
+    '''二维码里该编码的地址。必须是 APP 现在认的这条 —— 实测官方登录页画的就是它:
+      /st/platform/scanlogin?codekey=<unikey>&chainId=...&hdw_device=web&hdw_appid=web&hitExp=1
+    老写法 /login?codekey=<unikey> 已经不认了: 码和 key 都正常、轮询一直 801 等扫码,
+    APP 扫了不产生任何扫码事件(日志里连 802 都不会有)。'''
+    return ('https://music.163.com/st/platform/scanlogin?codekey=%s&chainId=%s'
+            '&hdw_device=web&hdw_appid=web&hitExp=1' % (key, ncm_chain_id()))
+
+
 def ncm_qr_new():
-    '''拿 unikey; 风控(-462)就退到 weapi'''
+    '''拿 unikey: 官方页走的是 weapi(加密)那条, 先走它; 失败再退老的明文接口'''
     s = ncm_session()
-    key, err = '', ''
+    key, err, via = '', '', ''
     try:
-        r = s.post('https://music.163.com/api/login/qrcode/unikey',
-                   data={'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
-        r.encoding = 'utf-8'
-        d = r.json()
-        key = (d or {}).get('unikey') or ''
-        if not key:
-            err = json.dumps(d, ensure_ascii=False)[:160]
+        d2 = ncm_weapi(s, '/login/qrcode/unikey', {'type': 1})
+        key = (d2 or {}).get('unikey') or ''
+        if key:
+            via = 'weapi'
+        else:
+            err = 'weapi: ' + json.dumps(d2, ensure_ascii=False)[:160]
     except Exception as e:
-        err = f'{type(e).__name__}: {e}'
+        err = f'weapi 失败 {type(e).__name__}: {e}'
     if not key:
         try:
-            d2 = ncm_weapi(s, '/login/qrcode/unikey', {'type': 1})
-            key = (d2 or {}).get('unikey') or ''
-            if not key:
-                err = (err + ' | weapi: ' + json.dumps(d2, ensure_ascii=False)[:160]).strip(' |')
+            r = s.post('https://music.163.com/api/login/qrcode/unikey',
+                       data={'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
+            r.encoding = 'utf-8'
+            d = r.json()
+            key = (d or {}).get('unikey') or ''
+            if key:
+                via = '明文接口(老路)'
+            else:
+                err = (err + ' | 明文: ' + json.dumps(d, ensure_ascii=False)[:160]).strip(' |')
         except Exception as e:
-            err = (err + f' | weapi 失败 {type(e).__name__}: {e}').strip(' |')
+            err = (err + f' | 明文失败 {type(e).__name__}: {e}').strip(' |')
     if not key:
         raise RuntimeError(f'网易云没给二维码（多为风控）: {err[:200]}')
-    png = acct_qr_png('https://music.163.com/login?codekey=' + key)
+    png = acct_qr_png(ncm_scan_url(key))
     if not png:
         raise RuntimeError('本机画不出二维码（缺 qrcode 库）')
     qid = acct_qr_new('netease', ttl=NCM_TTL, unikey=key, cookies=s.cookies.get_dict())
-    log(f'account: 网易云二维码已生成 {key[:12]}…')
+    log(f'account: 网易云二维码已生成 {key[:12]}…（{via}）')
     return qid, png
 
 
@@ -3756,22 +3775,23 @@ def ncm_qr_check(qid):
         return {'state': 'expired'}
     s = ncm_session(ent.get('cookies') or {})
     key = ent.get('unikey') or ''
-    d = {}
+    d, code = {}, None
     try:
-        r = s.post('https://music.163.com/api/login/qrcode/client/login',
-                   data={'key': key, 'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
-        r.encoding = 'utf-8'
-        d = r.json()
+        d2 = ncm_weapi(s, '/login/qrcode/client/login', {'key': key, 'type': 1})   # 官方页也是走 weapi
+        if isinstance(d2, dict) and d2.get('code'):
+            d, code = d2, d2.get('code')
     except Exception as e:
-        d = {'_err': f'{type(e).__name__}: {e}'}
-    code = (d or {}).get('code')
-    if code not in (800, 801, 802, 803):
+        d = {'_err': f'weapi {type(e).__name__}: {e}'}
+    if code is None:
         try:
-            d2 = ncm_weapi(s, '/login/qrcode/client/login', {'key': key, 'type': 1})
-            if isinstance(d2, dict) and d2.get('code'):
-                d, code = d2, d2.get('code')
-        except Exception:
-            pass
+            r = s.post('https://music.163.com/api/login/qrcode/client/login',
+                       data={'key': key, 'type': 1, 'timestamp': int(time.time() * 1000)}, timeout=15)
+            r.encoding = 'utf-8'
+            d = r.json()
+            code = (d or {}).get('code')
+        except Exception as e:
+            d = {'_err': f'明文 {type(e).__name__}: {e}'}
+            code = None
     if code == 800:
         ent['state'] = 'expired'
         return {'state': 'expired'}
