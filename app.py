@@ -3623,13 +3623,15 @@ def ncm_rsa(secret):
     return format(pow(num, int(NCM_PUBKEY, 16), int(NCM_MODULUS, 16)), 'x').zfill(256)
 
 
-def ncm_weapi(s, path, payload=None, timeout=15, headers=None):
+def ncm_weapi(s, path, payload=None, timeout=15, headers=None, out=None):
     text = json.dumps(payload or {}, ensure_ascii=False)
     secret = ''.join(random.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
                      for _ in range(16))
     data = {'params': ncm_aes(ncm_aes(text, NCM_NONCE), secret), 'encSecKey': ncm_rsa(secret)}
     r = s.post('https://music.163.com/weapi' + path, data=data, timeout=timeout, headers=headers or {})
     r.encoding = 'utf-8'
+    if out is not None:
+        out.append(r)                 # 调用方要看响应头(登录票据走 Set-Cookie, 不在 body 里)
     try:
         return r.json()
     except Exception:
@@ -3784,8 +3786,9 @@ def ncm_qr_check(qid):
     hd = {'X-loginMethod': 'QrCode', 'x-login-chain-id': ent.get('chain') or ''}
     payload = {'key': key, 'type': 1, 'noCheckToken': True, 'ydDeviceToken': ''}
     d, code = {}, None
+    holder = []
     try:
-        d2 = ncm_weapi(s, '/login/qrcode/client/login', payload, headers=hd)   # 官方页也是走 weapi
+        d2 = ncm_weapi(s, '/login/qrcode/client/login', payload, headers=hd, out=holder)   # 官方页也是走 weapi
         if isinstance(d2, dict) and d2.get('code'):
             d, code = d2, d2.get('code')
     except Exception as e:
@@ -3821,13 +3824,29 @@ def ncm_qr_check(qid):
         log('account: 网易云轮询异常 code=%s %s' % (code, json.dumps(d, ensure_ascii=False)[:220]))
     if code != 803:
         return {'state': 'waiting'}
+    # 票据不在响应体里: 官方前端是 credentials:"include", 803 带回来的 Set-Cookie 由浏览器 cookie 罐自动收
+    # (官方包里没有任何读 body.cookie 的代码)。requests 的 Session 同样自动存 Set-Cookie, 所以两边合并取。
     raw = ((d or {}).get('cookie') or (d or {}).get('cookies')
-           or ((d or {}).get('data') or {}).get('cookie') or '')   # 803 时票据就在 cookie 字段里(一整段)
-    log('account: 网易云扫码确认到位(803), cookie 字段 %d 字节' % len(raw))
+           or ((d or {}).get('data') or {}).get('cookie') or '')
+    jar = {}
+    try:
+        jar = dict(s.cookies.get_dict() or {})
+    except Exception as e:
+        log(f'  netease cookie jar 读取失败 {type(e).__name__}: {e}')
+    sc = 0
+    if holder:
+        try:
+            sc = len(holder[0].raw.headers.getlist('Set-Cookie'))
+        except Exception:
+            sc = 0
     ck = acct_parse_cookie(raw)
-    if not ck:
+    ck.update(jar)
+    log('account: 网易云扫码确认到位(803): body cookie %d 字节, Set-Cookie %d 条, 会话罐 %d 项 %s'
+        % (len(raw), sc, len(jar), sorted(jar.keys())[:12]))
+    if not ck.get('MUSIC_U'):
         ent['state'] = 'failed'
-        return {'state': 'failed', 'error': '扫码成功了，但没拿到票据（cookie 字段是空的）'}
+        return {'state': 'failed',
+                'error': ('扫码确认了，但没拿到登录票据（缺 MUSIC_U）' if ck else '扫码确认了，但一条 cookie 都没收到')}
     prof = ncm_profile(ck)
     if not prof:
         ent['state'] = 'failed'
