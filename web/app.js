@@ -361,6 +361,9 @@ const MINE_EMPTY = (p) => ({
   ready: false, loading: false, listsBusy: false, expire: false, account: null,
   created: [], fav: [], liked: null, dir: '', dirId: '', dirTracks: [], dirTotal: 0, dirMore: false, dailyOpen: false,
   daily: [], dailyDate: '', fm: [], played: 0, real: '', pool: new Map(),
+  // ent = 当前展开的内容入口(pl|daily|fm)；plTab = 歌单区在看「我创建的」还是「我收藏的」，
+  // plTabManual = 用户自己点过分类（点过就不再自动跳，见 renderMinePlTabs）
+  ent: 'pl', plTab: '', plTabManual: false,
   qr: null, qrEnd: 0, qrExpired: false, qrFail: false,
 });
 function mineState(p) { return S.mpStates[p] || (S.mpStates[p] = MINE_EMPTY(p)); }
@@ -612,7 +615,8 @@ function ensureCollectNote() {
   body.insertBefore(note, body.firstChild);
   return note;
 }
-/* 按平台模式收尾：酷我(collect) 只剩「酷我推荐」+ 曲目展开，登录/导入相关的一律不出现 */
+/* 按平台模式收尾：酷我(collect) 只剩「推荐歌单」+ 曲目展开，登录/账号/个人喜欢/创建/退出一律不出现。
+   分类条自己的显隐与选中交给 renderMinePlTabs，这里只管文案和 capability 收口。 */
 function paintMineMode(info) {
   const collect = info.mode === 'collect';
   const note = ensureCollectNote();
@@ -620,9 +624,8 @@ function paintMineMode(info) {
     note.textContent = info.cookieHint || '这个平台没有账号体系，这里放的是官方推荐歌单，点开就能听。';
     note.classList.toggle('hidden', !collect);
   }
-  // 「我创建的歌单」在 collect 模式没有数据来源（后端恒给空），整块不显示
-  const csec = mineCreatedSec(); if (csec) csec.classList.toggle('hidden', collect);
-  setBlockTitle(mineFavSec(), collect ? '酷我推荐' : '我收藏的歌单');
+  // 「我创建的」在 collect 模式没有数据来源（后端恒给空）：收掉这一类的入口与视图
+  paintMinePlTabLabels(info);
   const fEmpty = $('#mineFavEmpty');
   if (fEmpty) fEmpty.textContent = collect ? '酷我推荐暂时没取到。' : '这个账号还没有收藏的歌单。';
   const dsec = $('#mineDailySec'); if (dsec) dsec.classList.toggle('hidden', collect || info.supports.daily === false);
@@ -634,15 +637,18 @@ function paintMineMode(info) {
   if (collect) { const lrow = $('#mineLikedRow'); if (lrow) lrow.classList.add('hidden'); }
   // 账号卡（含「退出登录」）不在这里处理：collect 时 renderMine 已经把它整个摘出 DOM 了
 }
-/* 平台切换条：顺序固定 qq → netease → kugou → kuwo，小圆点亮=这个平台已登录 */
+/* 平台切换条：顺序固定 qq → netease → kugou → kuwo。
+   每颗都写出「当前」(选中的那颗) 与「已登录/未登录/免登录」(文字)，小圆点只当辅助标记 ——
+   状态不能只靠颜色区分。 */
 function renderMineTabs() {
   const box = $('#mineTabs');
   if (!box) return;
   const list = mpList();
   const sig = list.map(x => x.key + ':' + x.label + ':' + x.mark).join('|');
   if (box.dataset.sig !== sig) {                 // 标签变了才重建，平时只改状态，别把动效打碎
-    box.innerHTML = list.map(x => `<button class="mine-tab" type="button" data-p="${esc(x.key)}" role="tab">` +
-      `<i class="mt-dot" aria-hidden="true"></i><span class="mt-lbl">${esc(x.label)}</span></button>`).join('');
+    box.innerHTML = list.map(x => `<button class="mine-tab" type="button" data-p="${esc(x.key)}" role="tab" aria-selected="false">` +
+      `<i class="mt-dot" aria-hidden="true"></i><span class="mt-txt">` +
+      `<span class="mt-lbl">${esc(x.label)}</span><span class="mt-state"></span></span></button>`).join('');
     box.dataset.sig = sig;
     box.querySelectorAll('.mine-tab').forEach(b => b.onclick = () => switchMinePlatform(b.dataset.p));
   }
@@ -651,15 +657,98 @@ function renderMineTabs() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', on ? 'true' : 'false');
     const pi = mpInfo(p);
-    b.title = `${pi.label} · ${pi.mode === 'collect' ? '免登录（官方推荐歌单）' : (logged ? '已登录' : '未登录')}`;
+    const collect = pi.mode === 'collect';
+    b.title = `${pi.label} · ${collect ? '免登录（官方推荐歌单）' : (logged ? '已登录' : '未登录')}`;
     const dot = b.querySelector('.mt-dot');
     if (dot) dot.classList.toggle('on', logged);
+    const stx = b.querySelector('.mt-state');
+    if (stx) stx.textContent = (on ? '当前 · ' : '') + (collect ? '免登录' : (logged ? '已登录' : '未登录'));
   });
+}
+
+/* 只改元素开头那段文字，保住里面的计数节点（#mineCreatedN / #mineFavN） */
+function setLeadText(el, text) {
+  if (!el) return;
+  for (const n of el.childNodes) if (n.nodeType === 3 && n.nodeValue.trim()) { if (n.nodeValue !== text) n.nodeValue = text; return; }
+  el.insertBefore(document.createTextNode(text), el.firstChild);
+}
+/* 内容入口：按平台模式与能力给出口子；collect（酷我）只留推荐歌单 */
+function mineEnts(info) {
+  const collect = info.mode === 'collect';
+  const out = [{ k: 'pl', label: collect ? '推荐歌单' : '我的歌单' }];
+  if (!collect && info.supports.daily !== false) out.push({ k: 'daily', label: '每日推荐' });
+  if (!collect && info.supports.fm !== false) out.push({ k: 'fm', label: '私人FM' });
+  return out;
+}
+/* 第三行的入口条 + 「只展开一个内容区」。可用项变了才重建按钮，所以反复切换不会重复绑事件 */
+function renderMineEntr(info) {
+  const m = S.mine, box = $('#mineEntr');
+  if (!m || !box) return;
+  const list = mineEnts(info);
+  const sig = list.map(x => x.k + ':' + x.label).join('|');
+  if (box.dataset.sig !== sig) {
+    box.innerHTML = list.map(x => `<button class="me-btn" type="button" role="tab" data-ent="${esc(x.k)}">${esc(x.label)}</button>`).join('');
+    box.dataset.sig = sig;
+    box.querySelectorAll('.me-btn').forEach(b => b.onclick = () => mineSetEnt(b.dataset.ent));
+  }
+  if (!list.some(x => x.k === m.ent)) m.ent = list[0].k;    // 选中的入口这个平台没有 → 回第一个可用的
+  box.querySelectorAll('.me-btn').forEach(b => {
+    const on = b.dataset.ent === m.ent;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  ['pl', 'daily', 'fm'].forEach(k => {
+    const pane = $('#minePane' + k.charAt(0).toUpperCase() + k.slice(1));
+    if (pane) pane.classList.toggle('hidden', k !== m.ent);
+  });
+}
+/* 换内容入口：只动显示，不碰播放队列 */
+function mineSetEnt(k) {
+  const m = S.mine;
+  if (!m || !k || k === m.ent) return;
+  m.ent = k;
+  renderMine();
+  lgSync();
+}
+/* 歌单分类那两颗按钮的文字跟着平台模式走（collect 只剩「推荐歌单」） */
+function paintMinePlTabLabels(info) {
+  const collect = info.mode === 'collect';
+  const c = $('#minePlTabCreated'), f = $('#minePlTabFav'), bar = $('#minePlTabs');
+  if (c) c.classList.toggle('hidden', collect);
+  if (f) setLeadText(f, collect ? '推荐歌单' : '我收藏的');
+  if (bar) bar.classList.toggle('hidden', collect);          // 只剩一类，分类条没意义
+}
+/* 歌单区在看哪一类：每平台各记一份；首次进入若创建为空且收藏非空就直接给收藏，
+   用户自己点过之后 plTabManual=true，之后一律照用户的选择，不再自动跳。 */
+function renderMinePlTabs() {
+  const m = S.mine;
+  if (!m) return;
+  const info = mpInfo(m.key || S.mp);
+  const collect = info.mode === 'collect';
+  paintMinePlTabLabels(info);
+  if (collect) m.plTab = 'fav';
+  else if (!m.plTabManual) m.plTab = (!m.created.length && m.fav.length) ? 'fav' : 'created';
+  else if (m.plTab !== 'created' && m.plTab !== 'fav') m.plTab = 'created';
+  const showCreated = !collect && m.plTab === 'created';
+  const vc = $('#minePlViewCreated'), vf = $('#minePlViewFav');
+  if (vc) vc.classList.toggle('hidden', !showCreated);
+  if (vf) vf.classList.toggle('hidden', showCreated);
+  const c = $('#minePlTabCreated'), f = $('#minePlTabFav');
+  if (c) { c.classList.toggle('on', showCreated); c.setAttribute('aria-selected', showCreated ? 'true' : 'false'); }
+  if (f) { f.classList.toggle('on', !showCreated); f.setAttribute('aria-selected', showCreated ? 'false' : 'true'); }
+}
+function mineSetPlTab(k) {
+  const m = S.mine;
+  if (!m || k === m.plTab) return;
+  m.plTab = k; m.plTabManual = true;      // 手动选过 → 不再自动跳
+  renderMinePlTabs();
+  lgSync();
 }
 /* 切平台：换一份状态 → 重渲染 → 这个平台还没对齐过服务端状态就按需拉一次 */
 function switchMinePlatform(p) {
   if (!p || p === S.mp || !mpList().some(x => x.key === p)) return;
   stopQrPoll();
+  closeMineMenu();
   const old = S.mine;
   if (old) { old.qr = null; old.qrEnd = 0; old.qrExpired = false; old.qrFail = false; }   // 走的时候二维码那一摊收干净
   const ta = $('#mineCookieText'); if (ta) ta.value = '';      // 别把上一个平台的 Cookie 发到别的平台去
@@ -694,6 +783,7 @@ function renderMine() {
   const login = mineMount('mineLogin', !collect, 'mineBody');
   mineMountAccount(!collect);
   paintMineSkin(info);
+  renderMineEntr(info);          // 第三行的入口条（能力决定有几颗；选中项失效会自己回落到第一个）
   $('#mineLoading').classList.add('hidden');
   const body = $('#mineBody');
   // collect 模式免登录：不收登录卡，直接把数据体当"已登录"渲染（退出登录也没有）
@@ -717,6 +807,8 @@ function renderMine() {
   renderMineCards($('#mineCreated'), $('#mineCreatedEmpty'), m.created, 'created');
   $('#mineCreatedN').textContent = m.created.length ? `${m.created.length} 张` : '—';
   renderMineCards($('#mineFav'), $('#mineFavEmpty'), m.fav, 'fav');
+  $('#mineFavN').textContent = m.fav.length ? `${m.fav.length} 张` : '—';
+  renderMinePlTabs();            // 分类：每平台各记一份；首次「创建空 + 收藏非空」直接给收藏
 
   if (m.liked) {
     const lk = m.liked;
@@ -725,16 +817,11 @@ function renderMine() {
         <div class="mine-like-cover">${lk.cover ? '' : '♥'}</div>
         <div class="mine-like-main">
           <h3>${esc(lk.name || '我喜欢的音乐')}</h3>
-          <p class="muted">${lk.trackCount == null ? '—' : lk.trackCount + ' 首'}${lk.dirid ? ' · dirid ' + esc(String(lk.dirid)) : ''} · 手机上加过心的都在这儿</p>
-          <div class="row mine-open">
-            <span class="muted grow">点右边的「展开曲目」在页里翻，不用跳走。</span>
-            <button class="ghost" id="mineLikedRefresh">刷新</button>
-          </div>
+          <p class="muted">${lk.trackCount == null ? '—' : lk.trackCount + ' 首'} · 手机上点过心的都在这儿</p>
         </div>
       </div>`;
     const lkCv = $('#mineLikedCards .mine-like-cover');
     if (lkCv && lk.cover) lkCv.style.backgroundImage = `url("${lk.cover}")`;
-    const dl = $('#mineLikedRefresh'); if (dl) dl.onclick = () => loadMineLists();
   } else {
     $('#mineLikedCards').innerHTML = '<div class="card glass"><h3>我喜欢的音乐</h3><p class="muted">这个账号下没读到「我喜欢」。</p></div>';
   }
@@ -744,12 +831,12 @@ function renderMine() {
   if (m.liked) {
     $('#mineLikedInfo').textContent = m.dir === 'liked'
       ? `已展开 ${m.dirTracks.length}${m.dirTotal ? ' / ' + m.dirTotal : ''} 首`
-      : `共 ${m.liked.trackCount == null ? '—' : m.liked.trackCount} 首，点「展开曲目」在页里看`;
+      : `共 ${m.liked.trackCount == null ? '—' : m.liked.trackCount} 首`;
     $('#mineLikedRow').classList.remove('hidden');
   } else {
     $('#mineLikedRow').classList.add('hidden');
   }
-  $('#mineLikedOpen').textContent = (m.dir === 'liked' && m.dirTracks.length && !m.dirMore) ? '收起' : '展开曲目';
+  $('#mineLikedOpen').textContent = (m.dir === 'liked' && m.dirTracks.length) ? '收起' : '展开曲目';
 
   renderMineDaily();
   renderMineFm();
@@ -886,7 +973,7 @@ function renderMineDaily() {
   const m = S.mine;
   renderMineRows($('#mineDailyList'), m.daily);
   $('#mineDailyN').textContent = m.daily.length ? `${m.dailyDate ? m.dailyDate + ' · ' : ''}${m.daily.length} 首` : '—';
-  $('#mineDailyInfo').textContent = m.daily.length ? `今天挑了 ${m.daily.length} 首，点「展开曲目」看列表。` : '每日推荐还没读到（重新进一次这一页会再试）。';
+  $('#mineDailyInfo').textContent = m.daily.length ? `今天挑了 ${m.daily.length} 首` : '今天这份还没读到，点右上「刷新」重试。';
   $('#mineDailyList').classList.toggle('hidden', !m.dailyOpen || !m.daily.length);
   $('#mineDailyOpen').textContent = m.dailyOpen ? '收起' : '展开曲目';
 }
@@ -991,6 +1078,38 @@ $('#mineLogout').onclick = async () => {
   toast(`已退出 ${info.label}账号`);
   loadMine();
 };
+
+/* ---- 第二行的账号菜单 / 刷新 / 歌单分类 ----
+   退出登录本身还是原来那个 #mineLogout，只是从按钮挪进了菜单里。 */
+function closeMineMenu() {
+  const mn = $('#mineMenu'), btn = $('#mineMenuBtn');
+  if (mn && !mn.classList.contains('hidden')) mn.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+function toggleMineMenu() {
+  const mn = $('#mineMenu'), btn = $('#mineMenuBtn');
+  if (!mn) return;
+  const open = mn.classList.contains('hidden');
+  mn.classList.toggle('hidden', !open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+$('#mineMenuBtn').onclick = e => { e.stopPropagation(); toggleMineMenu(); };
+$('#mineMenu').onclick = e => { if (e.target.closest && e.target.closest('#mineLogout')) closeMineMenu(); };
+document.addEventListener('click', e => { if (!(e.target.closest && e.target.closest('#mineAccount'))) closeMineMenu(); });
+/* 刷新：重读一次这个平台的账号状态 + 歌单 / 每日推荐 / 私人FM */
+$('#mineRefreshBtn').onclick = async () => {
+  const m = S.mine;
+  if (!m) return;
+  try { await mineFetchStatus(false); renderMine(); }
+  catch (e) { toast('账号状态读取失败: ' + e.message); }
+  await loadMineLists(m);
+  if (!mineIsCollect(m.key)) {
+    if (mpInfo(m.key).supports.daily !== false) loadMineDaily(m).then(() => { if (m === S.mine) renderMine(); });
+    if (mpInfo(m.key).supports.fm !== false) loadMineFm(MINE_FM_N, m);
+  }
+};
+$('#minePlTabCreated').onclick = () => mineSetPlTab('created');
+$('#minePlTabFav').onclick = () => mineSetPlTab('fav');
 
 /* ---- 点歌：走和推荐页一样的入口（歌名+歌手 → 各平台解析 → 播放） ---- */
 async function playMineTrack(t, el) {
@@ -2668,7 +2787,7 @@ function keyHint(text) {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     keyHint('Esc 关闭 / 退出');
-    closeCtx(); closeModal(false);
+    closeCtx(); closeModal(false); closeMineMenu();
     if ($('#qDrawer').classList.contains('open')) { toggleQueue(false); return; }
   }
   if (e.key === 'Escape' && S.fs) { closeFs(); return; }

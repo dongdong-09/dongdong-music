@@ -239,6 +239,8 @@ body.liquid-on .topic,
   transition: color .2s var(--ease), transform .24s var(--spring), background .3s var(--ease);
 }
 .nav-item svg { width: 19px; height: 19px; flex: 0 0 19px; }
+/* 侧栏标签自适应：字长了就地省略，不撑破 244px 的侧栏（侧栏宽度不动） */
+.nav-lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-item:hover { color: var(--ink); background: rgba(255, 255, 255, .05); transform: translateX(3px); }
 /* [本地补丁] 选中态交给一条会滑动的底(原来每个按钮各自带背景 ⇒ 切换瞬切, 一点过渡都没有) */
 .nav-pill {
@@ -1238,6 +1240,51 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 .mine-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
 .mine-sec { display: flex; flex-direction: column; gap: 10px; }
 
+/* 平台条：一颗 tab 里两行 —— 平台名 + 「当前 · 已登录」文字。
+   状态一律用文字说清，颜色和小圆点只是辅助。 */
+.mine-tab .mt-txt { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; line-height: 1.2; }
+.mine-tab .mt-state { font-size: 11px; color: var(--ink-mute); }
+.mine-tab.on .mt-state { color: var(--accent3); }
+
+/* 第三行·内容入口条（和平台条同一套观感） */
+.mine-entr { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px; border-radius: 16px; }
+.me-btn {
+  padding: 8px 16px; border: 0; border-radius: 12px; background: none; color: var(--ink-dim);
+  font: inherit; font-size: 13.5px; cursor: pointer; white-space: nowrap;
+  transition: color 200ms var(--ease), background 200ms var(--ease), box-shadow 200ms var(--ease),
+              transform 280ms var(--spring-soft);
+}
+.me-btn:hover { color: var(--ink); background: rgba(255, 255, 255, .06); }
+.me-btn:active { transform: scale(.975); transition-duration: 90ms; }
+.me-btn.on { color: #fff; background: rgba(139, 92, 246, .20); box-shadow: inset 0 0 0 1px rgba(139, 92, 246, .42); }
+
+/* 内容区：一次只展开一块 */
+.mine-pane { display: flex; flex-direction: column; gap: 14px; }
+
+/* 歌单分类：我创建的（N） / 我收藏的（N） */
+.mine-pltabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mp-tab {
+  display: flex; align-items: center; gap: 8px; padding: 6px 14px; border: 0; border-radius: 11px;
+  background: rgba(255, 255, 255, .04); color: var(--ink-dim); font: inherit; font-size: 13px; cursor: pointer;
+  white-space: nowrap;
+  transition: color 200ms var(--ease), background 200ms var(--ease), box-shadow 200ms var(--ease);
+}
+.mp-tab:hover { color: var(--ink); background: rgba(255, 255, 255, .08); }
+.mp-tab.on { color: #fff; background: rgba(139, 92, 246, .18); box-shadow: inset 0 0 0 1px rgba(139, 92, 246, .38); }
+.mp-tab .muted { font-size: 12px; }
+
+/* 账号菜单（退出登录收在这里） */
+.mine-acts { position: relative; }
+.mine-menu-btn { display: flex; align-items: center; gap: 6px; }
+.mine-menu-btn .ml-caret { transition: transform .22s var(--arrive); }
+.mine-menu-btn[aria-expanded="true"] .ml-caret { transform: rotate(180deg); }
+.mine-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 5; min-width: 148px; padding: 6px;
+  border-radius: 12px; border: 1px solid var(--line-strong); background: rgba(18, 18, 24, .94);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .5); display: flex; flex-direction: column;
+}
+.mine-menu .ghost { justify-content: flex-start; text-align: left; }
+
 /* 曲目列表：沿用 .row.track 的观感，但少两列（没有勾选框 / 体积） */
 #view-mine .list.mine-tracks { transform: none !important; will-change: auto !important; }
 #view-mine .row.mine-track { grid-template-columns: 44px minmax(0, 1fr) 58px 84px; cursor: pointer; }
@@ -1247,7 +1294,10 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 #view-mine .row.mine-track.pending .name::after {
   content: '解析中…'; margin-left: 8px; font-size: 11.5px; font-weight: 400; color: var(--accent3);
 }
-.mine-open { align-items: center; gap: 10px; }
+/* .row 本体是 grid：里面的说明文字和两颗按钮会各占一行（三行大条，很难看）。
+   这两条操作栏本来就该是一行，改成 flex + 右边的按钮组。 */
+.mine-open { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mine-open .ghost { flex: 0 0 auto; }
 .mine-fm { border-radius: 18px; padding: 14px 18px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .mine-fm .fm-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .mine-fm .fm-txt b { font-size: 15px; }
