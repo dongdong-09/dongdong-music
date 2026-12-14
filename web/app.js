@@ -2068,6 +2068,7 @@ $('#sizeSel').onchange = e => { S.size = +e.target.value; remember('size', S.siz
 /* 列表同步: 内容签名变了就原地重填(解析中 -> 可试听 不用等切页刷新), 并闪一下 */
 function syncList(box, items, opts) {
   const seen = new Set();
+  const target = [];
   items.forEach((it, idx) => {
     const k = opts.key(it, idx);
     seen.add(k);
@@ -2088,15 +2089,27 @@ function syncList(box, items, opts) {
       }
     }
     if (opts.update) opts.update(el, it, idx);
+    target.push(el);
   });
   [...box.children].forEach(el => { if (el.dataset.k && !seen.has(el.dataset.k)) el.remove(); });
+  /* 按目标位置挪动节点(默认关: 只有声明 reorder 的列表才重排)。
+     用 insertBefore 只移动位置不对的那些节点: 节点身份不变 ⇒ 勾选/焦点/滚动位置都保住,
+     也不会像整页重画那样把正在播放的高亮、懒加载观察器丢掉。 */
+  if (opts.reorder) {
+    let cursor = box.firstChild;
+    for (const el of target) {
+      if (el === cursor) { cursor = cursor.nextSibling; continue; }
+      box.insertBefore(el, cursor);
+    }
+  }
 }
 /* 一行网络歌曲的内容指纹: 后端把 pending 升级成可试听时, 指纹变化 -> 重填 */
 const resolvingOf = it => !!(it.resolving || S.resolving.has(it.sid));
 const trackSig = it => [it.pending, it.defer, resolvingOf(it), it.stream, it.unavailable,
-  it.ext, it.size, it.lossless, it.duration, it.coverUrl, it.sourceLabel].join('|');
+  it.ext, it.size, it.lossless, it.duration, it.coverUrl, it.sourceLabel, it.orig].join('|');
 const trackOpts = () => ({
   key: it => it.sid, sig: trackSig,
+  reorder: true,                                   // 搜索列表按稳定键重排(其它列表不声明 = 维持旧行为)
   render: (it, i) => trackRow(it, i),
   refill: (el, it) => fillTrackRow(el, it),
   update: (el, it) => {
@@ -2123,6 +2136,7 @@ function fillTrackRow(el, it) {
     <div class="col-main">
       <div class="name">${esc(it.name || '未知歌曲')}
         ${stateTag}
+        ${it.orig === true ? '<i class="tag ori">原唱</i>' : ''}
         ${it.stream ? '<i class="tag play">可试听</i>' : ''}
       </div>
       <div class="sub">${esc(it.singer || '未知歌手')}${it.album ? ' · ' + esc(it.album) : ''} · ${esc(it.sourceLabel || it.source || '')}</div>
@@ -2337,6 +2351,7 @@ function newSearchOp(label, kw, srcs, n) {
   stopSearchOp(true);
   S.opSeq += 1;
   const o = { seq: S.opSeq, label: label || '', kw: kw || '', srcs: (srcs || []).slice(), n: n || 0,
+              kind: kw ? 'search' : 'job',
               jid: '', pollTimer: null, listTimer: null, softTimer: null, fails: 0, soft: false,
               dead: false, err: '', t0: Date.now() };
   S.op = o;
@@ -2384,6 +2399,8 @@ function startJobPolling(jid, interval, op) {
     op.fails = 0;
     S.results = d.results || [];
     S.label = d.label || d.keyword || '';
+    // 深链/刷新恢复进来的搜索任务: 后端会告诉我们关键词, 这样排序依据还是"提交时的关键词"
+    if (!op.kw && d.kind === 'search' && d.keyword) { op.kw = d.keyword; op.kind = 'search'; }
     const st = srcStats(d);
     const done = !!d.done;
     setStatus(done ? `完成 · ${S.results.length} 条`
@@ -2399,11 +2416,143 @@ function startJobPolling(jid, interval, op) {
   };
   tick();
 }
-function visibleResults() {
+/* ============================ 关键词搜索的稳定排序 ============================
+   实际能取到的字段(第 4 轮先核对过, 别假定都存在):
+     name/singer/album/durationS/source/sourceLabel/uid —— 一直有(uid = 稳定标识)
+     rank —— 该歌在本平台本次返回列表里的下标 = 平台自己的相关度名次
+     pop/popKind —— 只有平台真的给了可比热度才是数字, 否则 null(不拿时长/码率/返回次序冒充热度)
+     orig —— 只有可靠元数据能确认"原唱标准版"才 true、确认不是才 false, 其余 null(缺证据不贴标)
+   分级比较: 每一级是元组里固定的一格, 不做加权总分 ⇒ 比较关系可传递(A>B,B>C ⇒ A>C)。
+     1 意图: 歌名精确/部分/不中 → 点名歌手是否满足 → 点名版本是否满足
+     2 作品: 已确认原唱标准版 → 未确认/普通版 → 非点名的现场/翻唱/伴奏/变速等版本
+     3 热度: 只有同批热度口径完全一致(同 popKind 且覆盖过半)才按热度比; 否则退回
+             "平台内原始名次 + 固定音源顺序"稳定交错。缺热度是降级策略, 不伪造。
+     4 兜底: uid(稳定标识), 绝不用返回先后
+   排序只作用于关键词搜索; 榜单/推荐/歌单保持各自顺序。 */
+const VER_MARKS = [
+  [/^(live|演唱会|现场|现场版|live版|不插电|unplugged)$/i, 'live'],
+  [/^(伴奏|纯伴奏|纯音乐|instrumental|off ?vocal|karaoke|伴唱)$/i, 'inst'],
+  [/^(翻唱|cover|女声翻唱|男声翻唱)$/i, 'cover'],
+  [/^(remix|混音|dj|dj版|电音版)$/i, 'remix'],
+  [/^(加速|慢速|变速|调教|sped ?up|slowed)$/i, 'speed'],
+  [/^(女声版|男声版|温柔女声版|童声版|钢琴版|吉他版|纯享版|片段|剪辑版|demo|试听版|铃声版)$/i, 'variant'],
+  // 括号里以"版"结尾的短标记(女声独唱版/温柔女声版/剧场版…): 只认括号段或独立词, 不认歌名里的字
+  [/^[^()（）\[\]【】]{1,8}版$/, 'variant'],
+];
+const STD_MARKS = new Set(['live', 'inst', 'cover', 'remix', 'speed', 'variant']);
+const hwAscii = s => s.replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+const normText = s => hwAscii(String(s == null ? '' : s))
+  .replace(/[\u3000\s]+/g, ' ').replace(/[‘’“”]/g, "'").trim().toLowerCase();
+/* 版本词只在"括号里或独立词"里认: 歌名本身自带的字不算版本, 标题里自称"原唱"更不算可靠证据 */
+function verTagsOf(text) {
+  const out = new Set();
+  const t = hwAscii(String(text == null ? '' : text));
+  const segs = [];
+  t.replace(/[(（\[【]([^)）\]】]*)[)）\]】]/g, (m, g) => { segs.push(g); return ' '; })
+   .split(/[\s,，、/·\-–—]+/).forEach(x => segs.push(x));
+  segs.forEach(seg => {
+    const s = normText(seg);
+    if (!s || s.length > 12) return;
+    for (const [re, tag] of VER_MARKS) if (re.test(s)) { out.add(tag); return; }
+  });
+  return out;
+}
+const titleKey = name => normText(String(name == null ? '' : name)
+  .replace(/[(（\[【][^)）\]】]*[)）\]】]/g, ' ').replace(/[\s·\-–—]+/g, ''));
+/* 关键词里哪部分是歌手、哪部分是歌名、点名了哪个版本(歌手=出现在本批某个歌手字段里的词) */
+function intentModel(kw, items) {
+  const toks = normText(kw).split(/[\s,，、/]+/).filter(Boolean);
+  const ver = new Set();
+  toks.forEach(t => verTagsOf(t).forEach(v => ver.add(v)));
+  const body = toks.filter(t => !verTagsOf(t).size);
+  const singers = new Set();
+  body.forEach(t => { if (items.some(it => normText(it.singer).includes(t))) singers.add(t); });
+  const titleToks = body.filter(t => !singers.has(t));
+  return { ver, singers, titleToks, kwTitle: titleToks.join('') };
+}
+function popModeOf(items) {
+  const withPop = items.filter(it => typeof it.pop === 'number' && it.popKind);
+  const kinds = new Set(withPop.map(it => it.popKind));
+  if (kinds.size === 1 && withPop.length >= Math.max(2, Math.ceil(items.length / 2))) {
+    return { mode: 'pop', kind: [...kinds][0], withPop: withPop.length, total: items.length };
+  }
+  return { mode: 'rank', mixed: kinds.size > 1, kinds: [...kinds], withPop: withPop.length, total: items.length };
+}
+const srcOrderIdx = () => { const m = new Map(); (S.sources || []).forEach((s, i) => m.set(s.id, i)); return m; };
+/* 只给关键词搜索排序: 榜单/推荐/歌单有自己的顺序, 一律不碰 */
+const sortActive = () => !!(S.op && S.op.kind === 'search' && S.op.kw);
+function searchOrder(items) {
+  const list = items.slice();                         // 副本: 绝不原地改动 S.results
+  if (!sortActive() || list.length < 2) { S.popMode = { mode: 'off', total: list.length }; return list; }
+  const im = intentModel(S.op.kw, list);
+  const pm = popModeOf(list);
+  S.popMode = pm;
+  const srcIdx = srcOrderIdx();
+  const keyOf = it => {
+    const nm = normText(it.name), tk = titleKey(it.name);
+    const nameTier = !im.titleToks.length ? 0
+      : (im.kwTitle && tk === im.kwTitle) ? 0
+        : im.titleToks.every(t => nm.includes(t) || tk.includes(t)) ? 1 : 2;
+    const singerTier = !im.singers.size ? 0
+      : ([...im.singers].every(t => normText(it.singer).includes(t)) ? 0 : 2);
+    const vt = verTagsOf(it.name);
+    const verTier = !im.ver.size ? 0 : ([...im.ver].every(v => vt.has(v)) ? 0 : 2);
+    const nonStd = [...vt].some(v => STD_MARKS.has(v));
+    const origTier = (it.orig === true && !nonStd) ? 0 : 1;        // 1 = 未确认或普通版
+    const verPenalty = im.ver.size ? (verTier === 0 ? 0 : 1) : (nonStd ? 1 : 0);
+    let popFlag = 0, popVal = 0;
+    if (pm.mode === 'pop') {
+      const has = typeof it.pop === 'number' && it.popKind === pm.kind;
+      popFlag = has ? 0 : 1;                                       // 缺热度的降级到后面, 不伪造数值
+      popVal = has ? -it.pop : 0;
+    }
+    const rank = (typeof it.rank === 'number' && it.rank >= 0) ? it.rank : 9999;
+    const so = srcIdx.has(it.source) ? srcIdx.get(it.source) : 999;
+    return [nameTier, singerTier, verTier, origTier, verPenalty, popFlag, popVal, rank, so, String(it.uid || it.sid || '')];
+  };
+  const cache = new Map();
+  const k = it => { let v = cache.get(it); if (!v) { v = keyOf(it); cache.set(it, v); } return v; };
+  list.sort((a, b) => {
+    const ka = k(a), kb = k(b);
+    for (let i = 0; i < ka.length; i++) {
+      if (ka[i] < kb[i]) return -1;
+      if (ka[i] > kb[i]) return 1;
+    }
+    return 0;
+  });
+  return list;
+}
+function filterResults() {
   if (S.filter === 'lossless') return S.results.filter(r => r.lossless);
   if (S.filter === 'playable') return S.results.filter(r => r.stream);
-  return S.results;                                  // 全部: 待解析/不可用的也照原样列出来
+  return S.results.slice();                            // 全部: 待解析/不可用的也照原样列出来
 }
+/* 过滤 + 排序后的有序副本: renderResults / 点歌 / #playAll / 自动接歌 共用同一个顺序 */
+function visibleResults() {
+  return searchOrder(filterResults());
+}
+/* 行号(--i 与 data-idx)跟着重排后的位置走 */
+function syncRowIdx(box) {
+  [...box.children].forEach((el, i) => {
+    if (el.dataset.idx !== String(i)) el.dataset.idx = String(i);
+    if (i < 10) el.style.setProperty('--i', String(i)); else el.style.removeProperty('--i');
+  });
+}
+/* 只读探针: 给验收脚本和排查用, 不改任何状态 */
+window.ddOrderProbe = () => {
+  const items = visibleResults();
+  return {
+    keyword: (S.op && S.op.kw) || '',
+    popMode: S.popMode || null,
+    filter: S.filter,
+    sorted: items.map(it => it.sid),
+    dom: [...document.querySelectorAll('#results .row')].map(el => el.dataset.k),
+    playable: items.filter(r => r.stream).map(r => r.sid),
+    arrival: S.results.map(it => it.sid),          // S.results 的到达顺序: 排序不该动它
+    detail: items.map(it => ({ sid: it.sid, name: it.name, singer: it.singer, rank: it.rank,
+                               pop: it.pop, popKind: it.popKind, orig: it.orig, stream: !!it.stream })),
+  };
+};
 function applyFilter(key) {
   S.filter = key || 'all';
   remember('filter', S.filter);                      // 记住用户选的筛选, 下次进来还是它
@@ -2412,9 +2561,10 @@ function applyFilter(key) {
 }
 function renderResults() {
   const box = $('#results');
-  const items = visibleResults();
+  const items = visibleResults();                    // 有序副本(排序只作用于关键词搜索)
   syncList(box, items, trackOpts());
   ensureLazyObs();
+  syncRowIdx(box);
   if (items.length) { $('#resEmpty').classList.add('hidden'); return; }
   if (S.results.length) resultEmptyFiltered(S.results.length);   // 有结果, 是这个筛选下看不到
 }

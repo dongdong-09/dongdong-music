@@ -703,6 +703,88 @@ def stable_uid(source, identifier, name, singer, album=''):
     return f'{source}:#{hashlib.md5(seed.encode("utf-8")).hexdigest()[:16]}'
 
 
+# ---------------------------------------------------------------- 排序依据 (第 4 轮)
+# 前端要"原唱优先、同档看热度、稳定排序", 下面几个字段一律直读平台自己的原始搜索条目:
+# 平台没有的就是 None。不拿时长/码率/文件名/返回次序冒充热度, 也不拿发行时间/标题自称"原唱"猜原唱。
+# 三源实测口径(第 4 轮探针 5 关键词 × 10 行, 只列真有的):
+#   酷狗   OwnerCount 整数(观测 433~2363864) -> kugou_owner_count; (另有更粗的 HeatLevel 1~6, 没采用)
+#   网易云 pop 浮点 0~100 热度分 -> netease_pop
+#   QQ     搜索条目里没有任何数值热度(hotness 只有文字标签, relainfo 分数恒 0, page_rank 恒 0) -> None
+def _raw_row(song):
+    '''平台自己的那条原始搜索结果: 库把它整行原样挂在 raw_data['search'] 上(三源都是这么做的)'''
+    data = getattr(song, 'raw_data', None)
+    row = data.get('search') if isinstance(data, dict) else None
+    return row if isinstance(row, dict) else None
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def platform_pop(source, song):
+    '''(pop, popKind): 平台自带、同源内可比的数值热度。不同源口径不同, 各自带自己的 popKind,
+    前端只在 popKind 相同时才跨源比。平台没给 -> (None, None)'''
+    row = _raw_row(song)
+    if not row:
+        return (None, None)
+    if source == 'KugouMusicClient':
+        v = row.get('OwnerCount')                 # 酷狗搜索条目自带: 整数
+        return (int(v), 'kugou_owner_count') if _is_num(v) else (None, None)
+    if source == 'NeteaseMusicClient':
+        v = row.get('pop')                        # 网易云搜索条目自带: 0~100 热度分
+        return (float(v), 'netease_pop') if _is_num(v) else (None, None)
+    # QQMusicClient: 搜索条目里没有数值热度(hotness/vec_hotness 都是文字标签), 只能是 None
+    return (None, None)
+
+
+def platform_orig(source, song):
+    '''True = 平台元数据明确"这行就是原唱条目"; False = 平台明确标了翻唱/非原唱版本; 其余 None。
+    只读平台自己的标记, 不用热度/发行时间/标题自称去推断。
+    酷狗: IsOriginal(0/1), 缺失时退到 trans_param.is_original(1=原唱)
+    网易云: originCoverType(1=原唱, 2=翻唱, 3=改编/其他版本, 0=平台没标 -> None),
+            另外 originSongSimpleData 指向"另一首歌"时也判 False
+    QQ: 搜索条目里没有原唱/翻唱标记 -> None'''
+    row = _raw_row(song)
+    if not row:
+        return None
+    if source == 'KugouMusicClient':
+        v = row.get('IsOriginal')
+        if _is_num(v):
+            return bool(int(v))
+        tp = row.get('trans_param')
+        v = tp.get('is_original') if isinstance(tp, dict) else None
+        return True if _is_num(v) and int(v) == 1 else None
+    if source == 'NeteaseMusicClient':
+        v = row.get('originCoverType')
+        if _is_num(v):
+            if int(v) == 1:
+                return True
+            if int(v) in (2, 3):
+                return False
+        osd = row.get('originSongSimpleData')
+        if isinstance(osd, dict) and osd.get('songId') and str(osd.get('songId')) != str(row.get('id') or ''):
+            return False                          # 平台自己挂了"原曲"信息 -> 这行是别人的版本
+        return None
+    return None
+
+
+def sort_field_diag(items):
+    '''diag 用: 本源本次返回的每一行里, rank/pop/orig 各有多少条真有值(全是从平台原始条目读的)'''
+    d = {'rank_ok': 0, 'rank_null': 0, 'pop_hits': 0, 'pop_null': 0,
+         'orig_true': 0, 'orig_false': 0, 'orig_null': 0, 'pop_kinds': {}}
+    for it in items:
+        d['rank_ok' if _is_num(it.get('rank')) else 'rank_null'] += 1
+        if _is_num(it.get('pop')):
+            d['pop_hits'] += 1
+            k = str(it.get('popKind') or '')
+            d['pop_kinds'][k] = d['pop_kinds'].get(k, 0) + 1
+        else:
+            d['pop_null'] += 1
+        o = it.get('orig')
+        d['orig_true' if o is True else 'orig_false' if o is False else 'orig_null'] += 1
+    return d
+
+
 def song_to_item(song, source, sid=None):
     sid = sid or nextid('s')
     with ST.lock:
@@ -713,10 +795,18 @@ def song_to_item(song, source, sid=None):
     dur = clean_text(getattr(song, 'duration', ''))
     if not dur and getattr(song, 'duration_s', None):
         dur = f'{int(song.duration_s) // 60}:{int(song.duration_s) % 60:02d}'
+    pop, pop_kind = platform_pop(source, song)
+    rank = getattr(song, '_rank', None)
     item = {
         'sid': sid,
         'uid': stable_uid(source, getattr(song, 'identifier', ''), getattr(song, 'song_name', ''),
                           getattr(song, 'singers', ''), getattr(song, 'album', '')),
+        # 排序依据(第 4 轮): rank = 该歌在"本源本次返回列表"里的 0 基下标(平台相关度顺序, 库只滤掉没直链的行、不重排)
+        # pop/popKind = 平台自带热度数值 + 口径名; orig = 平台原唱标记(True/False/None) —— 拿不到真值就是 None
+        'rank': int(rank) if _is_num(rank) else None,
+        'pop': pop,
+        'popKind': pop_kind,
+        'orig': platform_orig(source, song),
         'name': clean_text(getattr(song, 'song_name', '')),
         'singer': clean_text(getattr(song, 'singers', '')),
         'album': clean_text(getattr(song, 'album', '')),
@@ -788,10 +878,12 @@ def _search_one(job, source, keyword, size):
         meta_diag = {}
         items = _raw_search(source, keyword, size, with_meta=True, diag=meta_diag)
         added = meta_kept = 0
+        made = []
         with ST.lock:
             index = job.setdefault('index', {})
             for song in items:
                 item = song_to_item(song, source)
+                made.append(item)
                 if merge_unique(job['results'], index, item):
                     added += 1
                     if getattr(song, '_meta_only', False):
@@ -800,6 +892,8 @@ def _search_one(job, source, keyword, size):
         if job.get('diag') is not None:
             job['diag'][source] = {'raw': len(items), 'added': added, 'dup': max(0, len(items) - added),
                                    'sec': round(time.time() - t0, 1), 'state': job['progress'][source]}
+            # 第 4 轮: 排序依据的实数(这几条全是平台原始条目里读出来的, 没编的)
+            job['diag'][source].update(sort_field_diag(made))
             if meta_diag:
                 job['diag'][source].update(meta_diag)
                 job['diag'][source]['meta_kept'] = meta_kept
@@ -1423,9 +1517,27 @@ def merge_unique(results, index, item):
     old = results[old_idx]
     if _quality(item) > _quality(old):
         keep = old.get('coverUrl') if str(old.get('coverUrl', '')).startswith('/api/cover') else ''
+        # [第 4 轮修] 覆盖前先把"关于这首录音的可信标记"和来源痕迹留住:
+        #   1) orig 说的是这首录音本身(平台元数据给的), 跨源覆盖时不该丢 —— 来行没带就保留旧行的真值
+        #   2) alts 记下被覆盖掉的那一行来自哪个源(只做追溯, 前端排序不用), 免得"哪一源挤掉了谁"查不到
+        #   注意: 不搬 pop/popKind —— 那是各源自己的计数口径, 搬家会让"同一口径才比较"失效
+        carry_orig = old.get('orig') if item.get('orig') is None else None
+        alts = list(old.get('alts') or [])
+        if old.get('source') and old.get('source') != item.get('source'):
+            alts.append({'source': old.get('source'), 'sourceLabel': old.get('sourceLabel'),
+                         'uid': old.get('uid'), 'stream': bool(old.get('stream'))})
         old.update(item)
+        if carry_orig is not None:
+            old['orig'] = carry_orig
+        if alts:
+            old['alts'] = alts[:4]
         if not old.get('coverUrl') and keep:
             old['coverUrl'] = keep
+        # [第 4 轮修] 覆盖过来的行自己没带 pending/unavailable, 就别留着上一行的:
+        # 否则会出现 stream=True 却 unavailable=True 的怪行, 而且跟 /api/item?sid= 的回答打架
+        for k in ('pending', 'unavailable'):
+            if k not in item:
+                old.pop(k, None)
     return False
 
 
@@ -2270,6 +2382,13 @@ def _raw_search(source, keyword, size, with_meta=False, diag=None):
             items = items + extra
         elif extra is not None:
             box.setdefault('meta_dup', 0)          # 通道跑了但一条都没补到(或取数失败), 数字写清楚
+    # rank: 库返回的顺序就是平台搜索结果的顺序(库只把没拿到有效直链的行滤掉, 不重排),
+    # 元数据通道补回的行按平台第一页的原始顺序接在后面 —— 统一定义成"本源本次返回列表的 0 基下标"
+    for i, it in enumerate(items):
+        try:
+            it._rank = i
+        except Exception:
+            pass
     return items
 
 
