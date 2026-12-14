@@ -731,9 +731,11 @@ def song_to_item(song, source, sid=None):
 
 
 # ---------------------------------------------------------------- 搜索
-def start_search(keyword, sources, size):
+def start_search(keyword, sources, size, diag=False):
     jid = nextid('j')
     job = {'jid': jid, 'keyword': keyword, 'done': False, 'results': [], 'progress': {}, 'error': '', 'started': time.time()}
+    # diag=True 时(只有带 dbg=1 的搜索才开)额外记录每源原始条数/去重新增/耗时, 平时为 None, 行为不变
+    job['diag'] = {} if diag else None
     with ST.lock:
         ST.jobs[jid] = job
         if len(ST.jobs) > 30:
@@ -750,6 +752,7 @@ def start_search(keyword, sources, size):
 
 
 def _search_one(job, source, keyword, size):
+    t0 = time.time()
     try:
         items = _raw_search(source, keyword, size)
         added = 0
@@ -760,9 +763,15 @@ def _search_one(job, source, keyword, size):
                 if merge_unique(job['results'], index, item):
                     added += 1
         job['progress'][source] = 'ok' if added else 'empty'
+        if job.get('diag') is not None:
+            job['diag'][source] = {'raw': len(items), 'added': added, 'dup': max(0, len(items) - added),
+                                   'sec': round(time.time() - t0, 1), 'state': job['progress'][source]}
         log(f'  {source}: {len(items)} results, {added} new')
     except Exception as err:
         job['progress'][source] = f'error {err}'
+        if job.get('diag') is not None:
+            job['diag'][source] = {'raw': 0, 'added': 0, 'dup': 0, 'sec': round(time.time() - t0, 1),
+                                   'state': 'error'}
         log(f'  {source} failed: {err}')
 
 
@@ -4595,7 +4604,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not musicdl_mod:
                     return self._json({'error': f'musicdl 不可用: {IMPORT_ERROR}'}, 500)
                 note_keyword(kw)
-                return self._json({'job': start_search(kw, srcs, size)})
+                return self._json({'job': start_search(kw, srcs, size, diag=(q.get('dbg') or [''])[0] == '1')})
             if route.startswith('/api/search/'):
                 jid = route.rsplit('/', 1)[-1]
                 with ST.lock:
@@ -4606,7 +4615,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({'jid': jid, 'done': job['done'], 'results': list(job['results']),
                                        'progress': dict(job['progress']), 'keyword': job['keyword'],
                                        'label': job.get('label') or job['keyword'], 'kind': job.get('kind', 'search'),
-                                       'note': job.get('note', '')})
+                                       'note': job.get('note', ''), 'diag': job.get('diag') or {}})
             if route == '/api/stream':
                 return self._proxy_stream((q.get('sid') or [''])[0])
             if route == '/api/item':
