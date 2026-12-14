@@ -12,7 +12,9 @@ function remember(k, v) { try { const p = prefs(); p[k] = v; localStorage.setIte
 
 const S = {
   view: 'reco', sources: [], picked: new Set(), size: 5, filter: 'all', showAllSrc: false,
-  job: null, results: [], checked: new Set(), jobTimer: null,
+  srcReady: false, srcLoading: false, srcError: '', srcTouched: false, srcPromise: null,   // 音源表: 到手之前不发搜索请求
+  op: null, opSeq: 0,                                                   // 当前搜索操作 + 序号(旧任务靠它失效)
+  job: null, results: [], checked: new Set(),
   queue: [], qi: -1, cur: null, loop: 'list',
   tasks: [], taskTimer: null,
   library: [], libChecked: new Set(), libReady: false, libFilter: '',
@@ -259,6 +261,8 @@ function showView(v) {
   // 回来时 loadMine 会按需复核：还没扫的码重新取一张，别拿离开前的倒计时糊弄。
   // 「平台音乐」的一级页和二级页算同一段：只是下钻看歌单，扫码轮询不必停
   if (prev === 'mine' && v !== 'mine' && v !== 'mineone') stopQrPoll();
+  // 离开搜索页: 这次搜索/榜单/推荐立刻失效, 迟到的响应不再往结果区写(切走再切回来也不会被抢回去)
+  if (prev === 'search' && v !== 'search') stopSearchOp();
   if (v === 'mine') loadMine();
   if (v === 'mineone') renderMineOne();
   if (v === 'tasks') pollTasks(true);
@@ -1980,18 +1984,58 @@ function clearCookieErr() {
 }
 
 
-async function loadSources() {
-  const d = await api('/api/sources');
-  S.sources = d.sources || [];
-  S.picked = new Set((d.picked || []).filter(x => S.sources.some(s => s.id === x)));
-  if (!S.picked.size) S.sources.slice(0, 6).forEach(s => S.picked.add(s.id));
-  S.size = d.size || 5;
-  if (prefs().size) S.size = +prefs().size;            // 记住的"每源几首"
-  $('#sizeSel').value = String(S.size);
-  renderChips();
+function loadSources(force) {
+  if (S.srcPromise) return S.srcPromise;               // 正在拉: 把这一次的 promise 交回去, 让调用方等完
+  if (S.srcReady && !force) return Promise.resolve();
+  S.srcPromise = (async () => {
+    S.srcLoading = true; S.srcError = '';
+    renderChips();
+    let d = null;
+    try {
+      d = await api('/api/sources');
+    } catch (err) {
+      S.srcReady = false;
+      S.srcError = (err && err.message) ? err.message : '加载失败';
+      S.srcLoading = false; renderChips();
+      return;
+    }
+    const list = (d.sources || []).filter(s => s && s.id);   // id 就是接口 id, 不从显示名拼
+    if (!list.length) {
+      S.srcReady = false; S.srcError = '音源列表是空的';
+      S.srcLoading = false; renderChips();
+      return;
+    }
+    S.sources = list;
+    const known = id => list.some(s => s.id === id);
+    if (!S.srcTouched) {
+      // 用户没动过才采用服务端那份; 服务端没给就取"常用国内"前 6 个 id
+      let picked = (d.picked || []).filter(known);
+      if (!picked.length) picked = list.filter(s => s.group === '常用国内').slice(0, 6).map(s => s.id);
+      S.picked = new Set(picked);
+    } else {
+      S.picked = new Set([...S.picked].filter(known));   // 用户动过: 只清掉已经不存在于音源表的 id
+    }
+    S.size = d.size || 5;
+    if (prefs().size) S.size = +prefs().size;            // 记住的"每源几首"
+    $('#sizeSel').value = String(S.size);
+    S.srcReady = true;
+    S.srcLoading = false;
+    renderChips();
+  })().finally(() => { S.srcPromise = null; });
+  return S.srcPromise;
 }
 function renderChips() {
   const box = $('#srcChips');
+  if (!S.srcReady) {                                   // 音源表没到手: 显示状态/重试, 不是一个空 chip 区
+    box.innerHTML = '';
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = S.srcLoading ? '音源加载中…' : (S.srcError ? '音源加载失败，点这里重试' : '音源加载中…');
+    b.disabled = S.srcLoading || !S.srcError;
+    b.onclick = () => loadSources(true);
+    box.appendChild(b);
+    return;
+  }
   const list = S.showAllSrc ? S.sources : S.sources.filter(s => s.group === '常用国内');
   let html = '', lastGroup = '';
   list.forEach(s => {
@@ -2002,9 +2046,20 @@ function renderChips() {
   box.querySelectorAll('.chip').forEach(c => c.onclick = () => {
     const id = c.dataset.src;
     S.picked.has(id) ? S.picked.delete(id) : S.picked.add(id);
+    S.srcTouched = true;                               // 用户动过勾选: 之后任何刷新都不许覆盖
     c.classList.toggle('on');
+    updateSrcHint();
   });
   $('#moreSrc').textContent = S.showAllSrc ? '收起音源' : '更多音源';
+  updateSrcHint();
+}
+/* 一个音源都没勾时把话说清楚(不靠"悄悄用默认 6 个音源"糊过去) */
+function updateSrcHint() {
+  const bar = $('#srcChips').parentElement;
+  let tip = bar.querySelector('.src-tip');
+  if (!S.srcReady || S.picked.size) { if (tip) tip.remove(); return; }
+  if (!tip) { tip = document.createElement('span'); tip.className = 'muted src-tip'; bar.appendChild(tip); }
+  tip.textContent = '还没选音源：点上面的按钮选一个再搜';
 }
 $('#moreSrc').onclick = () => { S.showAllSrc = !S.showAllSrc; renderChips(); };
 $('#sizeSel').onchange = e => { S.size = +e.target.value; remember('size', S.size); };
@@ -2264,41 +2319,142 @@ function showSearchView(label, note) {
   $('#resEmpty').classList.add('hidden');
   if (label) { setStatus('搜索中…', 'busy'); $('#cntText').textContent = `${label} · 解析中`; }
 }
-function startJobPolling(jid, interval) {
-  S.job = jid;
+/* ---- 操作序号: 每次"新搜索/新榜单/新推荐"都 ++, 所有异步回调先核对 ----
+   迟到的创建响应、轮询响应、错误、慢刷新都认不出自己, 不会写 UI,
+   也不许清掉新任务的计时器(每个操作的计时器挂在它自己身上)。 */
+const SEARCH_SOFT_MS = 180000;          // 单个搜索最多快轮询 3 分钟, 之后转慢刷, 不永久转圈
+const SEARCH_LIST_MS = 300000;          // 慢刷总时长上限
+function stopSearchOp(quiet) {
+  const o = S.op;
+  if (!o) return;
+  o.dead = true;
+  clearTimeout(o.pollTimer); clearTimeout(o.listTimer); clearTimeout(o.softTimer);
+  if (S.op === o) S.op = null;
+  if (!quiet) setStatus(`已停止 · ${S.results.length} 条`, 'warn');
+}
+const opAlive = o => !!o && S.op === o && !o.dead;
+function newSearchOp(label, kw, srcs, n) {
+  stopSearchOp(true);
+  S.opSeq += 1;
+  const o = { seq: S.opSeq, label: label || '', kw: kw || '', srcs: (srcs || []).slice(), n: n || 0,
+              jid: '', pollTimer: null, listTimer: null, softTimer: null, fails: 0, soft: false,
+              dead: false, err: '', t0: Date.now() };
+  S.op = o;
+  return o;
+}
+const opUrl = o => `/api/search?kw=${encodeURIComponent(o.kw)}&srcs=${o.srcs.join(',')}&n=${o.n}`;
+const srcLabel = id => { const s = (S.sources || []).find(x => x.id === id); return (s && s.label) || id; };
+/* 只按接口给的 progress 分类, 不猜原因: running 还在跑 / error 失败 / empty 没结果 / 其它算有结果 */
+function srcStats(d) {
+  const p = (d && d.progress) || {};
+  const out = { ok: [], empty: [], failed: [], running: [] };
+  Object.keys(p).forEach(k => {
+    const v = String(p[k] == null ? '' : p[k]);
+    if (v === 'running') out.running.push(k);
+    else if (v.indexOf('error') === 0) out.failed.push(k);
+    else if (v === 'empty') out.empty.push(k);
+    else out.ok.push(k);
+  });
+  return out;
+}
+function startJobPolling(jid, interval, op) {
+  op = op || newSearchOp('');               // 榜单/推荐/深链: 自己算一次操作, 和关键词搜索互不抢
+  if (!opAlive(op)) return;
+  op.jid = jid;
+  S.job = jid; S.jid = jid;
   S.results = [];
   S.checked.clear();
   $('#results').innerHTML = '';
-  clearTimeout(S.jobTimer);
+  $('#resEmpty').classList.add('hidden');
+  op.softTimer = setTimeout(() => { if (opAlive(op)) op.soft = true; }, SEARCH_SOFT_MS);
   const tick = async () => {
-    try {
-      const d = await api('/api/search/' + jid);
-      if (S.job !== jid) return;
-      S.results = d.results || [];
-      S.label = d.label || d.keyword || '';
-      const running = Object.values(d.progress || {}).filter(v => v === 'running').length;
-      setStatus(d.done ? `完成 · ${S.results.length} 条` : `搜索中 · 已有 ${S.results.length} 条`, d.done ? 'ok' : 'busy');
-      $('#cntText').textContent = d.done
-        ? `已选 ${S.checked.size} / ${S.results.length}`
-        : `${d.note || '搜索中'} · 已出 ${S.results.length} 首`;
-      renderResults();
-      if (!d.done) S.jobTimer = setTimeout(tick, interval || 800);
-      else if (!S.results.length) { $('#resEmpty').classList.remove('hidden'); $('#resEmpty').textContent = '没搜到结果，换个关键词或音源试试。'; }
-      else startListRefresh();                  // 还有没解析好的行: 接着慢速刷, 补一个亮一个
-    } catch (err) { setStatus('搜索出错', 'err'); }
+    if (!opAlive(op)) return;                        // 旧任务: 连状态栏都不碰
+    let d = null;
+    try { d = await api('/api/search/' + jid); }
+    catch (err) {
+      if (!opAlive(op)) return;
+      op.fails += 1;
+      if (op.fails <= 3) { op.pollTimer = setTimeout(tick, Math.min(8000, (interval || 800) * (op.fails + 1))); return; }
+      // 有限重试用完: 保留已拿到的结果, 说清是刷新失败, 不写成"没搜到"
+      setStatus(`刷新失败 · 已有 ${S.results.length} 条`, 'err');
+      showResultEmpty('refresh');
+      return;
+    }
+    if (!opAlive(op) || S.job !== jid) return;        // 序号或 job 对不上: 丢掉这次响应
+    op.fails = 0;
+    S.results = d.results || [];
+    S.label = d.label || d.keyword || '';
+    const st = srcStats(d);
+    const done = !!d.done;
+    setStatus(done ? `完成 · ${S.results.length} 条`
+                   : (op.soft ? `部分音源还没回 · 已有 ${S.results.length} 条` : `搜索中 · 已有 ${S.results.length} 条`),
+              done ? 'ok' : (op.soft ? 'warn' : 'busy'));
+    $('#cntText').textContent = done
+      ? `已选 ${S.checked.size} / ${S.results.length}`
+      : `${d.note || '搜索中'} · 已出 ${S.results.length} 首`;
+    renderResults();
+    if (!done && !op.soft) { op.pollTimer = setTimeout(tick, interval || 800); return; }
+    if (done && !S.results.length) showResultEmpty('empty', st);
+    startListRefresh(op);                            // 还有没解析好的行: 接着慢速刷, 补一个亮一个
   };
   tick();
 }
 function visibleResults() {
   if (S.filter === 'lossless') return S.results.filter(r => r.lossless);
   if (S.filter === 'playable') return S.results.filter(r => r.stream);
-  return S.results;
+  return S.results;                                  // 全部: 待解析/不可用的也照原样列出来
+}
+function applyFilter(key) {
+  S.filter = key || 'all';
+  remember('filter', S.filter);                      // 记住用户选的筛选, 下次进来还是它
+  $$('#filters .chip').forEach(c => c.classList.toggle('active', c.dataset.filter === S.filter));
+  renderResults();
 }
 function renderResults() {
   const box = $('#results');
   const items = visibleResults();
   syncList(box, items, trackOpts());
   ensureLazyObs();
+  if (items.length) { $('#resEmpty').classList.add('hidden'); return; }
+  if (S.results.length) resultEmptyFiltered(S.results.length);   // 有结果, 是这个筛选下看不到
+}
+function resultEmptyFiltered(total) {
+  const box = $('#resEmpty');
+  box.innerHTML = '';
+  const s = document.createElement('span');
+  s.textContent = `共找到 ${total} 首，当前筛选下为 0 首。`;
+  const b = document.createElement('button');
+  b.className = 'ghost'; b.textContent = '查看全部';
+  b.onclick = () => applyFilter('all');
+  box.appendChild(s); box.appendChild(b);
+  box.classList.remove('hidden');
+}
+/* 空状态只说有证据的话: 哪些源失败(progress=error)、哪些源没结果(empty)、哪些还没回(running) */
+function showResultEmpty(kind, st) {
+  const box = $('#resEmpty');
+  if (S.results.length) return resultEmptyFiltered(S.results.length);
+  box.innerHTML = '';
+  const add = (text, act) => {
+    if (text) { const s = document.createElement('span'); s.textContent = text; box.appendChild(s); }
+    if (act) {
+      const b = document.createElement('button');
+      b.className = 'ghost'; b.textContent = act.label; b.onclick = act.fn;
+      box.appendChild(b);
+    }
+  };
+  if (kind === 'refresh') {
+    add('结果刷新失败，先显示已经拿到的部分。', { label: '重试', fn: () => { const o = S.op; if (o && o.jid) startJobPolling(o.jid, 800, o); } });
+  } else if (kind === 'search-fail') {
+    add(`搜索请求出错：${(S.op && S.op.err) || '网络或服务异常'}。`, { label: '重新搜索', fn: () => doSearch() });
+  } else {
+    const parts = [];
+    if (st && st.failed.length) parts.push(`${st.failed.map(srcLabel).join('、')} 失败了`);
+    if (st && st.empty.length) parts.push(`${st.empty.map(srcLabel).join('、')} 没有结果`);
+    if (st && st.running.length) parts.push(`${st.running.map(srcLabel).join('、')} 还没返回`);
+    if (parts.length) add(`${parts.join('；')}。`, { label: '换个关键词', fn: () => $('#kw').focus() });
+    else add('没搜到结果，换个关键词或音源试试。', null);
+  }
+  box.classList.remove('hidden');
 }
 /* ---------------- 可视区懒解析: 滚到哪一行就解析哪一行 ----------------
    榜单/歌单打开时后端只先解析头 12 首, 剩下的等这里的可视区请求(批量走快通道),
@@ -2331,7 +2487,7 @@ async function flushLazy() {
   lazyBusy = true;
   try { await post('/api/resolve', { sids }); } catch (e) { }
   lazyBusy = false;
-  startListRefresh();
+  startListRefresh(S.op);
 }
 function ensureLazyObs() {
   if (!window.IntersectionObserver) return;
@@ -2354,18 +2510,21 @@ function ensureLazyObs() {
   });
 }
 /* 后台补齐/懒解析出来的行自己亮: 列表里还有没解析好的, 就慢速刷一会儿 */
-let listRefresh = null;
+/* 慢刷的计时器挂在"当前操作"身上(不再是一个全局变量): 旧操作既拦不住新操作, 也清不掉新操作的计时器 */
 function listHasPending() {
   return S.results.some(it => !it.stream && !it.unavailable && (it.pending || it.defer));
 }
-function startListRefresh() {
-  if (listRefresh) return;
-  const jid = S.job, t0 = Date.now();
+function startListRefresh(op) {
+  op = op || S.op;
+  if (!opAlive(op) || op.listTimer) return;
+  const jid = op.jid;
   const tick = async () => {
-    if (!jid || S.job !== jid || !listHasPending() || Date.now() - t0 > 240000) { listRefresh = null; return; }
+    op.listTimer = null;
+    if (!opAlive(op) || S.job !== jid) return;
+    if (!listHasPending() || Date.now() - op.t0 > SEARCH_LIST_MS) return;
     try {
       const d = await api('/api/search/' + jid);
-      if (S.job !== jid) { listRefresh = null; return; }
+      if (!opAlive(op) || S.job !== jid) return;
       if (d.results) S.results = d.results;
       S.label = d.label || d.keyword || S.label;
       if (d.done) setStatus(`完成 · ${S.results.length} 条`, 'ok');
@@ -2374,24 +2533,47 @@ function startListRefresh() {
         : `${d.note || '搜索中'} · 已出 ${S.results.length} 首`;
       renderResults();
     } catch (e) { }
-    listRefresh = setTimeout(tick, 3500);
+    if (opAlive(op)) op.listTimer = setTimeout(tick, 3500);
   };
-  listRefresh = setTimeout(tick, 3500);
+  op.listTimer = setTimeout(tick, 3500);
 }
 $('#filters').onclick = e => {
   const b = e.target.closest('.chip'); if (!b) return;
-  $$('#filters .chip').forEach(c => c.classList.toggle('active', c === b));
-  S.filter = b.dataset.filter;
-  renderResults();
+  applyFilter(b.dataset.filter);                     // S.filter / 按钮 / 空状态 一起切
 };
 async function doSearch() {
   const kw = $('#kw').value.trim();
   if (!kw) { toast('先输入关键词'); return; }
   showSearchView();
+  const op = newSearchOp(kw, kw, [...S.picked], S.size);   // 序号在发请求之前就生成
+  if (!S.srcReady) {                                       // 音源表没到手: 先补一次, 不靠空 srcs 糊过去
+    await loadSources(true);
+    if (!opAlive(op)) return;
+    if (!S.srcReady) { setStatus('音源还没加载好', 'err'); toast('音源列表没加载出来，点音源区那个按钮重试'); return; }
+    op.srcs = [...S.picked];                               // 用补到手的音源表这一刻的勾选
+  }
+  if (!op.srcs.length) {                                   // 一个都没选: 明确让他选, 不让后端悄悄回退成默认 6 个源
+    setStatus('先选音源', 'warn');
+    updateSrcHint();
+    toast('先在上面的音源里点一个选中');
+    return;
+  }
+  S.results = []; S.checked.clear();                       // 新搜索开始: 立刻把上一次的列表清掉
+  $('#results').innerHTML = '';
+  $('#resEmpty').classList.add('hidden');
+  setStatus('搜索中…', 'busy');
+  $('#cntText').textContent = `${kw} · 搜索中`;
   try {
-    const d = await api(`/api/search?kw=${encodeURIComponent(kw)}&srcs=${[...S.picked].join(',')}&n=${S.size}`);
-    startJobPolling(d.job);
-  } catch (err) { setStatus('搜索失败', 'err'); toast('搜索失败: ' + err.message); }
+    const d = await api(opUrl(op));
+    if (!opAlive(op)) return;                              // 迟到的创建响应: 丢掉
+    startJobPolling(d.job, 800, op);
+  } catch (err) {
+    if (!opAlive(op)) return;
+    op.err = (err && err.message) ? err.message : '';
+    setStatus('搜索失败', 'err');
+    showResultEmpty('search-fail');
+    toast('搜索失败: ' + (op.err || '未知错误'));
+  }
 }
 $('#searchBtn').onclick = doSearch;
 $('#kw').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing && !composing) doSearch(); };
@@ -2791,6 +2973,10 @@ function restorePrefs() {
     $('#btnLoop').style.color = S.loop === 'list' ? '' : 'var(--accent3)';
   }
   if (p.size) { S.size = +p.size; }
+  if (p.filter === 'all' || p.filter === 'lossless' || p.filter === 'playable') {
+    S.filter = p.filter;                                   // 上次停在哪个筛选, 这次还是哪个
+    $$('#filters .chip').forEach(c => c.classList.toggle('active', c.dataset.filter === S.filter));
+  }
 }
 if (navigator.mediaSession) {
   try {
