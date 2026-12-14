@@ -294,11 +294,11 @@
             <div class="cards" id="mineLikedCards"></div>
             <div class="row mine-open hidden" id="mineLikedRow">
               <span class="muted grow" id="mineLikedInfo">—</span>
-              <button class="ghost" id="mineLikedOpen">展开曲目</button>
+              <button class="ghost" id="mineLikedOpen">查看歌单</button>
               <button class="ghost" id="mineLikedPlay">播放全部</button>
             </div>
-            <div class="list mine-tracks hidden" id="mineTracks"></div>
-            <button class="ghost wide hidden" id="mineTracksMore">加载更多</button>
+            <!-- 曲目列表（唯一的 #mineTracks / #mineTracksMore）已经搬到二级页 #view-mineone：
+                 这一页只负责选歌单，点开去详情看曲目 -->
           </div>
 
           <div class="mine-sec">
@@ -348,6 +348,27 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- 平台歌单详情（二级页）：和 #view-mine / #view-plone 平级的独立视图，从 DOM 上就占满主内容区。
+         一级页选歌单 → 这里看曲目 → 返回接着逛。曲目列表沿用唯一的 #mineTracks / #mineTracksMore
+         （从一级页搬过来的，不复制同名 id）。平台数据仍走原来的账号接口，不碰本机歌单。 -->
+    <section class="view hidden" id="view-mineone">
+      <div class="pl-top glass">
+        <button class="ghost" id="mineoneBack" title="返回平台歌单列表">← 返回歌单</button>
+        <div class="pl-bigcover" id="mineoneCover">♪</div>
+        <div class="pl-one-meta">
+          <div class="pl-one-kind" id="mineoneKind">平台歌单</div>
+          <div class="pl-one-name" id="mineoneName">—</div>
+          <div class="pl-one-sub" id="mineoneSub">—</div>
+          <div class="pl-one-acts" id="mineoneActs">
+            <button class="primary" id="mineonePlay">播放全部</button>
+          </div>
+        </div>
+      </div>
+      <div class="list mine-tracks hidden" id="mineTracks"></div>
+      <div class="empty hidden" id="mineoneState">正在读取曲目…</div>
+      <button class="ghost wide hidden" id="mineTracksMore">加载更多</button>
     </section>
 
     <!-- 设置 -->

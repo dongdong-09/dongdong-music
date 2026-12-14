@@ -423,7 +423,7 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
 .card .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; animation: none; background: none; border: 0; padding: 0; box-shadow: none; }
 .card .row::before { content: none; }   /* 卡片里的小行不画侧边高亮条 */
 /* 我喜欢的音乐: 左边官方封面, 右边信息 */
-.card.mine-like { display: flex; gap: 14px; align-items: flex-start; }
+.card.mine-like { display: flex; gap: 14px; align-items: flex-start; cursor: pointer; }
 .mine-like-cover {
   flex: 0 0 64px; width: 64px; height: 64px; border-radius: 14px;
   background-size: cover; background-position: 50% 50%;
@@ -1286,14 +1286,25 @@ body.no-motion .bg-pic.drift > img { animation: none; }
 }
 .mine-menu .ghost { justify-content: flex-start; text-align: left; }
 
-/* 曲目列表：沿用 .row.track 的观感，但少两列（没有勾选框 / 体积） */
-#view-mine .list.mine-tracks { transform: none !important; will-change: auto !important; }
-#view-mine .row.mine-track { grid-template-columns: 44px minmax(0, 1fr) 58px 84px; cursor: pointer; }
-#view-mine .row.mine-track.nores { opacity: .45; }
-#view-mine .row.mine-track.nores .name { color: var(--ink-dim); }
-#view-mine .row.mine-track.pending { opacity: .72; }
-#view-mine .row.mine-track.pending .name::after {
+/* 曲目列表：沿用 .row.track 的观感，但少两列（没有勾选框 / 体积）
+   一级页（#view-mine）里还剩每日推荐 / 私人FM 两个列表，二级页（#view-mineone）是歌单曲目，
+   两边是同一套行样式，所以选择器一起写。 */
+#view-mine .list.mine-tracks, #view-mineone .list.mine-tracks { transform: none !important; will-change: auto !important; }
+#view-mine .row.mine-track, #view-mineone .row.mine-track { grid-template-columns: 44px minmax(0, 1fr) 58px 84px; cursor: pointer; }
+#view-mine .row.mine-track.nores, #view-mineone .row.mine-track.nores { opacity: .45; }
+#view-mine .row.mine-track.nores .name, #view-mineone .row.mine-track.nores .name { color: var(--ink-dim); }
+#view-mine .row.mine-track.pending, #view-mineone .row.mine-track.pending { opacity: .72; }
+#view-mine .row.mine-track.pending .name::after, #view-mineone .row.mine-track.pending .name::after {
   content: '解析中…'; margin-left: 8px; font-size: 11.5px; font-weight: 400; color: var(--accent3);
+}
+/* 平台歌单详情（二级页）的头部：返回键是带字的那种，窄窗口整条换行；长标题省略不撑破布局 */
+#view-mineone .pl-top { flex-wrap: wrap; }
+#mineoneBack { flex: 0 0 auto; align-self: flex-start; padding: 8px 12px; font-size: 13px; border-radius: 10px; white-space: nowrap; }
+#view-mineone .pl-one-meta { flex: 1 1 240px; min-width: 0; }
+#view-mineone .pl-one-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#view-mineone .pl-one-kind, #view-mineone .pl-one-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 620px) {
+  #view-mineone .pl-bigcover { width: 96px; height: 96px; flex: 0 0 96px; font-size: 28px; }
 }
 /* .row 本体是 grid：里面的说明文字和两颗按钮会各占一行（三行大条，很难看）。
    这两条操作栏本来就该是一行，改成 flex + 右边的按钮组。 */

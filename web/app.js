@@ -24,6 +24,9 @@ const S = {
   fs: false, inited: false, audioReady: false,
   mine: null,
   mp: '', mpStates: {},        // 「我的」页: 当前平台键 + 各平台各自那一份状态
+  // 平台歌单详情（二级页 #view-mineone）的一份上下文：一级页选中的是哪张歌单。
+  // 曲目本身仍存在 S.mine.dirTracks（和一级页共用一份，不复制状态），这里只记"看的是哪张"。
+  mineOne: { open: false, key: '', kind: '', id: '', name: '', creator: '', total: 0, source: '' },
 };
 
 const audio = $('#audio');
@@ -217,8 +220,10 @@ function visLoop(ts) {
 }
 
 /* ---------------------------------------------------------------- 视图切换 */
-const VIEW_ORDER = ['reco', 'mine', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'];
+const VIEW_ORDER = ['reco', 'mine', 'mineone', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'];
 function showView(v) {
+  // 二级页没有上下文（刷新、深链、点错）时不硬停在空页上：安全回到一级页
+  if (v === 'mineone' && !S.mineOne.open) v = 'mine';
   const changed = S.view !== v;
   const prev = S.view;
   const dir = VIEW_ORDER.indexOf(v) < VIEW_ORDER.indexOf(S.view) ? 'up' : 'down';
@@ -227,7 +232,9 @@ function showView(v) {
     const hash = '#' + v + (v === 'search' && S.jid ? '?job=' + S.jid : '');
     if (location.hash !== hash) history.replaceState(null, '', hash);
   } catch (e) { }
-  $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === v || (v === 'plone' && b.dataset.view === 'pl')));
+  // 二级页不高亮自己的导航项：平台歌单详情仍算「平台音乐」，本机歌单详情仍算「本机歌单」
+  $$('.nav-item').forEach(b => b.classList.toggle('active',
+    b.dataset.view === v || (v === 'plone' && b.dataset.view === 'pl') || (v === 'mineone' && b.dataset.view === 'mine')));
   lgNavPill();                                   // [本地补丁] 让选中底滑过去, 不是瞬切
   for (const k of VIEW_ORDER) {
     const page = $('#view-' + k);
@@ -247,8 +254,10 @@ function showView(v) {
   if (v === 'reco') loadReco();
   // 离开「平台音乐」：扫码轮询和倒计时一起停掉（序号 ++，迟到的响应回来也认不出自己）。
   // 回来时 loadMine 会按需复核：还没扫的码重新取一张，别拿离开前的倒计时糊弄。
-  if (prev === 'mine' && v !== 'mine') stopQrPoll();
+  // 「平台音乐」的一级页和二级页算同一段：只是下钻看歌单，扫码轮询不必停
+  if (prev === 'mine' && v !== 'mine' && v !== 'mineone') stopQrPoll();
   if (v === 'mine') loadMine();
+  if (v === 'mineone') renderMineOne();
   if (v === 'tasks') pollTasks(true);
   if (v === 'library') loadLibrary();
   if (v === 'pl') loadPlGrid();
@@ -284,8 +293,10 @@ function restoreRoute() {
   const raw = (location.hash || '').replace(/^#/, '');
   if (!raw) return;
   const [view, query] = raw.split('?');
-  if (!['reco', 'mine', 'search', 'tasks', 'library', 'pl', 'settings', 'about'].includes(view)) return;
+  if (!['reco', 'mine', 'mineone', 'search', 'tasks', 'library', 'pl', 'settings', 'about'].includes(view)) return;
   const jid = query ? new URLSearchParams(query).get('job') : '';
+  // 平台歌单详情是"带上下文才存在"的页面：刷新后 S.mineOne 是空的，直接回一级页（不硬撑一个空详情）
+  if (view === 'mineone' && !S.mineOne.open) { showView('mine'); return; }
   if (view === 'search' && jid) {
     S.jid = jid;
     showView('search');
@@ -404,16 +415,24 @@ function mineResolve() {
   clearTimeout(mineResolve._t);
   mineResolve._t = setTimeout(() => { scheduleLazyFlush(); refreshMineRows(); }, 400);
 }
-/* 在「我的」页里时，每几秒对一下解析结果（解析好的行自己亮起来 / 没找到的置灰） */
+/* 在「平台音乐」这一段里时（一级页或二级页），每几秒对一下解析结果
+   （解析好的行自己亮起来 / 没找到的置灰）；离开这一段就整个停掉 */
+function mineSectionVisible() {
+  for (const id of ['view-mine', 'view-mineone']) {
+    const el = $('#' + id);
+    if (el && !el.classList.contains('hidden')) return true;
+  }
+  return false;
+}
 function mineTick() {
-  if (!$('#view-mine') || $('#view-mine').classList.contains('hidden')) return;
+  if (!mineSectionVisible()) return;
   const m = S.mine;
   if (!m || !m.account) return;
   renderMineFm();
   refreshMineRows();
   minePrefetch(m.dirTracks.length ? m.dirTracks : m.fm);
 }
-/* 记住上次展开的那张歌单（下次进这一页还是它） */
+/* 记住上次点开的那张歌单（下次进这一页还能认出它） */
 function saveMinePref(patch) {
   let p = prefs().mine;
   if (!p || typeof p !== 'object') p = {};
@@ -447,6 +466,8 @@ function mineResetData(m) {
   m.daily = []; m.dailyDate = ''; m.dailyOpen = false;
   m.fm = []; m.played = 0;
   if (m.pool && m.pool.clear) m.pool.clear();
+  // 二级页看的正是这个平台的某张歌单时，账号数据都清了就别停在那张空单子上：退回一级页
+  if (m === S.mine && S.mineOne.open && S.mineOne.key === m.key) mineOneClose();
 }
 /* 状态没读到：还没读到过账号的平台先标成"状态未知"，别冒充"未登录" */
 function markAllUnknown() {
@@ -700,7 +721,7 @@ function paintMineMode(info) {
   if (fEmpty) fEmpty.textContent = collect ? '酷我推荐暂时没取到。' : '这个账号还没有收藏的歌单。';
   const dsec = $('#mineDailySec'); if (dsec) dsec.classList.toggle('hidden', collect || info.supports.daily === false);
   const fsec = $('#mineFmSec'); if (fsec) fsec.classList.toggle('hidden', collect || info.supports.fm === false);
-  // 「我喜欢的音乐」整块收掉；但下面共用的曲目列表（#mineTracks / 加载更多）得留着给歌单展开用
+  // 「我喜欢的音乐」整块收掉（曲目列表已经不在这页了，它在二级页 #view-mineone 里）
   const lsec = mineLikedSec();
   if (lsec) { const t = lsec.querySelector('.block-title'); if (t) t.style.display = collect ? 'none' : ''; }
   const lcards = $('#mineLikedCards'); if (lcards) lcards.classList.toggle('hidden', collect);
@@ -831,6 +852,7 @@ function switchMinePlatform(p) {
   }
   const ta = $('#mineCookieText'); if (ta) ta.value = '';      // 别把上一个平台的 Cookie 发到别的平台去
   clearCookieErr();
+  if (S.mineOne.open) mineOneClose();                          // 详情页是"某个平台的某张歌单"：换平台就退出它
   S.mp = p;
   S.mine = mineState(p);
   loginSay(S.mine, '');                                        // 新平台的登录卡不带着旧平台的错误文案
@@ -904,28 +926,149 @@ function renderMine() {
       </div>`;
     const lkCv = $('#mineLikedCards .mine-like-cover');
     if (lkCv && lk.cover) lkCv.style.backgroundImage = `url("${lk.cover}")`;
+    // 封面/标题本身也是入口：点一下进二级页看曲目（只浏览，不动正在播放的音乐）
+    const lkCard = $('#mineLikedCards .mine-like');
+    if (lkCard) {
+      lkCard.onclick = () => openMineOne('liked', S.mine.liked || lk);
+      lkCard.title = '点开看曲目';
+    }
   } else {
     $('#mineLikedCards').innerHTML = '<div class="card glass"><h3>我喜欢的音乐</h3><p class="muted">这个账号下没读到「我喜欢」。</p></div>';
   }
 
-  renderMineRows($('#mineTracks'), m.dirTracks);
-  $('#mineTracks').classList.toggle('hidden', !(m.dir && (m.dirTracks.length || m.loadingDir)));
+  // 曲目列表不在这页了：唯一的 #mineTracks / #mineTracksMore 已经搬到二级页 #view-mineone。
+  // 这一页只渲染"入口"，点开去详情看曲目（状态仍是同一份 m.dir*，详情由 renderMineOne() 画）。
   if (m.liked) {
-    $('#mineLikedInfo').textContent = m.dir === 'liked'
-      ? `已展开 ${m.dirTracks.length}${m.dirTotal ? ' / ' + m.dirTotal : ''} 首`
-      : `共 ${m.liked.trackCount == null ? '—' : m.liked.trackCount} 首`;
+    $('#mineLikedInfo').textContent = `共 ${m.liked.trackCount == null ? '—' : m.liked.trackCount} 首`;
     $('#mineLikedRow').classList.remove('hidden');
   } else {
     $('#mineLikedRow').classList.add('hidden');
   }
-  $('#mineLikedOpen').textContent = (m.dir === 'liked' && m.dirTracks.length) ? '收起' : '展开曲目';
+  $('#mineLikedOpen').textContent = '查看歌单';
 
   renderMineDaily();
   renderMineFm();
-
-  $('#mineTracksMore').classList.toggle('hidden', !m.dirMore);
   paintMineMode(info);       // 放在最后：collect 的标题/区块/输入行要盖住上面这些默认渲染
 }
+/* ============================================================
+   平台歌单详情（二级页 #view-mineone）
+   一级页（#view-mine）只负责"选"：点卡片/封面/标题/「查看歌单」都进这里；
+   这一页只负责"看"：头部（平台 + 来源 / 歌单名 / 作者 / 曲数 / 播放全部）+ 曲目 + 加载更多。
+   曲目状态沿用 S.mine.dir*（和一级页共用一份），所以不产生第二套数据源；
+   平台数据一律走原来的账号接口 acct(m.key, 'tracks')，绝不碰本机歌单 /api/pl/*。
+   ============================================================ */
+const MINEONE_BACK_SRC = { liked: '我喜欢的音乐', created: '我创建的', fav: '我收藏的' };
+/* 详情页要用的那张歌单的元信息：名字/作者/曲数在打开时记下来，之后接口只补曲目 */
+function mineOneMeta() {
+  const one = S.mineOne, m = S.mine;
+  const collect = mpInfo((m && m.key) || one.key).mode === 'collect';
+  return {
+    name: one.name || '歌单',
+    kind: one.kind,
+    // 免登录平台（酷我）那一列是官方推荐歌单，不能写成「我收藏的」
+    source: collect ? '官方推荐' : (MINEONE_BACK_SRC[one.kind] || '平台歌单'),
+    label: mpInfo((m && m.key) || one.key).label,
+  };
+}
+/* 头部封面：能用第一首曲目的封面就用，没有就退回 ♪（和本机歌单详情一个观感） */
+function mineOnePaintCover() {
+  const m = S.mine, one = S.mineOne;
+  const box = $('#mineoneCover'); if (!box) return;
+  const list = (m && one.kind === m.dir) ? m.dirTracks : [];
+  const cover = (one.cover || (list[0] || {}).cover || '');
+  box.style.backgroundImage = cover ? `url("${cover}")` : '';
+  box.textContent = cover ? '' : '♪';
+}
+function renderMineOne() {
+  const m = S.mine, one = S.mineOne;
+  const meta = mineOneMeta();
+  $('#mineoneKind').textContent = `${meta.label} · ${meta.source}`;
+  $('#mineoneName').textContent = meta.name;
+  $('#mineoneName').title = meta.name;
+  const list = (m && one.kind === m.dir) ? m.dirTracks : [];
+  const total = m && one.kind === m.dir && m.dirTotal ? m.dirTotal : (one.total || 0);
+  const bits = [];
+  if (one.creator) bits.push('作者：' + one.creator);
+  bits.push(total ? `共 ${total} 首` : (one.total ? `共 ${one.total} 首` : '曲数未知'));
+  if (total && list.length && list.length < total) bits.push(`已显示 ${list.length} 首`);
+  $('#mineoneSub').textContent = bits.join(' · ');
+  mineOnePaintCover();
+  renderMineRows($('#mineTracks'), list);
+  const busy = !!(m && one.kind === m.dir && m.loadingDir);
+  $('#mineTracks').classList.toggle('hidden', !list.length);
+  $('#mineTracksMore').classList.toggle('hidden', !(m && one.kind === m.dir && m.dirMore));
+  // 状态区：加载中 / 出错 / 空歌单，三选一；有曲目时收起来
+  const st = $('#mineoneState');
+  const msg = one.err ? one.err
+    : busy && !list.length ? '正在读取曲目…'
+      : (list.length ? '' : '这张歌单里没读到曲目。');
+  st.textContent = msg || '';
+  st.classList.toggle('hidden', !msg);
+  lgSync();
+}
+/* 打开详情：先记目标 → 立刻切页并把标题/加载提示画出来 → 再等接口（不让人对着空页发呆） */
+function openMineOne(kind, l) {
+  const m = S.mine;
+  if (!m || !m.account && !mineIsCollect(m.key)) { toast('先登录这个平台才能看歌单'); return; }
+  l = l || {};
+  const name = kind === 'liked' ? (l.name || '我喜欢的音乐') : (l.name || '未命名歌单');
+  S.mineOne = {
+    open: true, key: m.key, kind, id: l.id == null ? '' : l.id,
+    name, creator: l.creator || '', total: l.trackCount || 0,
+    dirid: l.dirid || (kind === 'liked' ? 201 : (kind === 'fav' ? 2 : 1)),
+    source: MINEONE_BACK_SRC[kind] || '平台歌单', cover: l.cover || '', err: '',
+  };
+  m.dir = ''; m.dirId = ''; m.dirTracks = []; m.dirTotal = S.mineOne.total; m.dirMore = false;
+  showView('mineone');          // 先换页：标题与"正在读取曲目…"立刻可见
+  renderMineOne();
+  mineLoadOne(true).catch(() => { });
+}
+/* 拉一页曲目（reset=false 就是「加载更多」） */
+async function mineLoadOne(reset) {
+  const m = S.mine, one = S.mineOne;
+  if (!m || !one.open || one.key !== m.key) return;
+  if (!reset && (m.dir !== one.kind || m.loadingDir)) return;
+  const kind = one.kind;
+  const offset = reset ? 0 : m.dirTracks.length;
+  const dirid = kind === 'liked' ? (one.dirid || 201) : (kind === 'fav' ? 2 : 1);
+  const id = kind === 'liked' ? (one.id || 0) : one.id;
+  m.dir = kind; m.dirId = one.id; m.loadingDir = true;
+  if (reset) { m.dirTracks = []; m.dirMore = false; one.err = ''; }
+  if (S.view === 'mineone') renderMineOne();
+  try {
+    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: id == null ? '' : id, dirid, offset, limit: MINE_PAGE }, m.key);
+    if (!one.open || one.key !== m.key || one.kind !== kind) return;     // 期间返回了/换平台了/又点了别的歌单
+    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
+    minePoolAdd(m, r.tracks);
+    m.dirTracks = reset ? r.tracks : m.dirTracks.concat(r.tracks);
+    m.dirTotal = r.total || m.dirTracks.length;
+    m.dirMore = m.dirTracks.length < (r.total || m.dirTracks.length);
+    saveMinePref({ p: m.key, dirId: one.id, dirKind: kind, dirName: one.name });   // 下次进来还能认出这张
+  } catch (err) {
+    if (!one.open || one.key !== m.key) return;
+    if (err.expired) { if (m === S.mine) mineExpired(); return; }
+    one.err = '这张歌单读不出来：' + errText(err);
+    toast('这张歌单读不出来: ' + (err.message || '读取失败'));
+  } finally {
+    if (one.open && one.key === m.key && one.kind === kind) {
+      m.loadingDir = false;
+      if (S.view === 'mineone') { renderMineOne(); mineResolve(); }
+    }
+  }
+}
+function mineOneClose() {
+  S.mineOne.open = false;
+  if (S.view === 'mineone') showView('mine');
+}
+$('#mineoneBack').onclick = () => mineOneClose();
+$('#mineonePlay').onclick = () => {
+  const one = S.mineOne, m = S.mine;
+  if (!m || !one.open) return;
+  // 只发起播放：不切页、不改"当前在看哪张"（kind/id 用打开时记下来的那份）
+  minePlayAll(one.kind, { id: one.id, name: one.name, trackCount: one.total, dirid: one.dirid });
+};
+/* 「加载更多」：仍然拉平台曲目，接着追加到同一份 m.dirTracks 上 */
+$('#mineTracksMore').onclick = () => mineLoadOne(false).catch(() => { });
 function renderMineLogin(m, info) {
   info = info || mpInfo(m.key);
   const box = $('#mineQrBody'), btn = $('#mineQrBtn'), rf = $('#mineQrRefresh'), cn = $('#mineQrCancel');
@@ -995,8 +1138,11 @@ function mineCard(l, i, kind) {
     </div>`;
   // 封面必须用属性赋值: 拼进 style="..." 时内层双引号会把属性截断成 url( —— 图就永远是空的
   if (cover) el.querySelector('.pc-art').style.backgroundImage = `url("${cover}")`;
+  // 封面 / 标题（= 整张卡）只负责"浏览"：点一下进二级页，不动正在播放的音乐
+  // 那顆 ▶ 是独立入口（.pc-play 是 span，不嵌套 button）：只发起播放，不切页
   el.querySelector('.pc-play').onclick = e => { e.stopPropagation(); minePlayAll(kind, l); };
-  el.onclick = () => mineOpenList(kind, l);
+  el.onclick = () => openMineOne(kind, l);
+  el.title = (l.name || '歌单') + '：点开看曲目';
   return el;
 }
 function mineRow(t) {
@@ -1095,71 +1241,13 @@ function fmIndexOfCur() {
   return S.mine.fm.findIndex(t => trackKey(netTrack(Object.assign({}, t, { sid: (S.mine.pool.get(mineSig(t)) || {}).sid }))) === trackKey(c));
 }
 
-/* ---- 歌单展开 / 播放 ---- */
-async function mineOpenList(kind, l) {
+/* ---- 歌单入口：一级页只负责"选" ----
+   点卡片（封面/标题）、点「查看歌单」、点收藏/创建/推荐里的任意一张，都走同一个入口
+   openMineOne(kind, l) → 立刻切到二级页 #view-mineone，再等接口（实现在详情页那一段）。 */
+$('#mineLikedOpen').onclick = () => {
   const m = S.mine;
-  if (m.dir === kind && m.dirTracks.length && l.id === m.dirId) {
-    m.dir = ''; m.dirTracks = []; m.dirMore = false; renderMine(); return;
-  }
-  m.dir = kind; m.dirId = l.id; m.dirTracks = []; m.dirTotal = 0; m.dirMore = false; m.loadingDir = true; renderMine();  try {
-    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: l.id, dirid: kind === 'created' ? 1 : 2, offset: 0, limit: MINE_PAGE }, m.key);
-    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
-    minePoolAdd(m, r.tracks);
-    m.dirTracks = r.tracks;
-    m.dirTotal = r.total || r.tracks.length;
-    m.dirMore = r.tracks.length < (r.total || r.tracks.length);
-    saveMinePref({ p: m.key, dirId: l.id, dirKind: kind, dirName: l.name });
-  } catch (err) {
-    if (err.expired) { if (m === S.mine) mineExpired(); return; }
-    if (m === S.mine) toast('这张歌单读不出来: ' + err.message);
-  } finally {
-    m.loadingDir = false;
-    if (m === S.mine) { renderMine(); mineResolve(); lgSync(); }
-  }
-}
-$('#mineLikedOpen').onclick = async () => {
-  const m = S.mine;
-  if (!m.liked) return;
-  if (m.dir === 'liked' && m.dirTracks.length) { m.dir = ''; m.dirTracks = []; m.dirMore = false; renderMine(); return; }
-  m.dir = 'liked'; m.dirId = m.liked.id || 0; m.dirTracks = []; m.dirTotal = m.liked.trackCount || 0; m.dirMore = false;
-  m.loadingDir = true; renderMine();
-  try {
-    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: m.liked.id || 0, dirid: m.liked.dirid || 201, offset: 0, limit: MINE_PAGE }, m.key);
-    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
-    minePoolAdd(m, r.tracks);
-    m.dirTracks = r.tracks;
-    m.dirTotal = r.total || r.tracks.length;
-    m.dirMore = r.tracks.length < (r.total || r.tracks.length);
-  } catch (err) {
-    if (err.expired) { if (m === S.mine) mineExpired(); return; }
-    if (m === S.mine) toast('「我喜欢」读不出来: ' + err.message);
-  } finally {
-    m.loadingDir = false;
-    if (m === S.mine) { renderMine(); mineResolve(); lgSync(); }
-  }
-};
-$('#mineTracksMore').onclick = async () => {
-  const m = S.mine;
-  if (!m.dir || m.loadingDir) return;
-  m.loadingDir = true;
-  const box = $('#mineTracksMore'); box.textContent = '加载中…';
-  try {
-    const dirid = m.dir === 'liked' ? (m.liked && m.liked.dirid) || 201 : (m.dir === 'created' ? 1 : 2);
-    const id = m.dir === 'liked' ? (m.liked && m.liked.id) || 0 : m.dirId;
-    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id, dirid, offset: m.dirTracks.length, limit: MINE_PAGE }, m.key);
-    r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
-    minePoolAdd(m, r.tracks);
-    m.dirTracks = m.dirTracks.concat(r.tracks);
-    m.dirMore = m.dirTracks.length < (r.total || m.dirTotal);
-    if (m === S.mine) { renderMine(); mineResolve(); lgSync(); }
-  } catch (err) {
-    if (err.expired) { if (m === S.mine) mineExpired(); return; }
-    if (m === S.mine) toast('加载更多失败: ' + err.message);
-  } finally {
-    m.loadingDir = false;
-    box.textContent = '加载更多';
-    $('#mineTracksMore').classList.toggle('hidden', !m.dirMore);
-  }
+  if (!m || !m.liked) return;
+  openMineOne('liked', m.liked);                 // 不再原地展开：去二级页看曲目
 };
 $('#mineLikedPlay').onclick = () => minePlayAll('liked', S.mine.liked || {});
 $('#mineDailyPlay').onclick = () => minePlayAll('daily', {});
@@ -1376,17 +1464,33 @@ async function minePrefetch(list) {
     minePrefetching = false;
   }
 }
+/* 播放全部（一级页卡片上的 ▶ / 二级页头部的主按钮都走这里）：
+   只发起播放 —— 不改"当前在看哪张"，也不切页。
+   曲目已经在手上（正看着的就是这张）就直接播；否则按 id 现拉一页再播，
+   绝不拿"上一次展开过的那张"凑数。 */
 function minePlayAll(kind, l) {
   const m = S.mine;
+  if (!m) return;
   if (kind === 'daily') return playMineQueue('每日推荐', m.daily.slice());
-  if (kind === 'liked') return playMineQueue('我喜欢的音乐', m.dirTracks.slice());
-  return playMineQueue(l.name || (mpInfo(m.key).label + '歌单'), mineListsOf(m, l, kind));
+  l = l || {};
+  const label = kind === 'liked' ? (l.name || '我喜欢的音乐') : (l.name || (mpInfo(m.key).label + '歌单'));
+  if (kind !== 'liked' && m.dir === kind && m.dirId === l.id && m.dirTracks.length) {
+    return playMineQueue(label, m.dirTracks.slice());
+  }
+  Promise.resolve(mineListsOf(m, l, kind)).then(list => {
+    if (m !== S.mine) return;
+    if (!list || !list.length) return toast('这张歌单是空的');
+    playMineQueue(label, list);
+  }).catch(() => { });
 }
-/* 没展开过这张歌单时，先按 id 拉一页再播（不然会误播上一次展开的那张） */
+/* 曲目不在手上时，按 id 拉一页（我喜欢的音乐要 dirid 201，不是 1） */
 async function mineListsOf(m, l, kind) {
+  l = l || {};
   if (m.dir && m.dirId === l.id && m.dirTracks.length) return m.dirTracks.slice();
+  const dirid = kind === 'liked' ? (l.dirid || 201) : (kind === 'fav' ? 2 : 1);
+  const id = kind === 'liked' ? (l.id || 0) : l.id;
   try {
-    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: l.id, dirid: kind === 'fav' ? 2 : 1, offset: 0, limit: MINE_PAGE }, m.key);
+    const r = await mineFetchTracks(acct(m.key, 'tracks'), { id: id == null ? '' : id, dirid, offset: 0, limit: MINE_PAGE }, m.key);
     r.tracks.forEach(t => { if (!t.sig) t.sig = mineSig(t); });
     minePoolAdd(m, r.tracks);
     return r.tracks;
