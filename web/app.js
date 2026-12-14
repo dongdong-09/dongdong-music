@@ -1504,48 +1504,113 @@ $('#minePlTabCreated').onclick = () => mineSetPlTab('created');
 $('#minePlTabFav').onclick = () => mineSetPlTab('fav');
 
 /* ---- 点歌：走和推荐页一样的入口（歌名+歌手 → 各平台解析 → 播放） ---- */
-async function playMineTrack(t, el) {
+/* 我的页那一行属于哪份列表(dirTracks / daily / fm) —— 队列快照要按这份列表的显示顺序建 */
+function mineListOf(t) {
+  const m = S.mine;
+  if (!m) return [];
+  if (m.dirTracks.includes(t)) return m.dirTracks;
+  if (m.daily.includes(t)) return m.daily;
+  if (m.fm.includes(t)) return m.fm;
+  return [];
+}
+/* 我的页的一行 → 队列条目: 已经解析到直链就带完整地址, 只有 sid 就先占位(可点播解析),
+   还没有 sid 的也照样排队(带 mineKey), 解析好了原地升级 —— 不会变成 net:undefined */
+function mineEntryOf(t) {
   const m = S.mine;
   const key = mineSig(t);
-  const hit = m.pool.get(key);
-  if (hit && hit.stream) return playTrack(netTrack(hit), S.queue, Math.max(0, S.queue.indexOf(hit)));
+  const hit = (m && m.pool.get(key)) || null;
+  const label = m ? mpInfo(m.key).label : '';
+  const base = {
+    kind: 'net', name: t.name, singer: t.singer, album: t.album, cover: t.cover || '',
+    durationS: t.durationS || 0, sourceLabel: label, mineKey: key,
+  };
+  if (hit && hit.stream) return Object.assign(netTrack(hit), { name: t.name || hit.name, singer: t.singer || hit.singer, mineKey: key });
+  if (hit && hit.sid) return Object.assign(base, { sid: hit.sid, pending: false, defer: true, unavailable: !!hit.unavailable });
+  return Object.assign(base, { pending: true });
+}
+/* 把队列里这一条(占位)原地升级成已解析的条目: 下标和队列长度都不变 */
+async function mineUpgradeEntry(entry) {
+  const m = S.mine;
+  if (!m || !entry || !entry.mineKey) return false;
+  if (entry.url) return true;
+  const t = m.dirTracks.concat(m.daily, m.fm).find(x => mineSig(x) === entry.mineKey) || entry;
+  const hit = m.pool.get(entry.mineKey);
+  if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: entry.mineKey }); return true; }
+  if (hit && hit.sid) { return mineResolveTo(entry, hit, t); }
+  mineResolving.add(entry.mineKey);
+  try {
+    const r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0 });
+    const it = (r && r.item) || null;
+    if (it && (it.stream || it.sid)) {
+      m.pool.set(entry.mineKey, Object.assign({}, it, { sig: entry.mineKey }));
+      if (it.stream) { Object.assign(entry, netTrack(it), { mineKey: entry.mineKey, name: entry.name, singer: entry.singer }); return true; }
+      return mineResolveTo(entry, it, t);
+    }
+    toast(`「${t.name || '这一首'}」没找到，点它换源重试`);
+    return false;
+  } catch (e) {
+    toast(`「${t.name || '这一首'}」没解析到`);
+    return false;
+  } finally {
+    mineResolving.delete(entry.mineKey);
+    refreshMineRows();
+  }
+}
+/* 有 sid 但还没直链: 走原有的点播解析, 解析好了把队列里那一条原地升级 */
+function mineResolveTo(entry, hit, t) {
+  entry.sid = hit.sid;
+  entry.pending = false;
+  entry.defer = true;
+  return resolveItemUrl(hit).then(ok => {
+    if (!ok) return false;
+    Object.assign(entry, netTrack(hit), { mineKey: entry.mineKey, name: entry.name || hit.name, singer: entry.singer || hit.singer });
+    return true;
+  });
+}
+async function playMineTrack(t, el) {
+  const m = S.mine;
+  if (!m) return;
+  const key = mineSig(t);
   if (mineResolving.has(key)) return toast('这首正在解析中…');
-
-  const list = S.queue && S.queue.length ? S.queue : (m.dirTracks.length ? m.dirTracks : m.daily);
-  const idx = list.findIndex(x => mineSig(x) === key);
-  if (list.length) { S.queue = list; S.qi = idx < 0 ? 0 : idx; queueSave(); }
-  S.cur = { kind: 'net', name: t.name, singer: t.singer, album: t.album, cover: t.cover || '', durationS: t.durationS || 0, sourceLabel: mpInfo(m.key).label };
-  paintNow(S.cur);
+  const list = mineListOf(t);
+  if (!list.length) { toast('这一行不在当前列表里，没有切歌'); return; }
+  if (list.length === 1) {                            // 只有一首: 明确的单首行为, 不无限尝试
+    const one = mineEntryOf(t);
+    S.queue = [qidOf(one), one][1];
+    S.qi = 0;
+    queueSave();
+    if (S.cur) paintNow(S.queue[0]);
+    toast('这份列表只有这一首，就在它上面重播/重试，不会往下切');
+  } else {
+    // 队列快照按这份列表的实际显示顺序建一次; 在快照里用稳定身份定位这一行(不是 indexOf 未命中就回退 0)
+    const snap = list.map(mineEntryOf);
+    snap.forEach(qidOf);
+    const idx = list.indexOf(t);
+    const target = snap[idx];
+    const i = locateEntry(snap, target);
+    if (idx < 0 || i < 0) { toast('这一行不在当前列表里，没有切歌'); return; }
+    noteHistory(S.qi);
+    S.queue = snap;
+    S.qi = i;
+    queueSave();
+    renderQueue();
+  }
+  const entry = S.queue[S.qi];
+  if (!entry) { toast('这一行不在当前列表里，没有切歌'); return; }
+  paintNow(entry);
   setStatus('解析中…', 'busy');
   mineResolving.add(key);
   if (el) el.classList.add('pending');
-  const t0 = Date.now();
   try {
-    if (hit && hit.sid) {                 // 之前懒解析已经拿到 sid，直接走原有的点播解析+轮询
-      if (hit.pending || hit.defer || !hit.stream) { playItem(hit); return; }
-      return playTrack(netTrack(hit), S.queue, Math.max(0, S.queue.indexOf(hit)));
-    }
-    let r = null;
-    try { r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0 }); }
-    catch (e) { /* 换一次源再试 */ }
-    if (r && r.kind === 'local' && r.item) {
-      const it = await libFull(r.item.id);
-      return playTrack(libTrack(it), S.queue, S.qi);
-    }
-    const it = r && r.item;
-    if (it && it.stream) {
-      m.pool.set(key, Object.assign({}, it, { sig: key }));
-      return playTrack(netTrack(it), S.queue, S.qi);
-    }
-    if (it && it.sid) {
-      m.pool.set(key, Object.assign({}, it, { sig: key }));
-      mineResolve();
-      return playItem(it);
-    }
+    const hit = m.pool.get(key);
+    if (entry.url) { playTrack(entry, S.queue, S.qi); return; }
+    if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: key, name: entry.name || hit.name, singer: entry.singer || hit.singer }); playTrack(entry, S.queue, S.qi); return; }
+    if (hit && hit.sid) { if (await mineResolveTo(entry, hit, t)) { const j = locateEntry(S.queue, entry); if (j >= 0) { S.qi = j; playTrack(entry, S.queue, j); } } return; }
+    const ok = await mineUpgradeEntry(entry);
+    if (ok) { const i = locateEntry(S.queue, entry); if (i >= 0) { S.qi = i; playTrack(entry, S.queue, i); } return; }
     mineRetried.add(key);                 // 换过一次源还是没找到：置灰，点它再重试
-    toast('这首没找到，点它换源重试');
     setStatus('没找到', 'warn');
-    if (idx >= 0 && list.length > 1) setTimeout(() => playMineTrack(list[(idx + 1) % list.length]), 900);
+    if (list.length > 1) toast('这首没找到，点它换源重试（不会自动跳到别的歌）');
   } catch (err) {
     if (err && err.expired) return mineExpired();
     mineRetried.add(key);
@@ -1559,9 +1624,15 @@ async function playMineTrack(t, el) {
 }
 function playMineQueue(label, list) {
   if (!list || !list.length) return toast('这个列表还是空的');
-  const ready = list.filter(x => { const h = S.mine.pool.get(mineSig(x)); return h && h.stream; });
-  if (ready.length) { playQueue(ready.map(netTrack), 0, label); return; }
-  playMineTrack(list[0]);
+  // 整份列表都排进队列(顺序 = 页面显示顺序), 没解析好的先占位, 播到它会自动解析
+  const snap = list.map(mineEntryOf);
+  snap.forEach(qidOf);
+  const i = snap.findIndex(e => e.url);
+  S.queue = snap;
+  S.qi = i >= 0 ? i : 0;
+  queueSave();
+  paintNow(snap[S.qi]);
+  playTrackEntry(snap[S.qi], label);
 }
 /* 没解析的曲子后台悄悄解析：歌名+歌手 走同一个入口，解析好的行会自己亮起来 */
 let minePrefetching = false;
@@ -2170,31 +2241,49 @@ const netTrack = it => ({
   url: `/api/stream?sid=${it.sid}`, cover: it.coverUrl || '',
   lyricUrl: `/api/lyric?sid=${it.sid}`, durationS: it.durationS || 0, sourceLabel: it.sourceLabel, ext: it.ext, lossless: it.lossless,
 });
-async function playItem(it) {
-  if (!it.pending && !it.defer && it.stream) return playTrack(netTrack(it));
-  if (it.unavailable) return toast('这首解析不到直链（可能是会员曲目）');
+/* 只负责"把一项解析到直链", 不碰队列也不换当前曲 —— 调用方自己决定放哪一条。
+   这样"我的页/收藏/搜索"各自保住自己的队列, 不会被解析过程顶掉。 */
+async function resolveItemUrl(it) {
+  if (!it) return null;
+  if (!it.pending && !it.defer && it.stream) return it;
+  if (it.unavailable || !it.sid) return null;
   S.resolving.add(it.sid); it.resolving = true; refreshTracks();
   toast(`正在解析「${it.name}」的下载地址…`);
-  const stopResolving = () => { S.resolving.delete(it.sid); it.resolving = false; refreshTracks(); };
-  try { await post('/api/resolve', { sid: it.sid }); } catch (e) { }
-  const t0 = Date.now();
-  const timer = setInterval(async () => {
-    if (Date.now() - t0 > 45000) {
-      clearInterval(timer);
-      it.defer = true; it.pending = false; stopResolving();
-      return toast('解析超时，换个音源试试');
-    }
-    try {
-      const d = await api('/api/item?sid=' + it.sid);
-      const cur = d.item;
-      if (!cur || cur.pending || cur.defer) return;      // 还在解析, 继续等(别急着把"解析中"撤掉)
-      clearInterval(timer);
+  try {
+    try { await post('/api/resolve', { sid: it.sid }); } catch (e) { }
+    const t0 = Date.now();
+    while (Date.now() - t0 < 45000) {
+      await new Promise(r => setTimeout(r, 800));
+      let d = null;
+      try { d = await api('/api/item?sid=' + it.sid); } catch (e) { break; }
+      const cur = d && d.item;
+      if (!cur || cur.pending || cur.defer) continue;    // 还在解析: 继续等, 别急着把"解析中"撤掉
       Object.assign(it, cur);
-      stopResolving();
-      if (cur.stream) playTrack(netTrack(cur));
-      else toast('这首解析不到直链（可能是会员曲目）');
-    } catch (e) { clearInterval(timer); stopResolving(); }
-  }, 800);
+      return cur.stream ? it : null;
+    }
+    it.defer = true; it.pending = false;
+    return null;
+  } finally {
+    S.resolving.delete(it.sid); it.resolving = false; refreshTracks();
+  }
+}
+/* 搜索结果行: 队列按列表实际显示顺序建一次快照, 再在快照里定位这一行 */
+function playSearchRow(it) {
+  const target = netTrack(it);
+  if (playFromList(visibleResults().map(netTrack), target, '搜索结果')) return true;
+  const one = netTrack(it);                            // 筛选后看不见它了: 只这一条, 不借用别人的队列
+  qidOf(one);
+  S.queue = [one]; S.qi = 0;
+  playTrack(one, S.queue, 0);
+  return true;
+}
+async function playItem(it) {
+  if (!it) return;
+  if (!it.pending && !it.defer && it.stream) return playSearchRow(it);
+  if (it.unavailable) return toast('这首解析不到直链（可能是会员曲目）');
+  const ok = await resolveItemUrl(it);
+  if (ok) playSearchRow(it);
+  else toast('解析超时或者这首拿不到直链，换个音源试试');
 }
 const libTrack = it => ({
   kind: 'local', id: it.id, name: it.title, singer: it.artist, album: it.album,
@@ -2840,21 +2929,29 @@ function libRow(it, i) {
     el.classList.toggle('picked', e.target.checked);
     updateLibCount();
   };
-  el.querySelector('[data-act=play]').onclick = e => { e.stopPropagation(); playTrack(libTrack(it)); };
+  el.querySelector('[data-act=play]').onclick = e => { e.stopPropagation(); playLocalRow(it); };
   el.querySelector('[data-act=lyric]').onclick = async e => {
     e.stopPropagation();
-    playTrack(libTrack(it));
+    playLocalRow(it);
     setTimeout(() => { if (!S.fs) openFs(); }, 260);
   };
   el.querySelector('[data-act=reveal]').onclick = e => { e.stopPropagation(); post('/api/reveal', { path: it.path }); };
   el.querySelector('[data-act=more]').onclick = e => { e.stopPropagation(); openRowMenu(it, e.currentTarget); };
   el.querySelector('[data-act=del]').onclick = e => { e.stopPropagation(); deleteItems([it.id]); };
-  el.ondblclick = () => playTrack(libTrack(it));
+  el.ondblclick = () => playLocalRow(it);
   return el;
 }
+/* 本地库里"当前看得见的那一份"(带筛选) —— 点歌/播放全部都按这个顺序, 不按内存里的全量顺序 */
+function libVisible() {
+  const q = (S.libFilter || '').trim().toLowerCase();
+  return q ? S.library.filter(it => [it.title, it.artist, it.album, it.rel].join(' ').toLowerCase().includes(q)) : S.library;
+}
+function playLocalRow(it) {
+  playFromList(libVisible().map(libTrack), libTrack(it), '本地库');
+}
 function renderLibrary() {
-  const q = S.libFilter.trim().toLowerCase();
-  const items = q ? S.library.filter(it => [it.title, it.artist, it.album, it.rel].join(' ').toLowerCase().includes(q)) : S.library;
+  const items = libVisible();
+  const q = (S.libFilter || '').trim();
   syncList($('#libList'), items, {
     key: it => it.id,
     render: (it, i) => libRow(it, i),
@@ -2875,16 +2972,13 @@ function updateLibCount() {
 $('#libFilter').oninput = e => { S.libFilter = e.target.value; renderLibrary(); };
 $('#libRefresh').onclick = () => loadLibrary(true);
 $('#libSelAll').onclick = () => {
-  const q = S.libFilter.trim().toLowerCase();
-  const items = q ? S.library.filter(it => [it.title, it.artist, it.album, it.rel].join(' ').toLowerCase().includes(q)) : S.library;
-  items.forEach(it => S.libChecked.add(it.id));
+  libVisible().forEach(it => S.libChecked.add(it.id));
   renderLibrary();
 };
 $('#libSelNone').onclick = () => { S.libChecked.clear(); renderLibrary(); };
 $('#libDel').onclick = () => deleteItems([...S.libChecked]);
 $('#libPlayAll').onclick = () => {
-  const q = S.libFilter.trim().toLowerCase();
-  const items = q ? S.library.filter(it => [it.title, it.artist, it.album, it.rel].join(' ').toLowerCase().includes(q)) : S.library;
+  const items = libVisible();
   if (!items.length) return toast('本地库是空的');
   playQueue(items.map(libTrack), 0, '本地库');
 };
@@ -2908,10 +3002,61 @@ async function deleteItems(ids) {
 }
 
 /* ---------------------------------------------------------------- 播放器 */
+/* 没有 url 的条目绝不能塞进播放器(audio.src = undefined 会让整条播放链断掉):
+   按它自己的来源走正确入口 —— 本地 / 收藏 / 待解析的网络曲 / 我的页占位。 */
+function playEntryFallback(t) {
+  if (!t) { toast('没有可播放的曲目'); return false; }
+  if (t.kind === 'local' && t.id) {
+    setStatus('本地曲目准备中…', 'busy');
+    libFull(t.id).then(it => playTrack(libTrack(it), S.queue, locateEntry(S.queue, t)));
+    return true;
+  }
+  if (t.kind === 'fav' && t.song) {
+    const i = locateEntry(S.queue, t);
+    playFav(t, S.queue, i >= 0 ? i : undefined);
+    return true;
+  }
+  if (t.mineKey) { mineUpgradeEntry(t).then(ok => { if (ok) playQueueAt(locateEntry(S.queue, t)); }); return true; }
+  if (t.sid) {
+    const it = (S.results || []).find(x => x.sid === t.sid) || (S.taste || []).find(x => x.sid === t.sid)
+      || PL.pool.get(t.sid) || null;
+    if (it) { playItem(it); return true; }
+    toast('这首还没解析到直链，回列表里点它一下');
+    return false;
+  }
+  toast('这条没有可播放的地址');
+  return false;
+}
+/* 播队列里的某一条(队列和下标已经定好): 有地址就直接放, 没地址交给它自己的解析入口 */
+function playTrackEntry(entry, label) {
+  if (!entry) { toast('队列里没有这一条'); return false; }
+  if (entry.url) {
+    playTrack(entry, S.queue, S.qi);
+    if (label) toast(`播放「${label}」共 ${S.queue.length} 首`);
+    return true;
+  }
+  if (label) toast(`播放「${label}」共 ${S.queue.length} 首（这一首要先解析）`);
+  return playEntryFallback(entry);
+}
 function playTrack(track, queue, index) {
-  if (queue && queue.length) { S.queue = queue; S.qi = index || 0; }
-  else if (!S.queue.some(t => (t.sid && t.sid === track.sid) || (t.id && t.id === track.id))) { S.queue = [track]; S.qi = 0; }
+  if (!track) { toast('没有可播放的曲目'); return; }
+  if (!String(track.url || '').trim()) return playEntryFallback(track);   // 没有地址: 走它自己的入口
   S.cur = track;
+  if (queue && queue.length) {
+    S.queue = queue;
+    qidOf(track);
+    // 点当前队列的第 i 项就沿用队列并更新下标; index 没给/越界时按稳定身份在队列里重新定位
+    let i = (Number.isInteger(index) && index >= 0 && index < queue.length && queue[index] === track) ? index
+      : locateEntry(queue, track);
+    if (i < 0) i = (Number.isInteger(index) && index >= 0 && index < queue.length) ? index : 0;
+    noteHistory(S.qi);
+    S.qi = i;
+  } else {
+    // 不带队列: 队列里已经有这首(哪怕是另一个对象/同一首重复入队)就沿用队列, 只同步下标, 不缩成一首
+    const i = locateEntry(S.queue, track);
+    if (i >= 0) { noteHistory(S.qi); S.qi = i; }
+    else { noteHistory(S.qi); qidOf(track); S.queue = [track]; S.qi = 0; }
+  }
   initAudioGraph();
   // 放的不再是私人FM 队列里的歌（换成榜单/本地/搜索了）就别再自动续FM，免得把别人的队列顶掉
   if (S.mineFmOn && !(S.queue || []).some(x => trackKey(x) === trackKey(track))) S.mineFmOn = false;
@@ -2948,8 +3093,10 @@ function playTrack(track, queue, index) {
 }
 function playQueue(list, idx, label) {
   if (!list.length) return toast('列表里没有可播放的');
-  S.queue = list; S.qi = idx;
-  playTrack(list[idx], list, idx);
+  list.forEach(qidOf);
+  const i = (Number.isInteger(idx) && idx >= 0 && idx < list.length) ? idx : 0;
+  S.queue = list; S.qi = i;
+  playTrack(list[i], list, i);
   toast(`播放「${label}」共 ${list.length} 首`);
 }
 function updateNowPlaying() {
@@ -2972,21 +3119,99 @@ function markPlayingRows() {
   $$('.row.lib').forEach(el => el.classList.toggle('playing', !!(S.cur && S.cur.kind === 'local' && el.dataset.k === S.cur.id)));
 }
 function togglePlay() {
-  if (!S.cur) { const first = visibleResults().find(r => r.stream); if (first) return playTrack(netTrack(first)); if (S.library.length) return playTrack(libTrack(S.library[0])); return toast('先选一首歌'); }
+  if (!S.cur) {
+    // 没在放歌: 拿当前页面看到的列表快照当队列(页面上没点过任何条目, 别只塞一首进去)
+    const vis = visibleResults().map(netTrack);
+    const first = vis.find(t => t.url);
+    if (first) return playFromList(vis, first, '搜索结果');
+    if (S.library.length) return playFromList(S.library.map(libTrack), libTrack(S.library[0]), '本地库');
+    return toast('先选一首歌');
+  }
   if (audio.paused) { initAudioGraph(); audio.play().catch(() => { }); } else audio.pause();
 }
+/* 手动切歌的候选: 排除当前项; 明确放不了的(unavailable)尽量跳过; 随机模式必须换到别的项 */
+function switchPlan(dir, opts) {
+  const n = S.queue.length;
+  if (!n) return { err: 'empty' };
+  const cur = (Number.isInteger(S.qi) && S.qi >= 0 && S.qi < n) ? S.qi : 0;
+  if (n === 1) return { err: 'single' };
+  const picks = [];
+  for (let step = 1; step < n; step++) {
+    const i = dir > 0 ? (cur + step) % n : (cur - step + n * step) % n;
+    if (i === cur || picks.includes(i)) continue;
+    picks.push(i);
+  }
+  const ok = picks.filter(i => usableEntry(S.queue[i]));
+  const use = ok.length ? ok : picks;
+  if (opts && opts.random) return { from: cur, i: use[Math.floor(Math.random() * use.length)], skipped: 0, n };
+  const skipped = use.length ? picks.indexOf(use[0]) : 0;
+  return { from: cur, i: use[0], skipped, n };
+}
 function nextTrack(auto) {
-  if (!S.queue.length) return;
-  if (S.loop === 'shuffle') S.qi = Math.floor(Math.random() * S.queue.length);
-  else S.qi = (S.qi + 1) % S.queue.length;
+  const auto_ = !!auto;
+  const shuffle = S.loop === 'shuffle';
+  const plan = switchPlan(1, { random: shuffle });
+  if (plan.err === 'empty') { if (!auto_) toast('播放列表还是空的：先在列表里点一首歌'); return false; }
+  if (plan.err === 'single') {
+    if (!auto_) { toast('播放列表里只有这一首，没有下一首可切'); return false; }
+    playTrackEntry(S.queue[S.qi] || S.queue[0], '');   // 自然播完 + 列表循环: 就这一首就重放它
+    return true;
+  }
+  if (plan.from !== S.qi) noteHistory(S.qi);
+  S.qi = plan.i;
   playTrack(S.queue[S.qi], S.queue, S.qi);
-  if (auto) toast('下一首');
+  if (auto_) toast('下一首');
+  else if (plan.skipped) toast(`下一首：跳过 ${plan.skipped} 首放不了的`);
+  return true;
 }
 function prevTrack() {
-  if (!S.queue.length) return;
-  if (audio.currentTime > 3) { audio.currentTime = 0; return; }
-  S.qi = (S.qi - 1 + S.queue.length) % S.queue.length;
+  const plan = switchPlan(-1, { random: S.loop === 'shuffle' });
+  if (plan.err === 'empty') { toast('播放列表还是空的：先在列表里点一首歌'); return false; }
+  if (plan.err === 'single') { toast('播放列表里只有这一首，没有上一首可切'); return false; }
+  if (S.loop === 'shuffle') {
+    // 随机上一首: 优先回到实际听过的上一项, 没有历史就用"明确的非当前候选"
+    let back = -1;
+    while (PL.hist.length) {
+      const h = PL.hist.pop();
+      if (h !== S.qi && h >= 0 && h < S.queue.length) { back = h; break; }
+    }
+    if (back < 0) back = plan.i;                       // 无历史: 明确的非当前候选(不是原地不动)
+    noteHistory(S.qi);
+    S.qi = back;
+    playTrack(S.queue[S.qi], S.queue, S.qi);
+    toast('随机上一首');
+    return true;
+  }
+  noteHistory(S.qi);
+  S.qi = plan.i;
   playTrack(S.queue[S.qi], S.queue, S.qi);
+  if (plan.skipped) toast(`上一首：跳过 ${plan.skipped} 首放不了的`);
+  return true;
+}
+/* 从某个列表按"它在页面上的实际显示顺序"点歌: 建一次队列快照, 在快照里定位目标。
+   找不到目标就说清楚, 不静默播第一首。 */
+function playFromList(list, target, label, opts) {
+  const snap = (list || []).slice();
+  if (!snap.length) { toast((opts && opts.emptyMsg) || '这个列表里没有可播放的'); return false; }
+  snap.forEach(qidOf);
+  let i = locateEntry(snap, target);
+  if (i < 0) {
+    if (!target || !entryKey(target)) { toast('这一条没有可播放的信息，没有切歌'); return false; }
+    toast('这个列表里没有找到这首歌，没有切歌');
+    return false;
+  }
+  S.queue = snap;
+  S.qi = i;
+  playTrack(snap[i], snap, i);
+  if (label) setStatus(`播放「${esc(label)}」第 ${i + 1} 首`, 'ok');
+  return true;
+}
+/* 队列第 i 项: 行点击/重排之后靠身份再确认一次, 队列变了就不乱播 */
+function playQueueAt(i, t) {
+  const idx = (t && S.queue[i] === t) ? i : locateEntry(S.queue, t || S.queue[i]);
+  if (idx < 0 || !S.queue[idx]) { toast('队列已经变了，没有切歌'); return false; }
+  playTrack(S.queue[idx], S.queue, idx);
+  return true;
 }
 /* 圆角实心图标: 线条更细更干净, 不靠粗描边撑形状 */
 const PLAY_PATH = 'M8.9 6.1c0-1 1.1-1.7 2-1.1l8.3 5.2c.8.5.8 1.7 0 2.2l-8.3 5.2c-.9.5-2-.1-2-1.1z';
@@ -3713,7 +3938,7 @@ document.addEventListener('keydown', e => {
    ============================================================ */
 const PL = {
   lists: [], liked: new Set(), cur: null, songs: [], total: 0, checked: new Set(), page: 200, pool: new Map(),
-  seq: 0, qDrag: null, qDrop: null, dragK: null, dropAt: null, retried: '',
+  seq: 0, qDrag: null, qDrop: null, dragK: null, dropAt: null, retried: '', hist: [],
 };
 
 /* 和 Python 端 item_key 保持一致: 歌名|第一位歌手(归一化) */
@@ -4115,7 +4340,17 @@ async function playFav(track, queue, index) {
   const song = track.song || track;
   const k = plKey(song.name, song.singer);
   const my = ++PL.seq;                 // 点了别的歌之后, 这次迟到的解析结果就不要了
-  if (queue && queue.length) { S.queue = queue; S.qi = index || 0; }
+  if (queue && queue.length) {
+    queue.forEach(qidOf);
+    let i = (Number.isInteger(index) && index >= 0 && index < queue.length && queue[index] === track) ? index
+      : locateEntry(queue, track);
+    if (i < 0) i = (Number.isInteger(index) && index >= 0 && index < queue.length) ? index : 0;
+    noteHistory(S.qi);
+    S.queue = queue; S.qi = i;
+  } else {
+    const i = locateEntry(S.queue, track);          // 不带队列: 在现有队列里定位, 不把队列缩成一首
+    if (i >= 0) { noteHistory(S.qi); S.qi = i; }
+  }
   S.cur = track;
   queueSave();
   if (!$('#qDrawer').classList.contains('hidden')) renderQueue();
@@ -4186,10 +4421,52 @@ async function downloadFavs(songs) {
 }
 
 /* ---- 播放队列(抽屉) ---- */
-function trackKey(t) {
+/* 队列条目的稳定身份: 同一首歌在不同列表里是不同对象, 靠 === / indexOf 找会找错;
+   但也不能把"没有 sid 的条目"全拼成一个 net:undefined。
+   qid  = 入队时发给这一条的身份(重复入队也各是各的);
+   entryKey = "是不是同一首歌"的内容标识(没 sid 时退到 歌名+首位歌手)。 */
+let qSeq = 0;
+const QID_PREFIX = 'q' + Date.now().toString(36) + '-';
+function qidOf(t) {
   if (!t) return '';
-  if (t.kind === 'fav') { const s = t.song; return 'fav:' + plKey(s.name, s.singer); }
-  return t.kind === 'local' ? 'local:' + t.id : 'net:' + t.sid;
+  if (!t.qid) {
+    const id = QID_PREFIX + (++qSeq);
+    try { Object.defineProperty(t, 'qid', { value: id, enumerable: true, configurable: true, writable: true }); }
+    catch (e) { try { t.qid = id; } catch (e2) { } }
+  }
+  return t.qid || '';
+}
+function entryKey(t) {
+  if (!t) return '';
+  if (t.kind === 'fav') { const s = t.song || {}; return 'fav:' + plKey(s.name, s.singer); }
+  if (t.kind === 'local') return t.id ? 'local:' + t.id : 'local:' + plKey(t.name, t.singer);
+  if (t.sid) return 'net:' + t.sid;
+  return 'netname:' + plKey(t.name, t.singer);          // 待解析条目: 不再变成 net:undefined
+}
+const trackKey = entryKey;                              // 旧名字保留, 行为统一走 entryKey
+/* 在列表里定位一个条目: 先认对象本身, 再认 qid, 然后 sid/本地 id, 最后才按歌名+歌手 */
+function locateEntry(list, target) {
+  if (!list || !list.length || !target) return -1;
+  let i = list.indexOf(target);
+  if (i >= 0) return i;
+  if (target.qid) { i = list.findIndex(x => x && x.qid === target.qid); if (i >= 0) return i; }
+  if (target.sid) { i = list.findIndex(x => x && x.sid && x.sid === target.sid); if (i >= 0) return i; }
+  if (target.kind === 'local' && target.id) { i = list.findIndex(x => x && x.kind === 'local' && x.id === target.id); if (i >= 0) return i; }
+  if (target.kind === 'fav') { const k = entryKey(target); i = list.findIndex(x => x && entryKey(x) === k); if (i >= 0) return i; }
+  const k = entryKey(target);
+  if (k && k !== 'netname:') { i = list.findIndex(x => x && entryKey(x) === k); if (i >= 0) return i; }
+  return -1;
+}
+/* 这一条还有没有可能出声(用于手动切歌时跳过明确放不了的项) */
+const usableEntry = t => !!t && !t.unavailable && !!(t.url || t.sid || t.pending || t.defer ||
+  t.kind === 'fav' || (t.kind === 'local' && t.id) || t.mineKey);
+/* 记住"实际听过的那一项", 随机上一首优先回到它 */
+function noteHistory(from) {
+  if (!S.queue.length) return;
+  const i = Number.isInteger(from) ? from : S.qi;
+  if (!Number.isInteger(i) || i < 0 || i >= S.queue.length) return;
+  if (PL.hist[PL.hist.length - 1] !== i) PL.hist.push(i);
+  if (PL.hist.length > 200) PL.hist.splice(0, PL.hist.length - 200);
 }
 function queueSave() {
   try {
@@ -4201,7 +4478,11 @@ function queueSave() {
 function queueLoad() {
   try {
     const d = JSON.parse(localStorage.getItem('dd.queue') || '{}');
-    if (Array.isArray(d.q) && d.q.length) { S.queue = d.q; S.qi = Math.min(Math.max(0, d.i || 0), d.q.length - 1); }
+    if (Array.isArray(d.q) && d.q.length) {
+      d.q.forEach(t => { delete t.qid; qidOf(t); });      // 存下来的 qid 可能跟上一次会话撞号, 重新发一遍
+      S.queue = d.q;
+      S.qi = Math.min(Math.max(0, d.i || 0), d.q.length - 1);
+    }
   } catch (e) { }
 }
 function appendQueue(tracks, label) {
@@ -4211,6 +4492,7 @@ function appendQueue(tracks, label) {
     const k = trackKey(t);
     if (S.queue.some(x => trackKey(x) === k)) return;
     t.manual = true;
+    qidOf(t);
     S.queue.push(t);
     added++;
   });
@@ -4301,7 +4583,7 @@ function renderQueue(force) {
       <button class="qdel" title="从队列移除">✕</button>`;
     el.onclick = e => {
       if (e.target.closest('.qdel') || e.target.closest('[data-heart]')) return;
-      playTrack(t, S.queue, i);
+      playQueueAt(i, t);
     };
     el.querySelector('.qdel').onclick = e => {
       e.stopPropagation();
@@ -4439,7 +4721,7 @@ function openLibMenu(it, row) {
     bindMenuList(m, [song]);
     m.querySelector('[data-a=like]').onclick = () => { closeCtx(); toggleLike(song); };
     m.querySelector('[data-a=queue]').onclick = () => { closeCtx(); appendQueue([libTrack(it)], '右键'); };
-    m.querySelector('[data-a=play]').onclick = () => { closeCtx(); playTrack(libTrack(it)); };
+    m.querySelector('[data-a=play]').onclick = () => { closeCtx(); playLocalRow(it); };
     m.querySelector('[data-a=reveal]').onclick = () => { closeCtx(); post('/api/reveal', { path: it.path }); };
   });
 }
