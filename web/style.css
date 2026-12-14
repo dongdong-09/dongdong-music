@@ -930,6 +930,22 @@ body.frameless .main { padding-top: 4px; }
   background: linear-gradient(120deg, var(--accent), var(--accent2)); color: #fff; font-size: 10px; font-style: normal;
   line-height: 16px; text-align: center; box-shadow: 0 2px 8px rgba(0, 0, 0, .45);
 }
+/* 队列按钮: 角标只认按钮自己的右上角。
+   原来 #btnQueue 没有 position, 角标(绝对定位)的 offsetParent 是 .player —— 平时就挂在整条播放条的右上角;
+   而按钮一按下去 / 一按 Q, 按钮自己有了 transform, 又变成新的包含块, 角标当场跳一个位置。
+   这里把按钮钉成 relative, 按住和动画都只作用在内部图标层, 角标不再跟着缩、跟着跳。 */
+#btnQueue { position: relative; flex: 0 0 auto; }
+#btnQueue .cnt {
+  top: -1px; right: -2px; left: auto;           /* 固定右上锚点: 位数变多只往左扩展 */
+  white-space: nowrap;                          /* 99+ 也不换行 */
+  font-variant-numeric: tabular-nums; -moz-font-feature-settings: "tnum" 1; font-feature-settings: "tnum" 1;
+  pointer-events: none;                         /* 角标不吃指针事件, 该点按钮还是点按钮 */
+}
+#btnQueue:active { transform: none; }           /* 按下不再缩放整颗按钮(角标就会跟着缩) */
+#btnQueue > svg { transition: transform .18s var(--spring); }
+#btnQueue:active > svg { transform: scale(.94); }
+#btnQueue > svg.key-pop { animation: qIconPop .36s var(--spring); }
+@keyframes qIconPop { 0% { transform: scale(.8); } 55% { transform: scale(1.1); } 100% { transform: scale(1); } }
 #btnQueue.on, #btnLyric.on { color: var(--accent3); }
 #btnLike.on { color: #ff5c8a; }
 #btnLike.on svg { fill: currentColor; }

@@ -1606,6 +1606,7 @@ async function playMineTrack(t, el) {
     queueSave();
     renderQueue();
   }
+  syncQueueCount();
   const entry = S.queue[S.qi];
   if (!entry) { toast('这一行不在当前列表里，没有切歌'); return; }
   const g = reqNew(entry);
@@ -1648,6 +1649,7 @@ function playMineQueue(label, list, tok) {
   S.queue = snap;
   S.qi = i >= 0 ? i : 0;
   queueSave();
+  syncQueueCount();
   paintNow(snap[S.qi]);
   playTrackEntry(snap[S.qi], label, g);
 }
@@ -2308,6 +2310,7 @@ function playSearchRow(it, tok) {
   const one = netTrack(it);                            // 筛选后看不见它了: 只这一条, 不借用别人的队列
   qidOf(one);
   S.queue = [one]; S.qi = 0;
+  syncQueueCount();
   playTrack(one, S.queue, 0, tok);
   return true;
 }
@@ -3106,6 +3109,7 @@ function settleQueuePos(track, queue, index) {
     if (i >= 0) { noteHistory(S.qi); S.qi = i; }
     else { noteHistory(S.qi); qidOf(track); S.queue = [track]; S.qi = 0; }
   }
+  syncQueueCount();       // 点歌/切歌常常会把队列换成列表快照(抽屉关着也算队列变了)
 }
 function playTrack(track, queue, index, tok) {
   if (!track) { toast('没有可播放的曲目'); return; }
@@ -3161,6 +3165,7 @@ function playQueue(list, idx, label) {
   list.forEach(qidOf);
   const i = (Number.isInteger(idx) && idx >= 0 && idx < list.length) ? idx : 0;
   S.queue = list; S.qi = i;
+  syncQueueCount();
   playTrack(list[i], list, i);
   toast(`播放「${label}」共 ${list.length} 首`);
 }
@@ -3270,6 +3275,7 @@ function playFromList(list, target, label, opts, tok) {
   const g = reqNew(snap[i]);
   S.queue = snap;
   S.qi = i;
+  syncQueueCount();
   playTrack(snap[i], snap, i, g);
   if (label) setStatus(`播放「${esc(label)}」第 ${i + 1} 首`, 'ok');
   return true;
@@ -3959,8 +3965,9 @@ function watchFrost() {
 function keyAnim(sel, kind) {
   const el = typeof sel === 'string' ? $(sel) : sel;
   if (!el) return;
-  const cls = kind === 'left' ? 'key-left' : kind === 'right' ? 'key-right' : kind === 'ring' ? 'key-ring' : 'key-flash';
-  el.classList.remove('key-flash', 'key-left', 'key-right', 'key-ring');
+  const cls = kind === 'left' ? 'key-left' : kind === 'right' ? 'key-right' : kind === 'ring' ? 'key-ring'
+    : kind === 'pop' ? 'key-pop' : 'key-flash';
+  el.classList.remove('key-flash', 'key-left', 'key-right', 'key-ring', 'key-pop');
   void el.offsetWidth;
   el.classList.add(cls);
   setTimeout(() => el.classList.remove(cls), 520);
@@ -4022,7 +4029,8 @@ document.addEventListener('keydown', e => {
   if (e.key === 'MediaTrackPrevious') { e.preventDefault(); if (keyOnce('key')) $('#btnPrev').click(); keyAnim('#btnPrev'); keyHint('⏮ 上一首'); return; }
   if (typing) return;
   if (e.key === '/') { e.preventDefault(); $('#kw').focus(); keyAnim('.searchbox', 'ring'); keyHint('/ 搜索框'); return; }
-  if (e.key === 'q' || e.key === 'Q') { keyAnim('#btnQueue'); keyHint('Q 播放队列'); try { toggleQueue(); } catch (err) { } return; }
+  // 队列按钮的反馈只动内部图标层: 角标挂在按钮右上角, 整颗按钮一起缩放/位移的话角标会跟着跳
+  if (e.key === 'q' || e.key === 'Q') { keyAnim('#btnQueue svg', 'pop'); keyHint('Q 播放队列'); try { toggleQueue(); } catch (err) { } return; }
   if (e.key === 'f' || e.key === 'F') {
     const wantFs = !S.fs;
     keyAnim('#npCover');
@@ -4515,6 +4523,7 @@ async function playFav(track, queue, index, tok) {
   }
   S.cur = track;
   queueSave();
+  syncQueueCount();
   if (!$('#qDrawer').classList.contains('hidden')) renderQueue();
   paintNow(track);
   const hit = PL.pool.get(k);
@@ -4658,6 +4667,7 @@ function queueLoad() {
       S.qi = Math.min(Math.max(0, d.i || 0), d.q.length - 1);
     }
   } catch (e) { }
+  syncQueueCount();          // 恢复出来的队列也要立刻反映到角标(不靠抽屉开着)
 }
 function appendQueue(tracks, label) {
   if (!tracks || !tracks.length) return;
@@ -4712,35 +4722,51 @@ $('#qSave').onclick = async () => {
     loadPlGrid();
   } catch (err) { toast('存歌单失败: ' + err.message); }
 };
-let qSig = '';
+let qStructSig = '';                     // 队列结构: 有哪些条目、什么顺序
+let qItemSig = '';                       // 条目内容: 每行显示的歌名/歌手/来源/是否手动/封面
 let qLen = 0;
-function queueSig() {
-  return S.queue.map(t => trackKey(t)).join('\u0001') + '\u0002' + trackKey(S.cur);
+/* 数量只有一个来源: S.queue.length。角标 / 抽屉计数都从这里写, 跟抽屉开不开没关系。
+   0 首 -> 藏角标; 1-99 -> 数字; 100 起 -> 99+; 抽屉里的 #qCount 永远显示真实条数。 */
+function syncQueueCount() {
+  const n = S.queue.length;
+  const badge = $('#qBadge');
+  if (badge) {
+    const txt = n > 99 ? '99+' : String(n);
+    if (badge.textContent !== txt) badge.textContent = txt;
+    badge.classList.toggle('hidden', n === 0);
+  }
+  const c = $('#qCount');
+  if (c) c.textContent = `${n} 首`;
+}
+/* 队列结构(身份 + 顺序): 换队列/增删/重排会变, 单纯切歌不会变 */
+function queueStructSig() {
+  return S.queue.map(t => qidOf(t) + '|' + trackKey(t)).join('\u0001');
+}
+/* 条目内容: 解析回填(歌名/封面/来源)会变, 单纯切歌不会变 */
+function queueItemSig() {
+  return S.queue.map(t => {
+    const s = songOfPlayable(t) || {};
+    return [s.name || '', s.singer || '', s.sourceLabel || '', t.manual ? '1' : '', s.coverUrl || ''].join('\u0004');
+  }).join('\u0001');
 }
 function renderQueue(force) {
   const box = $('#qList');
   if (!box) return;
+  syncQueueCount();                       // 角标/计数只写这一处, 两个分支不再各写一遍
   // [本地补丁] 队列没真变就不重建 —— 原来每次调用都整列重建, 滚动位置回到顶部、序号整列重排,
-  // 看着就是"数字乱跳"。签名一样时只更新计数和当前曲高亮。
-  const sig = queueSig();
-  if (!force && sig === qSig) {
-    $('#qCount').textContent = `${S.queue.length} 首`;
-    const badge0 = $('#qBadge');
-    if (badge0) { badge0.textContent = S.queue.length > 99 ? '99+' : String(S.queue.length); badge0.classList.toggle('hidden', !S.queue.length); }
+  // 看着就是"数字乱跳"。结构 + 条目内容都没变时(典型: 只是切了首歌), 连高亮都不用重建,
+  // 只把 .cur 挪一下: 不重播入场动画、滚动位置不动、正在拖的那一行也不会被打断。
+  const ss = queueStructSig(), is = queueItemSig();
+  if (!force && ss === qStructSig && is === qItemSig) {
     const curK0 = trackKey(S.cur);
     [...box.children].forEach((el, i) => el.classList.toggle('cur', !!curK0 && curK0 === trackKey(S.queue[i])));
     return;
   }
-  qSig = sig;
+  qStructSig = ss;
+  qItemSig = is;
   const qGrew = S.queue.length > qLen;          // [本地补丁] 只有"变多了"才播入场动画(删一首不该整列重跳)
   qLen = S.queue.length;
   const keepScroll = box.scrollTop;
-  $('#qCount').textContent = `${S.queue.length} 首`;
-  const badge = $('#qBadge');
-  if (badge) {
-    badge.textContent = S.queue.length > 99 ? '99+' : String(S.queue.length);
-    badge.classList.toggle('hidden', !S.queue.length);
-  }
   $('#qEmpty').classList.toggle('hidden', S.queue.length > 0);
   box.innerHTML = '';
   const frag = document.createDocumentFragment();
