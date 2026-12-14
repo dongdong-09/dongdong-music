@@ -3451,26 +3451,72 @@ const vol = $('#vol');
 vol.oninput = () => { audio.volume = vol.value / 100; paintRange(vol, vol.value / 100); remember('vol', +vol.value); };
 paintRange(vol, audio.volume);
 $('#btnMute').onclick = () => { audio.muted = !audio.muted; $('#btnMute').style.opacity = audio.muted ? .45 : 1; };
+/* ---- 循环模式: 一张配置表 + 唯一的 syncLoopUI() ----
+   切换顺序沿用 list -> one -> shuffle -> list。图标全是本地内联 SVG 路径(24x24 viewBox, 描边用 currentColor),
+   不用 emoji / 外部字体 / 网络图片。
+   注意: 全局样式 svg { fill:none; stroke:currentColor; stroke-width:1.7; linecap/linejoin:round } 会让
+   <text> 填充的数字"消失", 所以单曲循环里的 1 是用描边路径画出来的(带自己的 stroke-width, 更粗更清楚)。 */
+const LOOP_MODES = {
+  list: {
+    label: '列表循环', title: '循环模式：列表循环（点击切换）', aria: '循环模式：列表循环',
+    // 上下两条回环箭头
+    svg: '<path d="M17 2l4 4-4 4"/><path d="M3 12V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 12v3a3 3 0 0 1-3 3H3"/>',
+  },
+  one: {
+    label: '单曲循环', title: '循环模式：单曲循环（点击切换）', aria: '循环模式：单曲循环',
+    // 回环箭头 + 正中一个 1(旗 + 竖 + 底横, 描边 2.1 比箭头粗, 任何底色都靠 currentColor 显形)
+    svg: '<path d="M17 2l4 4-4 4"/><path d="M3 12V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 12v3a3 3 0 0 1-3 3H3"/>'
+      + '<path d="M9.9 10.9 12.2 8.9V15.4" stroke-width="2.1"/><path d="M9.8 15.4h4.8" stroke-width="2.1"/>',
+  },
+  shuffle: {
+    label: '随机播放', title: '循环模式：随机播放（点击切换）', aria: '循环模式：随机播放',
+    // 两条交叉的分流箭头
+    svg: '<path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/>',
+  },
+};
+const LOOP_ORDER = ['list', 'one', 'shuffle'];
+const loopModeOf = v => (typeof v === 'string' && Object.prototype.hasOwnProperty.call(LOOP_MODES, v)) ? v : 'list';
+function syncLoopUI() {
+  const m = loopModeOf(S.loop);
+  S.loop = m;                                  // 坏值/缺值一律回退 list
+  const cfg = LOOP_MODES[m];
+  const btn = $('#btnLoop');
+  if (!btn) return m;
+  const svg = btn.querySelector('svg');
+  if (svg) {
+    if (svg.getAttribute('data-loop') !== m) {
+      svg.innerHTML = cfg.svg;                // 只换 <svg> 内部的本地路径; #btnLoop 节点和事件都不动
+      svg.setAttribute('data-loop', m);
+    }
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+  }
+  btn.style.color = m === 'list' ? '' : 'var(--accent3)';
+  btn.title = cfg.title;
+  btn.setAttribute('aria-label', cfg.aria);
+  btn.dataset.loop = m;
+  return m;
+}
 $('#btnLoop').onclick = () => {
-  S.loop = S.loop === 'list' ? 'one' : S.loop === 'one' ? 'shuffle' : 'list';
-  toast(S.loop === 'list' ? '列表循环' : S.loop === 'one' ? '单曲循环' : '随机播放');
-  $('#btnLoop').style.color = S.loop === 'list' ? '' : 'var(--accent3)';
+  S.loop = LOOP_ORDER[(LOOP_ORDER.indexOf(loopModeOf(S.loop)) + 1) % LOOP_ORDER.length];
+  syncLoopUI();
+  toast(LOOP_MODES[S.loop].label);            // 只有用户点击这一次才提示
   remember('loop', S.loop);
 };
+syncLoopUI();                                  // 初次加载: 先按 S.loop 初值(list)把图标/颜色/title/aria 对一次
 function restorePrefs() {
   const p = prefs();
   if (typeof p.vol === 'number' && p.vol >= 0 && p.vol <= 100) {
     audio.volume = p.vol / 100; vol.value = p.vol; paintRange(vol, p.vol / 100);
   }
-  if (p.loop === 'list' || p.loop === 'one' || p.loop === 'shuffle') {
-    S.loop = p.loop;
-    $('#btnLoop').style.color = S.loop === 'list' ? '' : 'var(--accent3)';
-  }
+  S.loop = loopModeOf(p.loop);                 // 认得的三种才用, 坏值/没存过回退 list
+  if (p.loop !== undefined && p.loop !== S.loop) remember('loop', S.loop);   // 坏值顺手改回 list, 偏好与界面一致
   if (p.size) { S.size = +p.size; }
   if (p.filter === 'all' || p.filter === 'lossless' || p.filter === 'playable') {
     S.filter = p.filter;                                   // 上次停在哪个筛选, 这次还是哪个
     $$('#filters .chip').forEach(c => c.classList.toggle('active', c.dataset.filter === S.filter));
   }
+  syncLoopUI();                                // 恢复结束: 图标/颜色/title/aria-label 一次性对上 S.loop
 }
 if (navigator.mediaSession) {
   try {
