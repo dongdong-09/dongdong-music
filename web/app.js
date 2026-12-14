@@ -1529,39 +1529,50 @@ function mineEntryOf(t) {
   return Object.assign(base, { pending: true });
 }
 /* 把队列里这一条(占位)原地升级成已解析的条目: 下标和队列长度都不变 */
-async function mineUpgradeEntry(entry) {
+async function mineUpgradeEntry(entry, tok) {
   const m = S.mine;
   if (!m || !entry || !entry.mineKey) return false;
   if (entry.url) return true;
+  const g = tok || PL.curTok;
   const t = m.dirTracks.concat(m.daily, m.fm).find(x => mineSig(x) === entry.mineKey) || entry;
   const hit = m.pool.get(entry.mineKey);
   if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: entry.mineKey }); return true; }
-  if (hit && hit.sid) { return mineResolveTo(entry, hit, t); }
+  if (hit && hit.sid) { return mineResolveTo(entry, hit, t, g); }
+  PL.resv.set('mine:' + entry.mineKey, g ? g.req : PL.req);
   mineResolving.add(entry.mineKey);
   try {
     const r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0 });
+    if (!reqSame(g)) { traceReq('mine-upgrade-stale', g, t.name || ''); return false; }
     const it = (r && r.item) || null;
     if (it && (it.stream || it.sid)) {
       m.pool.set(entry.mineKey, Object.assign({}, it, { sig: entry.mineKey }));
       if (it.stream) { Object.assign(entry, netTrack(it), { mineKey: entry.mineKey, name: entry.name, singer: entry.singer }); return true; }
-      return mineResolveTo(entry, it, t);
+      return mineResolveTo(entry, it, t, g);
     }
+    if (!reqSame(g)) return false;
     toast(`「${t.name || '这一首'}」没找到，点它换源重试`);
     return false;
   } catch (e) {
+    if (!reqSame(g)) return false;
     toast(`「${t.name || '这一首'}」没解析到`);
     return false;
   } finally {
-    mineResolving.delete(entry.mineKey);
-    refreshMineRows();
+    // 只清自己这一次的"解析中": 期间又点过一次同一首时, 那个新请求的标记不能被这里撤掉
+    if (PL.resv.get('mine:' + entry.mineKey) === (g ? g.req : PL.req)) {
+      PL.resv.delete('mine:' + entry.mineKey);
+      mineResolving.delete(entry.mineKey);
+      refreshMineRows();
+    }
   }
 }
 /* 有 sid 但还没直链: 走原有的点播解析, 解析好了把队列里那一条原地升级 */
-function mineResolveTo(entry, hit, t) {
+function mineResolveTo(entry, hit, t, tok) {
+  const g = tok || PL.curTok;
   entry.sid = hit.sid;
   entry.pending = false;
   entry.defer = true;
-  return resolveItemUrl(hit).then(ok => {
+  return resolveItemUrl(hit, g).then(ok => {
+    if (!reqSame(g)) { traceReq('mine-resolve-stale', g, (t && t.name) || ''); return false; }
     if (!ok) return false;
     Object.assign(entry, netTrack(hit), { mineKey: entry.mineKey, name: entry.name || hit.name, singer: entry.singer || hit.singer });
     return true;
@@ -1597,42 +1608,48 @@ async function playMineTrack(t, el) {
   }
   const entry = S.queue[S.qi];
   if (!entry) { toast('这一行不在当前列表里，没有切歌'); return; }
+  const g = reqNew(entry);
   paintNow(entry);
   setStatus('解析中…', 'busy');
   mineResolving.add(key);
   if (el) el.classList.add('pending');
   try {
     const hit = m.pool.get(key);
-    if (entry.url) { playTrack(entry, S.queue, S.qi); return; }
-    if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: key, name: entry.name || hit.name, singer: entry.singer || hit.singer }); playTrack(entry, S.queue, S.qi); return; }
-    if (hit && hit.sid) { if (await mineResolveTo(entry, hit, t)) { const j = locateEntry(S.queue, entry); if (j >= 0) { S.qi = j; playTrack(entry, S.queue, j); } } return; }
-    const ok = await mineUpgradeEntry(entry);
-    if (ok) { const i = locateEntry(S.queue, entry); if (i >= 0) { S.qi = i; playTrack(entry, S.queue, i); } return; }
+    if (entry.url) { playTrack(entry, S.queue, S.qi, g); return; }
+    if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: key, name: entry.name || hit.name, singer: entry.singer || hit.singer }); playTrack(entry, S.queue, S.qi, g); return; }
+    if (hit && hit.sid) { if (await mineResolveTo(entry, hit, t, g)) { const j = locateEntry(S.queue, entry); if (j >= 0 && reqSame(g)) { S.qi = j; playTrack(entry, S.queue, j, g); } } return; }
+    const ok = await mineUpgradeEntry(entry, g);
+    if (!reqSame(g)) return traceReq('mine-play-stale', g, t.name || '');
+    if (ok) { const i = locateEntry(S.queue, entry); if (i >= 0) { S.qi = i; playTrack(entry, S.queue, i, g); } return; }
     mineRetried.add(key);                 // 换过一次源还是没找到：置灰，点它再重试
     setStatus('没找到', 'warn');
     if (list.length > 1) toast('这首没找到，点它换源重试（不会自动跳到别的歌）');
   } catch (err) {
+    if (!reqSame(g)) return;
     if (err && err.expired) return mineExpired();
     mineRetried.add(key);
     toast('这首没找到，点它换源重试');
     setStatus('没找到', 'warn');
   } finally {
-    mineResolving.delete(key);
+    if (PL.resv.get('mine:' + key) === g.req || !PL.resv.has('mine:' + key)) mineResolving.delete(key);
     if (el) el.classList.remove('pending');
     refreshMineRows();
   }
 }
-function playMineQueue(label, list) {
+function playMineQueue(label, list, tok) {
   if (!list || !list.length) return toast('这个列表还是空的');
+  if (tok && !reqSame(tok)) return traceReq('mine-queue-stale', tok, label);   // 拉列表期间用户点了别的
+  const g = reqNew(null);
   // 整份列表都排进队列(顺序 = 页面显示顺序), 没解析好的先占位, 播到它会自动解析
   const snap = list.map(mineEntryOf);
   snap.forEach(qidOf);
   const i = snap.findIndex(e => e.url);
+  queueBump();
   S.queue = snap;
   S.qi = i >= 0 ? i : 0;
   queueSave();
   paintNow(snap[S.qi]);
-  playTrackEntry(snap[S.qi], label);
+  playTrackEntry(snap[S.qi], label, g);
 }
 /* 没解析的曲子后台悄悄解析：歌名+歌手 走同一个入口，解析好的行会自己亮起来 */
 let minePrefetching = false;
@@ -1681,10 +1698,12 @@ function minePlayAll(kind, l) {
   if (kind !== 'liked' && m.dir === kind && m.dirId === l.id && m.dirTracks.length) {
     return playMineQueue(label, m.dirTracks.slice());
   }
+  const g = reqNew(null);                 // 曲目是现拉的: 拉的过程中用户点别的, 这次就不再抢播放
   Promise.resolve(mineListsOf(m, l, kind)).then(list => {
     if (m !== S.mine) return;
+    if (!reqSame(g)) return traceReq('mine-playall-stale', g, label);
     if (!list || !list.length) return toast('这张歌单是空的');
-    playMineQueue(label, list);
+    playMineQueue(label, list, g);
   }).catch(() => { });
 }
 /* 曲目不在手上时，按 id 拉一页（我喜欢的音乐要 dirid 201，不是 1） */
@@ -1735,20 +1754,26 @@ $('#mineFmStart').onclick = () => {
 };
 $('#mineFmMore').onclick = () => loadMineFm(20);
 /* 播放推进时被 audio.onended 叫：队列里剩 ≤3 首就悄悄续一批（"放完自动续"） */
-async function mineMaybeContinue() {
+async function mineMaybeContinue(tok) {
   const m = S.mine;
   if (!m || !m.account) return;
+  const g = tok || PL.curTok;
   if (S.queue.length < 2) return;
   if (S.queue.length - S.qi > MINE_FM_LOW) return;
   if (fmLastPull && Date.now() - fmLastPull < 5000) return;
   fmLastPull = Date.now();
+  const q0 = S.queue;                    // 记住是哪条队列: 回来时它要是被换掉/清空, 这批就不往里塞
   const was = S.queue.length;
   const before = m.fm.length;
   await loadMineFm(MINE_FM_N);
+  if (!reqLive(g)) return traceReq('fm-fill-stale', g, 'queue ' + was);
+  if (S.queue !== q0) return traceReq('fm-fill-replaced', g, 'queue ' + was);
   const fresh = m.fm.slice(before);
   if (!fresh.length) return;
   const q = fresh.map(t => netTrack(Object.assign({}, t, { sig: mineSig(t) })));
+  q.forEach(qidOf);
   S.queue = S.queue.concat(q);
+  queueBump();                           // 队列变长了: 之前"沿队列往下走"的延时动作要重新计时
   queueSave();
   renderQueue();
   if (S.view === 'mine') renderMineFm();
@@ -2243,10 +2268,12 @@ const netTrack = it => ({
 });
 /* 只负责"把一项解析到直链", 不碰队列也不换当前曲 —— 调用方自己决定放哪一条。
    这样"我的页/收藏/搜索"各自保住自己的队列, 不会被解析过程顶掉。 */
-async function resolveItemUrl(it) {
+async function resolveItemUrl(it, tok) {
   if (!it) return null;
   if (!it.pending && !it.defer && it.stream) return it;
   if (it.unavailable || !it.sid) return null;
+  const g = tok || PL.curTok;
+  PL.resv.set(it.sid, g ? g.req : PL.req);
   S.resolving.add(it.sid); it.resolving = true; refreshTracks();
   toast(`正在解析「${it.name}」的下载地址…`);
   try {
@@ -2254,35 +2281,45 @@ async function resolveItemUrl(it) {
     const t0 = Date.now();
     while (Date.now() - t0 < 45000) {
       await new Promise(r => setTimeout(r, 800));
+      if (!reqSame(g)) { traceReq('resolve-abort', g, it.name || ''); return null; }   // 期间切歌/清空了: 别再用旧结果
       let d = null;
       try { d = await api('/api/item?sid=' + it.sid); } catch (e) { break; }
       const cur = d && d.item;
       if (!cur || cur.pending || cur.defer) continue;    // 还在解析: 继续等, 别急着把"解析中"撤掉
+      if (!reqSame(g)) { traceReq('resolve-abort2', g, it.name || ''); return null; }
       Object.assign(it, cur);
       return cur.stream ? it : null;
     }
+    if (!reqSame(g)) return null;
     it.defer = true; it.pending = false;
     return null;
   } finally {
-    S.resolving.delete(it.sid); it.resolving = false; refreshTracks();
+    // 只清自己这一次的标记: 同一首又被点过一次的话, 那个新请求的"解析中"不能被这里撤掉
+    if (PL.resv.get(it.sid) === (g ? g.req : PL.req)) {
+      PL.resv.delete(it.sid);
+      S.resolving.delete(it.sid); it.resolving = false; refreshTracks();
+    }
   }
 }
 /* 搜索结果行: 队列按列表实际显示顺序建一次快照, 再在快照里定位这一行 */
-function playSearchRow(it) {
+function playSearchRow(it, tok) {
   const target = netTrack(it);
-  if (playFromList(visibleResults().map(netTrack), target, '搜索结果')) return true;
+  if (playFromList(visibleResults().map(netTrack), target, '搜索结果', null, tok)) return true;
   const one = netTrack(it);                            // 筛选后看不见它了: 只这一条, 不借用别人的队列
   qidOf(one);
   S.queue = [one]; S.qi = 0;
-  playTrack(one, S.queue, 0);
+  playTrack(one, S.queue, 0, tok);
   return true;
 }
-async function playItem(it) {
+async function playItem(it, tok) {
   if (!it) return;
-  if (!it.pending && !it.defer && it.stream) return playSearchRow(it);
+  if (tok && !reqSame(tok)) return traceReq('item-stale-in', tok, it.name || '');
+  const g = tok || reqNew(netTrack(it));
+  if (!it.pending && !it.defer && it.stream) return playSearchRow(it, g);
   if (it.unavailable) return toast('这首解析不到直链（可能是会员曲目）');
-  const ok = await resolveItemUrl(it);
-  if (ok) playSearchRow(it);
+  const ok = await resolveItemUrl(it, g);
+  if (!reqSame(g)) return traceReq('item-stale', g, it.name || '');
+  if (ok) playSearchRow(it, g);
   else toast('解析超时或者这首拿不到直链，换个音源试试');
 }
 const libTrack = it => ({
@@ -3004,23 +3041,35 @@ async function deleteItems(ids) {
 /* ---------------------------------------------------------------- 播放器 */
 /* 没有 url 的条目绝不能塞进播放器(audio.src = undefined 会让整条播放链断掉):
    按它自己的来源走正确入口 —— 本地 / 收藏 / 待解析的网络曲 / 我的页占位。 */
-function playEntryFallback(t) {
+function playEntryFallback(t, tok) {
   if (!t) { toast('没有可播放的曲目'); return false; }
+  if (tok && !reqSame(tok)) return traceReq('fallback-stale', tok, t.name || '');
+  const g = tok || reqNew(t);
   if (t.kind === 'local' && t.id) {
     setStatus('本地曲目准备中…', 'busy');
-    libFull(t.id).then(it => playTrack(libTrack(it), S.queue, locateEntry(S.queue, t)));
+    libFull(t.id).then(it => {
+      if (!reqSame(g)) return traceReq('local-full-stale', g, t.name || '');
+      playTrack(libTrack(it), S.queue, locateEntry(S.queue, t), g);
+    });
     return true;
   }
   if (t.kind === 'fav' && t.song) {
     const i = locateEntry(S.queue, t);
-    playFav(t, S.queue, i >= 0 ? i : undefined);
+    playFav(t, S.queue, i >= 0 ? i : -1, g);
     return true;
   }
-  if (t.mineKey) { mineUpgradeEntry(t).then(ok => { if (ok) playQueueAt(locateEntry(S.queue, t)); }); return true; }
+  if (t.mineKey) {
+    mineUpgradeEntry(t, g).then(ok => {
+      if (!ok || !reqSame(g)) return traceReq('mine-entry-stale', g, t.name || '');
+      const j = locateEntry(S.queue, t);
+      if (j >= 0) playQueueAt(j, S.queue[j], g);
+    });
+    return true;
+  }
   if (t.sid) {
     const it = (S.results || []).find(x => x.sid === t.sid) || (S.taste || []).find(x => x.sid === t.sid)
       || PL.pool.get(t.sid) || null;
-    if (it) { playItem(it); return true; }
+    if (it) { playItem(it, g); return true; }
     toast('这首还没解析到直链，回列表里点它一下');
     return false;
   }
@@ -3028,19 +3077,19 @@ function playEntryFallback(t) {
   return false;
 }
 /* 播队列里的某一条(队列和下标已经定好): 有地址就直接放, 没地址交给它自己的解析入口 */
-function playTrackEntry(entry, label) {
+function playTrackEntry(entry, label, tok) {
   if (!entry) { toast('队列里没有这一条'); return false; }
   if (entry.url) {
-    playTrack(entry, S.queue, S.qi);
+    playTrack(entry, S.queue, S.qi, tok);
     if (label) toast(`播放「${label}」共 ${S.queue.length} 首`);
     return true;
   }
   if (label) toast(`播放「${label}」共 ${S.queue.length} 首（这一首要先解析）`);
-  return playEntryFallback(entry);
+  return playEntryFallback(entry, tok);
 }
-function playTrack(track, queue, index) {
-  if (!track) { toast('没有可播放的曲目'); return; }
-  if (!String(track.url || '').trim()) return playEntryFallback(track);   // 没有地址: 走它自己的入口
+/* 队列位置落到这一条: 点歌/切歌不管这条要不要先解析, 下标都立刻指向它 ——
+   下一次"下一首"就从最新目标往下走, 不会退回上一次的位置。 */
+function settleQueuePos(track, queue, index) {
   S.cur = track;
   if (queue && queue.length) {
     S.queue = queue;
@@ -3057,17 +3106,33 @@ function playTrack(track, queue, index) {
     if (i >= 0) { noteHistory(S.qi); S.qi = i; }
     else { noteHistory(S.qi); qidOf(track); S.queue = [track]; S.qi = 0; }
   }
+}
+function playTrack(track, queue, index, tok) {
+  if (!track) { toast('没有可播放的曲目'); return; }
+  if (tok && !reqSame(tok)) return traceReq('play-stale', tok, track.name || '');   // 迟到的调用: 交给新请求的人去放
+  const g = tok || reqNew(track);                          // 链路里传来的令牌沿用, 否则这一次就是新请求
+  if (!String(track.url || '').trim()) {
+    // 还没解析的条目: 队列和下标先落到这一条(下一次切歌就以它为起点), 解析交给它自己的入口
+    settleQueuePos(track, queue, index);
+    paintNow(track);
+    return playEntryFallback(track, g);
+  }
+  settleQueuePos(track, queue, index);
   initAudioGraph();
   // 放的不再是私人FM 队列里的歌（换成榜单/本地/搜索了）就别再自动续FM，免得把别人的队列顶掉
   if (S.mineFmOn && !(S.queue || []).some(x => trackKey(x) === trackKey(track))) S.mineFmOn = false;
   audio.src = track.url;
   audio.load();
   clearTimeout(PL.stall);
+  PL.curTok = g;
+  PL.load = (PL.load || 0) + 1;             // 新的媒体加载: ended/error 的一次性标记跟着这次加载走
+  PL.errLoad = -1;
   if (String(track.url || '').includes('/api/stream')) {
     // 有的音源直链会"连上但不给数据", 12 秒还没动静就当它坏了
     PL.stall = setTimeout(() => {
+      if (!reqSame(g)) return traceReq('stall-stale', g, track.name || '');
       if (audio.currentTime > 0.2 || PL.retried === trackKey(S.cur)) return;
-      if (S.cur && trackKey(S.cur) === trackKey(track)) retryStale(track);
+      if (S.cur && trackKey(S.cur) === trackKey(track)) retryStale(track, g);
     }, 12000);
   }
   const p = audio.play();
@@ -3147,26 +3212,28 @@ function switchPlan(dir, opts) {
   const skipped = use.length ? picks.indexOf(use[0]) : 0;
   return { from: cur, i: use[0], skipped, n };
 }
-function nextTrack(auto) {
+function nextTrack(auto, tok) {
+  if (tok && !reqSame(tok)) return traceReq('next-stale', tok);      // 迟到的自动续播: 用户已经点了别的
   const auto_ = !!auto;
   const shuffle = S.loop === 'shuffle';
   const plan = switchPlan(1, { random: shuffle });
-  if (plan.err === 'empty') { if (!auto_) toast('播放列表还是空的：先在列表里点一首歌'); return false; }
+  if (plan.err === 'empty') { reqNew(null); if (!auto_) toast('播放列表还是空的：先在列表里点一首歌'); return false; }
   if (plan.err === 'single') {
     if (!auto_) { toast('播放列表里只有这一首，没有下一首可切'); return false; }
-    playTrackEntry(S.queue[S.qi] || S.queue[0], '');   // 自然播完 + 列表循环: 就这一首就重放它
+    playTrackEntry(S.queue[S.qi] || S.queue[0], '', tok);   // 自然播完 + 列表循环: 就这一首就重放它
     return true;
   }
   if (plan.from !== S.qi) noteHistory(S.qi);
   S.qi = plan.i;
-  playTrack(S.queue[S.qi], S.queue, S.qi);
+  const g = tok || reqNew(S.queue[S.qi]);            // 这一次切歌只开一个请求号(目标就是它), 内部不再 ++
+  playTrack(S.queue[S.qi], S.queue, S.qi, g);
   if (auto_) toast('下一首');
   else if (plan.skipped) toast(`下一首：跳过 ${plan.skipped} 首放不了的`);
   return true;
 }
 function prevTrack() {
   const plan = switchPlan(-1, { random: S.loop === 'shuffle' });
-  if (plan.err === 'empty') { toast('播放列表还是空的：先在列表里点一首歌'); return false; }
+  if (plan.err === 'empty') { reqNew(null); toast('播放列表还是空的：先在列表里点一首歌'); return false; }
   if (plan.err === 'single') { toast('播放列表里只有这一首，没有上一首可切'); return false; }
   if (S.loop === 'shuffle') {
     // 随机上一首: 优先回到实际听过的上一项, 没有历史就用"明确的非当前候选"
@@ -3178,19 +3245,19 @@ function prevTrack() {
     if (back < 0) back = plan.i;                       // 无历史: 明确的非当前候选(不是原地不动)
     noteHistory(S.qi);
     S.qi = back;
-    playTrack(S.queue[S.qi], S.queue, S.qi);
+    playTrack(S.queue[S.qi], S.queue, S.qi, reqNew(S.queue[S.qi]));
     toast('随机上一首');
     return true;
   }
   noteHistory(S.qi);
   S.qi = plan.i;
-  playTrack(S.queue[S.qi], S.queue, S.qi);
+  playTrack(S.queue[S.qi], S.queue, S.qi, reqNew(S.queue[S.qi]));
   if (plan.skipped) toast(`上一首：跳过 ${plan.skipped} 首放不了的`);
   return true;
 }
 /* 从某个列表按"它在页面上的实际显示顺序"点歌: 建一次队列快照, 在快照里定位目标。
    找不到目标就说清楚, 不静默播第一首。 */
-function playFromList(list, target, label, opts) {
+function playFromList(list, target, label, opts, tok) {
   const snap = (list || []).slice();
   if (!snap.length) { toast((opts && opts.emptyMsg) || '这个列表里没有可播放的'); return false; }
   snap.forEach(qidOf);
@@ -3200,17 +3267,18 @@ function playFromList(list, target, label, opts) {
     toast('这个列表里没有找到这首歌，没有切歌');
     return false;
   }
+  const g = reqNew(snap[i]);
   S.queue = snap;
   S.qi = i;
-  playTrack(snap[i], snap, i);
+  playTrack(snap[i], snap, i, g);
   if (label) setStatus(`播放「${esc(label)}」第 ${i + 1} 首`, 'ok');
   return true;
 }
 /* 队列第 i 项: 行点击/重排之后靠身份再确认一次, 队列变了就不乱播 */
-function playQueueAt(i, t) {
+function playQueueAt(i, t, tok) {
   const idx = (t && S.queue[i] === t) ? i : locateEntry(S.queue, t || S.queue[i]);
   if (idx < 0 || !S.queue[idx]) { toast('队列已经变了，没有切歌'); return false; }
-  playTrack(S.queue[idx], S.queue, idx);
+  playTrack(S.queue[idx], S.queue, idx, tok);
   return true;
 }
 /* 圆角实心图标: 线条更细更干净, 不靠粗描边撑形状 */
@@ -3235,30 +3303,71 @@ audio.onpause = () => { document.body.classList.remove('playing'); setPlayIcon(f
 audio.onended = () => fmOnEnded();
 /* 私人FM 开着时，先悄悄把后面续上，再走原来的"下一首"逻辑（放完自动续的落点） */
 function fmOnEnded() {
+  const tok = PL.curTok;
+  if (!tok) return;
+  // 同一段播放(同一次媒体加载)的 ended 和 error 只推进一次, 不然后面两步会各推一把。
+  // 用"真的开始出过声的那次加载"做标记: 推进之后这个值还不更新, 所以同一刻连发的事件都算重复。
+  if (PL.advHandled === PL.playedLoad) return traceReq('ended-dup', tok);
+  PL.advHandled = PL.playedLoad;
+  const g = reqNew(S.cur);
+  if (!reqSame(g)) return;
   const fm = !!S.mineFmOn && !!S.mine && !!S.mine.account;
   if (fm && S.queue.length - S.qi <= MINE_FM_LOW + 1) {
-    mineMaybeContinue().finally(() => nextTrack(true));
+    traceReq('fm-continue', g);
+    mineMaybeContinue(g).finally(() => {
+      if (!reqSame(g)) return traceReq('fm-continue-stale', g);   // 续播回来时已经切歌了: 什么都不做
+      nextTrack(true);
+    });
     return;
   }
-  if (S.loop === 'one') { audio.currentTime = 0; audio.play(); }
-  else if (S.loop === 'list' && S.qi >= S.queue.length - 1) { document.body.classList.remove('playing'); setPlayIcon(false); }
-  else nextTrack(true);
+  if (S.loop === 'one') { audio.currentTime = 0; audio.play(); return; }
+  if (S.loop === 'list' && S.qi >= S.queue.length - 1) { document.body.classList.remove('playing'); setPlayIcon(false); return; }
+  nextTrack(true, g);
 }
 audio.onerror = () => {
+  const g = PL.curTok;
+  if (!g || !reqSame(g)) return traceReq('error-stale', g);       // 旧歌的错误事件: 现在放的已经不是它了
+  if (PL.advHandled === PL.playedLoad) return traceReq('error-after-advance', g);
+  if (PL.errLoad === PL.load) return traceReq('error-dup', g);    // 同一次加载的重复 error 只处理一回
+  PL.errLoad = PL.load;
+  traceReq('error', g);
   setStatus('播放失败', 'err');
-  retryStale(S.cur);
+  retryStale(S.cur, g);
 };
-audio.addEventListener('playing', () => { clearTimeout(PL.stall); PL.retried = ''; });
+audio.addEventListener('playing', () => {
+  clearTimeout(PL.stall);
+  PL.retried = '';
+  PL.retryChain = 0;          // 正常播出来了: 连续失败计数归零(失败上限只数连着的)
+  PL.playedLoad = PL.load;    // 这一段媒体真的出声了: 它的 ended/error 才算"该推进的那一次"
+});
 audio.addEventListener('timeupdate', () => { if (audio.currentTime > 0.2) clearTimeout(PL.stall); });
 /* 直链过期 / 连接卡死(一个字节都不给) 时, 同一首重找一次音源, 别让用户自己去列表里再点一遍 */
-function retryStale(t) {
+function retryStale(t, tok) {
   if (!t) return false;
+  const g = tok || PL.curTok;
+  if (!reqSame(g)) return traceReq('retry-stale', g, t.name || '');     // 旧请求: 不碰新歌
+  if (!S.cur || trackKey(S.cur) !== trackKey(t)) return traceReq('retry-notcur', g, t.name || '');
   const key = trackKey(t);
   const i = S.queue.findIndex(x => trackKey(x) === key);
   if (PL.retried === key) {
     // 重找过还是不行: 别让用户对着静音发呆, 直接往下走
+    if (PL.retryChain >= 3) {                 // 连着几首都拿不到, 停下来提示, 不再往下滚
+      PL.retryChain = 0;
+      setStatus('这几首都拿不到音源', 'warn');
+      toast('连着几首都拿不到音源，先停下来');
+      return traceReq('retry-chain-stop', g);
+    }
+    const next = (i >= 0 && i + 1 < S.queue.length) ? S.queue[i + 1] : null;
     toast('这首的音源不行，跳到下一首');
-    if (i >= 0 && i + 1 < S.queue.length) setTimeout(() => playFav(S.queue[i + 1], S.queue, i + 1), 600);
+    if (next) {
+      PL.retryChain++;
+      setTimeout(() => {
+        if (!reqLive(g)) return traceReq('retry-jump-stale', g, (next.name || ''));   // 延时里切了歌/清了队列
+        const j = locateEntry(S.queue, next);       // 队列可能被重排过: 按身份重新定位
+        if (j < 0) { toast('队列变了，不再自动跳'); return traceReq('retry-jump-gone', g); }
+        playFav(S.queue[j], S.queue, j);
+      }, 600);
+    }
     return false;
   }
   PL.retried = key;
@@ -3266,7 +3375,11 @@ function retryStale(t) {
   if (!song || !song.name) return false;
   PL.pool.delete(plKey(song.name, song.singer));
   toast('这个音源不行，换一个…');
-  setTimeout(() => { playFav(i >= 0 ? S.queue[i] : { kind: 'fav', song }, S.queue, i); }, 500);
+  setTimeout(() => {
+    if (!reqLive(g)) return traceReq('retry-same-stale', g, song.name || '');
+    const j = locateEntry(S.queue, t);
+    playFav(j >= 0 ? S.queue[j] : { kind: 'fav', song }, S.queue, j >= 0 ? j : -1);
+  }, 500);
   return true;
 }
 audio.addEventListener('playing', () => {
@@ -3357,8 +3470,9 @@ if (navigator.mediaSession) {
   try {
     navigator.mediaSession.setActionHandler('play', togglePlay);
     navigator.mediaSession.setActionHandler('pause', togglePlay);
-    navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
-    navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
+    // 一次媒体键可能同时从 keydown 和 mediaSession 两条路投递: 只认其中一条, 另一次真实点击照样响应
+    navigator.mediaSession.setActionHandler('nexttrack', () => { if (keyOnce('media')) nextTrack(); });
+    navigator.mediaSession.setActionHandler('previoustrack', () => { if (keyOnce('media')) prevTrack(); });
   } catch (e) { }
 }
 
@@ -3393,6 +3507,9 @@ function plainLyric(text) {
 }
 async function loadLyric(track) {
   renderLyricLines([]);
+  const k = entryKey(track);
+  // 迟到的歌词只属于它自己那首: 现在放的换了就不许往面板上写(标题/进度/歌词都要看这一条)
+  const still = () => S.cur === track || (!!S.cur && entryKey(S.cur) === k);
   const grab = async () => {
     const r = await fetch(track.lyricUrl);
     const text = await r.text();
@@ -3404,10 +3521,10 @@ async function loadLyric(track) {
       // 后端会在后台再找一份（可能略慢），等一下再问一次
       setLyricPane('#lyricsBody', '<div class="muted pad">歌词找一下…</div>');
       await new Promise(r => setTimeout(r, 3500));
-      if (S.cur !== track) return;
+      if (!still()) return traceReq('lyric-stale', PL.curTok, track.name || '');
       ({ lines, text } = await grab());
     }
-    if (S.cur !== track) return;
+    if (!still()) return;
     let staticOnly = false;
     if (!lines.length) {
       lines = plainLyric(text);                     // 没有时间轴也把词显示出来
@@ -3417,7 +3534,7 @@ async function loadLyric(track) {
     renderLyricLines(lines);
     if (staticOnly) toast('这首歌只有纯文本歌词（没有时间轴）');
     if (!lines.length) showNoLyric(track);
-  } catch (err) { renderLyricLines([]); showNoLyric(track); }
+  } catch (err) { if (still()) { renderLyricLines([]); showNoLyric(track); } }
 }
 function showNoLyric(track) {
   const hint = track.kind === 'local'
@@ -3900,9 +4017,9 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
-  if (e.key === 'MediaPlayPause') { e.preventDefault(); togglePlay(); keyAnim('#btnPlay'); keyHint('⏯ 播放 / 暂停'); return; }
-  if (e.key === 'MediaTrackNext') { e.preventDefault(); $('#btnNext').click(); keyAnim('#btnNext'); keyHint('⏭ 下一首'); return; }
-  if (e.key === 'MediaTrackPrevious') { e.preventDefault(); $('#btnPrev').click(); keyAnim('#btnPrev'); keyHint('⏮ 上一首'); return; }
+  if (e.key === 'MediaPlayPause') { e.preventDefault(); if (keyOnce('key')) togglePlay(); keyAnim('#btnPlay'); keyHint('⏯ 播放 / 暂停'); return; }
+  if (e.key === 'MediaTrackNext') { e.preventDefault(); if (keyOnce('key')) $('#btnNext').click(); keyAnim('#btnNext'); keyHint('⏭ 下一首'); return; }
+  if (e.key === 'MediaTrackPrevious') { e.preventDefault(); if (keyOnce('key')) $('#btnPrev').click(); keyAnim('#btnPrev'); keyHint('⏮ 上一首'); return; }
   if (typing) return;
   if (e.key === '/') { e.preventDefault(); $('#kw').focus(); keyAnim('.searchbox', 'ring'); keyHint('/ 搜索框'); return; }
   if (e.key === 'q' || e.key === 'Q') { keyAnim('#btnQueue'); keyHint('Q 播放队列'); try { toggleQueue(); } catch (err) { } return; }
@@ -3939,7 +4056,50 @@ document.addEventListener('keydown', e => {
 const PL = {
   lists: [], liked: new Set(), cur: null, songs: [], total: 0, checked: new Set(), page: 200, pool: new Map(),
   seq: 0, qDrag: null, qDrop: null, dragK: null, dropAt: null, retried: '', hist: [],
+  /* 异步竞态: 每次"新的点歌/切歌/换队列/清空"都 ++req; ver 只在队列被清空/换掉/增删/重排时 ++。
+     解析→重试→实际播放这条链全程共用同一个令牌(自己不会 ++, 所以不会被自己取消)。 */
+  /* load/playedLoad: 每一次 audio.load() 算一次媒体加载; ended/error 的"一次性推进"按加载来记,
+     所以同一段播放的两个事件(ended + error / ended 连发)只会推进一次。 */
+  req: 0, ver: 0, curTok: null, retryChain: 0, resv: new Map(), trace: [],
+  load: 0, playedLoad: -1, advHandled: -1, errLoad: -1,
 };
+/* ---- 播放请求令牌 ---- */
+function traceReq(kind, g, extra) {
+  try {
+    PL.trace.push({ at: Date.now() % 1000000, kind, req: g ? g.req : 0, key: (g && g.key) || '',
+      cur: S.cur ? entryKey(S.cur) : '', qi: S.qi, len: S.queue.length, x: extra || '' });
+    if (PL.trace.length > 240) PL.trace.splice(0, PL.trace.length - 240);
+  } catch (e) { }
+}
+/* 开一次新请求: 旧请求(以及它的定时器/轮询/重试)立刻作废 */
+function reqNew(target) {
+  clearTimeout(PL.stall);
+  const g = { req: ++PL.req, ver: PL.ver, key: target ? entryKey(target) : '', at: Date.now() };
+  PL.seq = PL.req;                      // 旧的解析序号跟着走, 老调用点不会失效
+  PL.curTok = g;
+  traceReq('new', g, target ? (target.name || '') : '');
+  return g;
+}
+function reqSame(g) { return !!g && g.req === PL.req; }
+/* 队列侧也要求没变过: 自动续播/延时跳歌这类"沿着队列往下走"的动作才用它 */
+function reqLive(g) { return reqSame(g) && (!g || g.ver === PL.ver); }
+/* 队列真的被清空/换掉/增删/重排了 */
+function queueBump() { PL.ver++; }
+/* 读接口: 看当前请求号、队列版本、实际提交的目标(只读, 不改任何状态) */
+window.ddReqProbe = () => ({
+  req: PL.req, ver: PL.ver, curTok: PL.curTok ? PL.curTok.req : 0,
+  cur: S.cur ? entryKey(S.cur) : '', qi: S.qi, len: S.queue.length,
+  src: String(audio.currentSrc || audio.src || ''), trace: PL.trace.slice(-60),
+});
+/* 同一次按键可能同时从 keydown(媒体键) 和 mediaSession 投递两次; 只挡这种"同一次投递",
+   不挡第二次点击/第二次按键(两条路分别计时)。 */
+let keyRoute = { src: '', at: -1e9 };
+function keyOnce(src) {
+  const now = performance.now();
+  const dup = !!keyRoute.src && keyRoute.src !== src && (now - keyRoute.at) < 150;
+  keyRoute = { src, at: now };
+  return !dup;
+}
 
 /* 和 Python 端 item_key 保持一致: 歌名|第一位歌手(归一化) */
 function plNorm(s) { return String(s == null ? '' : s).replace(/[\s\-_()（）\[\]【】·.,，、!！?？'"“”‘’]/g, '').toLowerCase(); }
@@ -4336,10 +4496,12 @@ async function playPlaylist(id, name) {
   toast(`开始播放「${name || d.name}」，共 ${d.total} 首`);
   playFav(q[0], q, 0);
 }
-async function playFav(track, queue, index) {
+async function playFav(track, queue, index, tok) {
   const song = track.song || track;
   const k = plKey(song.name, song.singer);
-  const my = ++PL.seq;                 // 点了别的歌之后, 这次迟到的解析结果就不要了
+  // 点了别的歌之后, 这次迟到的解析结果就不要了（新请求会 ++PL.req, 旧的令牌立刻作废）
+  if (tok && !reqSame(tok)) return traceReq('fav-stale', tok, song.name || '');
+  const g = tok || reqNew(track);
   if (queue && queue.length) {
     queue.forEach(qidOf);
     let i = (Number.isInteger(index) && index >= 0 && index < queue.length && queue[index] === track) ? index
@@ -4356,11 +4518,12 @@ async function playFav(track, queue, index) {
   if (!$('#qDrawer').classList.contains('hidden')) renderQueue();
   paintNow(track);
   const hit = PL.pool.get(k);
-  const stale = () => my !== PL.seq;
+  const stale = () => !reqSame(g);
   try {
     if (hit && hit.localId) {
       const t = libTrack(await libFull(hit.localId));
-      return stale() ? undefined : playTrack(t, queue, index);
+      if (stale()) return traceReq('fav-local-stale', g, song.name || '');
+      return playTrack(t, queue, index, g);
     }
     setStatus('解析中…', 'busy');
     $('#npArtist').textContent = `${song.singer || ''} · 正在重新找音源…`;
@@ -4372,17 +4535,27 @@ async function playFav(track, queue, index) {
     if (stale()) return;
     if (r.kind === 'local') {
       PL.pool.set(k, { k, localId: r.item.id });
-      return playTrack(libTrack(await libFull(r.item.id)), queue, index);
+      const t = libTrack(await libFull(r.item.id));
+      if (stale()) return traceReq('fav-local2-stale', g, song.name || '');
+      return playTrack(t, queue, index, g);
     }
     const it = r.item;
     PL.pool.set(k, Object.assign({}, it, { k }));
-    if (it.stream) return playTrack(netTrack(it), queue, index);
-    return playItem(it);                   // 原有的点播解析 + 轮询接手
+    if (it.stream) return playTrack(netTrack(it), queue, index, g);
+    return playItem(it, g);                // 原有的点播解析 + 轮询接手（沿用同一个令牌）
   } catch (err) {
     if (stale()) return;
     setStatus('这首没了', 'warn');
     toast(`「${song.name}」没解析到: ` + err.message);
-    if (queue && index + 1 < queue.length) setTimeout(() => playFav(queue[index + 1], queue, index + 1), 700);
+    const next = (queue && Number.isInteger(index) && index + 1 < queue.length) ? queue[index + 1] : null;
+    if (next) {
+      setTimeout(() => {
+        if (!reqSame(g)) return traceReq('fav-next-stale', g, next.name || '');
+        const j = locateEntry(S.queue, next);
+        if (j < 0) return traceReq('fav-next-gone', g);
+        playFav(S.queue[j], S.queue, j);
+      }, 700);
+    }
   }
 }
 /* 本地库详情: 库里没有这次扫描到的文件时, 就按 id 现取一份 */
@@ -4481,6 +4654,7 @@ function queueLoad() {
     if (Array.isArray(d.q) && d.q.length) {
       d.q.forEach(t => { delete t.qid; qidOf(t); });      // 存下来的 qid 可能跟上一次会话撞号, 重新发一遍
       S.queue = d.q;
+      queueBump();
       S.qi = Math.min(Math.max(0, d.i || 0), d.q.length - 1);
     }
   } catch (e) { }
@@ -4496,6 +4670,7 @@ function appendQueue(tracks, label) {
     S.queue.push(t);
     added++;
   });
+  if (added) queueBump();
   queueSave();
   renderQueue();
   toast(added ? `已加入播放列表：${added} 首（队列共 ${S.queue.length} 首）` : '这些歌已经在播放列表里了');
@@ -4521,6 +4696,8 @@ $('#btnQueue').onclick = e => { e.stopPropagation(); toggleQueue(); };
 $('#qClose').onclick = () => toggleQueue(false);
 $('#qClear').onclick = () => {
   if (!S.queue.length) return;
+  reqNew(null);            // 清空 = 旧请求全部作废: 还在解析的/等延时的都不许再把歌放回来
+  queueBump();
   S.queue = []; S.qi = -1; queueSave(); renderQueue(); toast('队列清空了');
 };
 $('#qSave').onclick = async () => {
@@ -4589,6 +4766,7 @@ function renderQueue(force) {
       e.stopPropagation();
       S.queue.splice(i, 1);
       if (S.qi >= i) S.qi = Math.max(0, S.qi - 1);
+      queueBump();                       // 队列删了一条: 之前"沿队列往下走"的延时动作不做数了
       queueSave();
       renderQueue();
     };
@@ -4613,6 +4791,7 @@ function renderQueue(force) {
       const to = d.after ? d.i + 1 : d.i;
       S.queue.splice(to > PL.qDrag ? to - 1 : to, 0, moved);
       S.qi = Math.max(0, S.queue.findIndex(x => trackKey(x) === curK));
+      queueBump();                       // 顺序变了: 提醒延时里的自动跳歌按新顺序重新定位
       queueSave();
       renderQueue();
     };
