@@ -220,6 +220,7 @@ function visLoop(ts) {
 const VIEW_ORDER = ['reco', 'mine', 'search', 'tasks', 'library', 'pl', 'plone', 'settings', 'about'];
 function showView(v) {
   const changed = S.view !== v;
+  const prev = S.view;
   const dir = VIEW_ORDER.indexOf(v) < VIEW_ORDER.indexOf(S.view) ? 'up' : 'down';
   S.view = v;
   try {
@@ -244,6 +245,9 @@ function showView(v) {
   if (changed) { lgPageIn(pg); lgEnterCards(pg); }
   lgReveal(pg);
   if (v === 'reco') loadReco();
+  // 离开「平台音乐」：扫码轮询和倒计时一起停掉（序号 ++，迟到的响应回来也认不出自己）。
+  // 回来时 loadMine 会按需复核：还没扫的码重新取一张，别拿离开前的倒计时糊弄。
+  if (prev === 'mine' && v !== 'mine') stopQrPoll();
   if (v === 'mine') loadMine();
   if (v === 'tasks') pollTasks(true);
   if (v === 'library') loadLibrary();
@@ -364,6 +368,10 @@ const MINE_EMPTY = (p) => ({
   // ent = 当前展开的内容入口(pl|daily|fm)；plTab = 歌单区在看「我创建的」还是「我收藏的」，
   // plTabManual = 用户自己点过分类（点过就不再自动跳，见 renderMinePlTabs）
   ent: 'pl', plTab: '', plTabManual: false,
+  // 登录/扫码这一摊的会话账本：reqSeq = 本平台"登录类请求"的序号，取码/轮询/取消/退出/换号/
+  // 换平台/离开页面都会 ++，旧回调回来先比序号，不属于当前会话就一声不响地退出；
+  // loadErr = 账号状态没读到的原因（读取失败 ≠ 登录失效）；unknown = 还没成功读到过状态
+  reqSeq: 0, loadErr: '', unknown: false, qrNetFails: 0, qrLoading: false, qrPulling: false,
   qr: null, qrEnd: 0, qrExpired: false, qrFail: false,
 });
 function mineState(p) { return S.mpStates[p] || (S.mpStates[p] = MINE_EMPTY(p)); }
@@ -413,6 +421,49 @@ function saveMinePref(patch) {
   remember('mine', p);
 }
 
+/* 登录失效只认**明确**的信号：401 / body 里写明没登录或 state=expired / 后端说票据失效。
+   断网、502、超时、读不到都不算 —— 那种情况页面只能说"读取失败，重试"，
+   绝不能把用户标成登录失效、也不能把人踢去重新登录。 */
+function isExpiredErr(err) {
+  if (!err) return false;
+  if (err.status === 401) return true;
+  const d = err.data;
+  if (d && typeof d === 'object' && (d.loggedIn === false || d.state === 'expired')) return true;
+  return /还没登录|登录已失效|票据失效|未登录/.test(err.message || '');
+}
+/* 给用户看的原因：HTTP 错给状态码，连不上就说"网络没通" */
+function errText(err) {
+  if (!err) return '';
+  if (err.status) return ((err.message || '').replace(/^HTTP \d+\s*/, '') || '请求被拒绝') + '（HTTP ' + err.status + '）';
+  return '网络没通';
+}
+/* 一个平台的账号数据（歌单/喜欢/推荐/FM/解析池）。换号、退出、失效都从这里清，
+   用户自己的选择（平台/入口/分类）留着不动。 */
+function mineResetData(m) {
+  if (!m) return;
+  m.account = null;
+  m.created = []; m.fav = []; m.liked = null; m.real = '';
+  m.dir = ''; m.dirId = ''; m.dirTracks = []; m.dirTotal = 0; m.dirMore = false;
+  m.daily = []; m.dailyDate = ''; m.dailyOpen = false;
+  m.fm = []; m.played = 0;
+  if (m.pool && m.pool.clear) m.pool.clear();
+}
+/* 状态没读到：还没读到过账号的平台先标成"状态未知"，别冒充"未登录" */
+function markAllUnknown() {
+  mpList().forEach(info => {
+    const st = mineState(info.key);
+    if (!st.account) st.unknown = true;
+  });
+}
+/* 未登录 / 失效 / 换号时，把"属于某个账号"的那几块 DOM 也清空。
+   数据体本身已经被 hidden 掉了，但读 DOM 还是能读到上个账号的歌单名和曲目，这里一并抹掉。 */
+function mineClearBoundDom() {
+  ['#mineLikedCards', '#mineCreated', '#mineFav', '#mineTracks', '#mineDailyList', '#mineFmList']
+    .forEach(sel => { const e = $(sel); if (e) e.innerHTML = ''; });
+  [['#mineCreatedN', '—'], ['#mineFavN', '—'], ['#mineDailyN', '—']]
+    .forEach(([sel, v]) => { const e = $(sel); if (e) e.textContent = v; });
+  ['#mineTracksMore', '#mineLikedRow', '#mineTracks'].forEach(sel => { const e = $(sel); if (e) e.classList.add('hidden'); });
+}
 /* status 一次带上所有平台：平台元信息（标签/角标/能力）记进 mpRaw，每个平台的登录态写回它自己那一份 */
 function applyMineStatus(d) {
   const plats = (d && d.platforms) || {};
@@ -420,6 +471,7 @@ function applyMineStatus(d) {
   mpList().forEach(info => {
     const p = plats[info.key] || {};
     const st = mineState(info.key);
+    st.unknown = false;                       // 这一轮读到了：状态是知道的
     // 从未登录的机器后端也是 loggedIn:false，只有 savedAt>0 才是"曾经登录过" —— 别把初始态当失效
     const everLogged = (+p.savedAt > 0) || !!(st.account && st.account.logged);
     const acc = pickPlat(p, st.account, info);
@@ -450,6 +502,8 @@ async function mineFetchStatus(pickDefault) {
   if (pickDefault || !S.mp) S.mp = defaultMinePlatform();
   const m = mineState(S.mp);
   m.ready = true;
+  m.loadErr = '';                     // 这一轮读到了：清掉"读取失败"
+  m.unknown = false;
   return m;
 }
 async function loadMine() {
@@ -457,10 +511,16 @@ async function loadMine() {
     $('#mineLoading').classList.remove('hidden');
     let err = null;
     try { await mineFetchStatus(true); } catch (e) { err = e; }
-    if (err) {                                   // 状态都读不到：落在 qq 的失效卡片上，别白屏
-      S.mp = 'qq';
-      const m0 = mineState('qq');
-      m0.ready = true; m0.expire = true;
+    if (err) {
+      // 状态读不到：不硬跳 QQ（回上次记着的平台），也不画成"登录失效"——
+      // 明确是登录失效才给重新登录，否则只给「读取失败，重试」。
+      const saved = prefs().mine;
+      S.mp = (saved && mpList().some(x => x.key === saved.p)) ? saved.p : 'qq';
+      const m0 = mineState(S.mp);
+      m0.ready = true;
+      markAllUnknown();
+      if (isExpiredErr(err)) m0.expire = true;
+      else { m0.expire = false; m0.loadErr = errText(err); }
     }
     S.mine = mineState(S.mp);
     renderMineTabs();
@@ -479,13 +539,23 @@ async function loadMine() {
       }
       if (mpInfo(m.key).supports.fm !== false && !m.fm.length) loadMineFm(MINE_FM_N, m);
     }
+    // 进来时手上还有一张没扫的码（上次离开这一页时轮询被收掉了）：重新取一张，别拿旧倒计时糊弄。
+    // 已经有活在跑的这一组就别再插一脚（那会把刚取到的码作废成"刷新中"）。
+    else if (!qrLive && !m.account && !mineIsCollect(m.key) && m.qr && !m.qrExpired && !m.qrFail
+      && mpInfo(m.key).supports.qr !== false) {
+      mineStartQr();
+    }
     return;
   }
   $('#mineLoading').classList.remove('hidden');
   let err = null;
   try { await mineFetchStatus(false); } catch (e) { err = e; }
   m.ready = true;
-  if (err) m.expire = true;
+  if (err) {
+    markAllUnknown();
+    if (isExpiredErr(err)) m.expire = true;                    // 明确的失效
+    else { m.expire = false; m.loadErr = errText(err); }       // 只是没读到
+  }
   renderMineTabs();
   renderMine();
   if (m.account || mineIsCollect(m.key)) loadMineLists();
@@ -496,9 +566,9 @@ function mineExpired() {
   if (!m) return;
   stopQrPoll();
   m.expire = true;
-  m.account = null;
-  m.created = []; m.fav = []; m.liked = null;
-  m.daily = []; m.fm = []; m.dirTracks = []; m.pool.clear();
+  m.loadErr = ''; m.unknown = false;
+  m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = false;
+  mineResetData(m);
   renderMineTabs();
   renderMine();
   toast(`${mpInfo(m.key).label}登录已失效，重新登录一次`);
@@ -662,7 +732,9 @@ function renderMineTabs() {
     const dot = b.querySelector('.mt-dot');
     if (dot) dot.classList.toggle('on', logged);
     const stx = b.querySelector('.mt-state');
-    if (stx) stx.textContent = (on ? '当前 · ' : '') + (collect ? '免登录' : (logged ? '已登录' : '未登录'));
+    // 状态没读到过时写「状态未知」——不能拿"未登录"冒充一个我们并没查证过的结论
+    if (stx) stx.textContent = (on ? '当前 · ' : '') +
+      (collect ? '免登录' : (logged ? '已登录' : (st && st.unknown ? '状态未知' : '未登录')));
   });
 }
 
@@ -744,17 +816,24 @@ function mineSetPlTab(k) {
   renderMinePlTabs();
   lgSync();
 }
-/* 切平台：换一份状态 → 重渲染 → 这个平台还没对齐过服务端状态就按需拉一次 */
+/* 切平台：换一份状态 → 重渲染 → 这个平台还没对齐过服务端状态就按需拉一次。
+   走的时候把旧平台那一摊全作废：定时器 + 在飞请求 + 序号，连它自己的歌单加载/退出结果
+   回来也认不出自己了（模块级的 cookieBusy 例外，那个必须解掉，否则新平台登不进去）。 */
 function switchMinePlatform(p) {
   if (!p || p === S.mp || !mpList().some(x => x.key === p)) return;
   stopQrPoll();
   closeMineMenu();
   const old = S.mine;
-  if (old) { old.qr = null; old.qrEnd = 0; old.qrExpired = false; old.qrFail = false; }   // 走的时候二维码那一摊收干净
+  if (old) {
+    old.reqSeq++;                                              // 旧平台没做完的登录类请求一律作废
+    old.qr = null; old.qrEnd = 0; old.qrExpired = false; old.qrFail = false;
+    old.qrLoading = false; old.qrPulling = false; old.qrNetFails = 0;
+  }
   const ta = $('#mineCookieText'); if (ta) ta.value = '';      // 别把上一个平台的 Cookie 发到别的平台去
   clearCookieErr();
   S.mp = p;
   S.mine = mineState(p);
+  loginSay(S.mine, '');                                        // 新平台的登录卡不带着旧平台的错误文案
   renderMineTabs();
   renderMine();
   loadMine();
@@ -790,7 +869,10 @@ function renderMine() {
   const needLogin = !collect && (!!m.expire || !m.account);
   if (login) login.classList.toggle('hidden', !needLogin);
   body.classList.toggle('hidden', needLogin);
-  if (needLogin) { renderMineLogin(m, info); return; }
+  if (needLogin) { mineClearBoundDom(); renderMineLogin(m, info); return; }
+  // 已经登上了：登录卡那一摊的提示不许留字（卡片是收着的，但 DOM 里别留上一个账号/上一个平台的错误）
+  loginSay(m, '');
+  m.qrFail = false; m.qrNetFails = 0;
 
   const a = m.account;
   if (a) {
@@ -846,29 +928,48 @@ function renderMine() {
 }
 function renderMineLogin(m, info) {
   info = info || mpInfo(m.key);
-  const box = $('#mineQrBody'), btn = $('#mineQrBtn'), rf = $('#mineQrRefresh');
+  const box = $('#mineQrBody'), btn = $('#mineQrBtn'), rf = $('#mineQrRefresh'), cn = $('#mineQrCancel');
+  const v = (id) => document.getElementById(id);
   const canQr = info.supports.qr !== false;
   box.classList.toggle('hidden', !m.qr);
   btn.classList.toggle('hidden', !!m.qr || !canQr);       // 不支持扫码的平台不给这个按钮，只留 Cookie 入口
   btn.textContent = m.expire ? '重新扫码登录' : '扫码登录';
-  rf.classList.toggle('hidden', !(m.qr && (m.qrExpired || m.qrFail)));
-  // Cookie 兜底入口只在"没在展示二维码"时出现，且保持收起（卡片里没有 hidden 类 → 到这一行就是未登录态）
+  rf.classList.toggle('hidden', !(m.qrExpired || m.qrFail));   // 出错就给「刷新二维码」当重试（码还没拿到时也在）
+  // 「取消登录」只在真有一轮在跑的时候给：等扫码 / 已扫码才取消得动，
+  // 过期或失败的那一轮已经结束了，这时候摆一个"取消"只会让人以为还有东西挂在天上
+  if (cn) cn.classList.toggle('hidden', !canQr || !(m.qrLoading || (m.qr && !m.qrExpired && !m.qrFail)));
+  // Cookie 兜底入口：二维码拿出来之后收起来；不支持扫码的平台直接摊开（它就是唯一方式，别逼人多点一下）
   const ck = $('#mineCookie');
   ck.classList.toggle('hidden', !!m.qr);
-  if (m.qr) {
-    ck.classList.remove('open');
-    $('#mineCookieFold').setAttribute('aria-expanded', 'false');
-  }
+  if (m.qr) openCookie(false);
+  else if (!canQr) openCookie(true);
   // 折叠条文案：不支持扫码时它就是唯一入口
   const fold = $('#mineCookieFold');
   if (fold) fold.innerHTML = esc(canQr ? '扫码登录不成功？用 Cookie 登录' : '这个平台只能用 Cookie 登录') +
     '<span class="ml-caret" aria-hidden="true">▾</span>';
   clearCookieErr();
+  // 账号状态没读到 ≠ 登录失效：只给「重试读取」，不把用户标成失效、也不推去重新登录
+  const retry = v('mineLoginRetry');
+  if (retry) retry.classList.toggle('hidden', !m.loadErr);
+  const hint = $('#mineLoginHint');
+  // 容器外那行只在真的有当前错误时留字，其他情况一律清掉（否则会把上一个平台的错误文案带过来）
+  const hasErr = !!m.loadErr || !!m.qrFail || (m.qrNetFails || 0) >= 2;
+  if (!hasErr) loginSay(m, '');
+  if (m.loadErr) {
+    loginSay(m, `${info.label}账号状态读取失败：${m.loadErr}`);
+    if (btn) btn.classList.add('hidden');            // 状态都不知道，先别引导登录
+    if (cn) cn.classList.add('hidden');
+    if (rf) rf.classList.add('hidden');
+    if (hint) hint.textContent = '点「重试读取」再试一次：刚才是网络/服务的问题，不是登录失效。';
+    return;
+  }
   if (!m.qr) {
-    $('#mineLoginHint').textContent = !canQr
+    hint.textContent = !canQr
       ? (m.expire ? `${info.label}只能用 Cookie 登录，重新粘一次就行。`
         : `${info.label}只能用 Cookie 登录：把 Cookie 粘进来，登录后就能看到歌单和推荐。`)
       : (m.expire ? '登录已失效，点这里重新扫码：扫完这一页会自动变回账号数据。' : info.loginHint);
+  } else {
+    hint.textContent = info.loginHint;               // 码在手上时，状态由二维码旁边那几行说
   }
 }
 function renderMineCards(box, emptyBox, lists, kind) {
@@ -1066,17 +1167,48 @@ $('#mineDailyOpen').onclick = () => {
   S.mine.dailyOpen = !S.mine.dailyOpen;
   renderMineDaily(); lgSync();
 };
+/* 退出登录：先写清是哪个平台、哪个昵称，确认了才打原来的接口。
+   失败就把话说清楚并留着现状（可以再试），绝不吞掉错误还报"已退出"；
+   成功只清这一个平台的账号数据，别的平台和本机歌单一动不动。 */
 $('#mineLogout').onclick = async () => {
   const m = S.mine;
-  const info = mpInfo(m.key);
-  try { await post(acct(m.key, 'logout')); } catch (e) { }
-  m.account = null;
-  m.liked = null; m.created = []; m.fav = [];
-  m.dir = ''; m.dirTracks = []; m.daily = []; m.fm = [];
-  m.pool.clear(); m.real = ''; m.expire = false;
-  renderMineTabs();                 // 小圆点跟着灭
-  toast(`已退出 ${info.label}账号`);
-  loadMine();
+  if (!m || !m.account) return;
+  const key = m.key, info = mpInfo(key);
+  const nick = m.account.nickname || (info.label + '用户');
+  closeMineMenu();
+  const yes = await askConfirm('退出登录',
+    `<b>${esc(info.label)}</b> · ${esc(nick)}<br>` +
+    '<span class="muted">退出的是这台机器上存着的这个平台的登录票据，本机歌单和别的平台不受影响。</span>',
+    '退出登录');
+  if (!yes) return;                                  // 取消：什么都不做
+  if (m !== S.mine || m.key !== key) return;         // 确认弹窗开着的时候切平台了：放弃
+  const btn = $('#mineLogout'), was = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '正在退出…'; }
+  const seq = ++m.reqSeq;                            // 这个平台没做完的登录/扫码请求一并作废
+  stopQrPoll();
+  try {
+    const d = await post(acct(key, 'logout'));
+    if (m !== S.mine || m.reqSeq !== seq) return;    // 换平台/换号/取消了：不写 DOM 不改状态
+    if (!d || d.ok === false) throw new Error((d && d.error) || '服务端没确认退出');
+    mineResetData(m);                                // 只清这个平台：账号 + 歌单/喜欢/推荐/FM/解析池
+    m.expire = false; m.ready = true; m.loadErr = ''; m.unknown = false;
+    m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = false;
+    renderMineTabs();                                // 小圆点跟着灭
+    renderMine();
+    toast(`已退出 ${info.label}账号${nick ? '（' + nick + '）' : ''}`);
+    // 再对一次全平台状态：让 tab 上的"已登录/未登录"跟服务端一致（失败也不改上面的结论）
+    try {
+      await mineFetchStatus(false);
+      if (m === S.mine && m.reqSeq === seq) { renderMineTabs(); renderMine(); }
+    } catch (e) { if (m === S.mine) renderMine(); }
+  } catch (e) {
+    if (m !== S.mine || m.reqSeq !== seq) return;    // 迟到的失败：不打扰新会话
+    toast(`退出失败：${(e && e.message) || '请求没成功'} · 现在的登录状态没动，可以再试一次`);
+    renderMine();                                    // 保留现状
+  } finally {
+    if (btn && m === S.mine) { btn.disabled = false; btn.textContent = was; }
+    if (m === S.mine) closeMineMenu();
+  }
 };
 
 /* ---- 第二行的账号菜单 / 刷新 / 歌单分类 ----
@@ -1096,16 +1228,55 @@ function toggleMineMenu() {
 $('#mineMenuBtn').onclick = e => { e.stopPropagation(); toggleMineMenu(); };
 $('#mineMenu').onclick = e => { if (e.target.closest && e.target.closest('#mineLogout')) closeMineMenu(); };
 document.addEventListener('click', e => { if (!(e.target.closest && e.target.closest('#mineAccount'))) closeMineMenu(); });
-/* 刷新：重读一次这个平台的账号状态 + 歌单 / 每日推荐 / 私人FM */
+/* 刷新：重读一次这个平台的账号状态 + 歌单 / 每日推荐 / 私人FM。
+   每个 await 之后都先看还属不属于当前会话，再决定要不要动 DOM 和状态。 */
 $('#mineRefreshBtn').onclick = async () => {
   const m = S.mine;
   if (!m) return;
-  try { await mineFetchStatus(false); renderMine(); }
-  catch (e) { toast('账号状态读取失败: ' + e.message); }
+  const key = m.key, seq = ++m.reqSeq;
+  try {
+    await mineFetchStatus(false);
+    if (m !== S.mine || m.reqSeq !== seq) return;
+    renderMineTabs(); renderMine();
+  } catch (e) {
+    if (m !== S.mine || m.reqSeq !== seq) return;
+    if (isExpiredErr(e)) { mineExpired(); return; }        // 明确的失效才进重新登录
+    m.loadErr = errText(e);                                // 读不到 ≠ 失效：只给「重试读取」
+    m.expire = false;
+    renderMine();
+    toast('账号状态读取失败：' + errText(e));
+    return;
+  }
   await loadMineLists(m);
-  if (!mineIsCollect(m.key)) {
-    if (mpInfo(m.key).supports.daily !== false) loadMineDaily(m).then(() => { if (m === S.mine) renderMine(); });
-    if (mpInfo(m.key).supports.fm !== false) loadMineFm(MINE_FM_N, m);
+  if (m !== S.mine || m.reqSeq !== seq) return;
+  if (!mineIsCollect(key)) {
+    if (mpInfo(key).supports.daily !== false) loadMineDaily(m).then(() => { if (m === S.mine && m.reqSeq === seq) renderMine(); });
+    if (mpInfo(key).supports.fm !== false) loadMineFm(MINE_FM_N, m);
+  }
+};
+/* 「重试读取」：状态没读到时的唯一动作 —— 再读一次，读到了就正常渲染，还读不到就还留在这张卡上 */
+$('#mineLoginRetry').onclick = async () => {
+  const m = S.mine;
+  if (!m) return;
+  const key = m.key, seq = ++m.reqSeq;
+  const btn = $('#mineLoginRetry'), was = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '重试中…'; }
+  try {
+    await mineFetchStatus(false);
+    if (m !== S.mine || m.reqSeq !== seq) return;
+    m.ready = true;
+    renderMineTabs(); renderMine();
+    if (m.account || mineIsCollect(key)) await loadMineLists(m);
+    if (m !== S.mine || m.reqSeq !== seq) return;
+    if (m.account) toast('账号状态已读到');
+  } catch (e) {
+    if (m !== S.mine || m.reqSeq !== seq) return;
+    if (isExpiredErr(e)) { mineExpired(); return; }
+    m.loadErr = errText(e);
+    renderMine();
+    toast('还是读不到：' + errText(e));
+  } finally {
+    if (btn && m === S.mine) { btn.disabled = false; btn.textContent = was; }
   }
 };
 $('#minePlTabCreated').onclick = () => mineSetPlTab('created');
@@ -1276,111 +1447,214 @@ async function mineMaybeContinue() {
   if (was < S.queue.length) toast(`私人FM 又续了 ${S.queue.length - was} 首`);
 }
 
-/* ---- 扫码登录 ---- */
-let qrPollTimer = null, qrLeftTimer = null;
-async function mineStartQr() {
-  stopQrPoll();
-  const m = S.mine || (S.mine = mineState(S.mp || 'qq'));
+/* ---- 扫码登录 ----
+   一轮扫码 = 一个 (平台, 会话序号)。全局同一时刻只保留一组：qrLive 拿着轮询定时器、倒计时定时器
+   和这条取码请求的 AbortController。换平台 / 取消 / 重复刷新 / 离开页面都会把这一组收掉并把序号 ++，
+   迟到的响应回来时 qrAlive() 就是 false —— 一律不作声地退出，不会用旧结果去改新二维码，
+   也不会让旧平台的收尾把新平台的轮询关掉。 */
+let qrLive = null;   // { key, seq, poll, tick, ac }
+/* 只有"平台没换 + 状态对象没换 + 序号没被 ++ + 这一轮还登记着"才算当前会话 */
+function qrAlive(key, seq) {
+  return !!(qrLive && qrLive.key === key && qrLive.seq === seq
+    && S.mp === key && S.mine && S.mine.key === key && S.mpStates[key] === S.mine);
+}
+const QR_TXT = {
+  loading: ['正在获取二维码…', 'ml-qr-state busy', ''],
+  waiting: ['等待扫码', 'ml-qr-state busy', ''],
+  scanned: ['已扫码，请在手机上确认', 'ml-qr-state busy', ''],
+  success: ['登录成功，正在读取歌单…', 'ml-qr-state ok', ''],
+  expired: ['二维码已过期，点「刷新二维码」重新获取', 'ml-qr-state err', '过期的码扫不出结果'],
+  failed: ['登录没成功，换一次再试', 'ml-qr-state err', ''],
+  net: ['读取失败，正在重试…', 'ml-qr-state err', '网络通了会自动回到等待扫码'],
+};
+/* 二维码那几行字只有一个出口：不属于当前会话就不写 DOM（否则会把新平台的码字改成旧平台的状态） */
+function qrSay(m, kind, msg, tip) {
+  if (!m || m !== S.mine) return;
   const info = mpInfo(m.key);
-  if (info.supports.qr === false) {                 // 只支持 Cookie 的平台：按钮不给，兜底提示一条
+  const t = QR_TXT[kind] || QR_TXT.waiting;
+  const st = $('#mineQrState');
+  if (st) { st.textContent = msg || t[0]; st.className = t[1]; }
+  const tp = $('#mineQrTip');
+  if (tp) tp.textContent = tip || t[2] || info.qrTip || '';
+}
+/* 二维码容器**外面**那行提示：取码失败、轮询读不到、登录没成功都在这里说，码没出来也看得见 */
+function loginSay(m, msg) {
+  if (!m || m !== S.mine) return;
+  const el = $('#mineLoginErr');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('hidden', !msg);
+}
+function openCookie(open) {
+  const box = $('#mineCookie'), fold = $('#mineCookieFold');
+  if (!box) return;
+  box.classList.toggle('open', !!open);
+  if (fold) fold.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+function stopQrPoll() {
+  const g = qrLive;
+  qrLive = null;
+  if (g) {
+    if (g.poll) clearInterval(g.poll);
+    if (g.tick) clearInterval(g.tick);
+    if (g.ac) { try { g.ac.abort(); } catch (e) { } }    // 在飞的取码请求一起作废
+    const st = S.mpStates[g.key];
+    if (st) { st.reqSeq++; st.qrEnd = 0; st.qrPulling = false; }
+  }
+  return g;
+}
+async function mineStartQr() {
+  const m = S.mine || (S.mine = mineState(S.mp || 'qq'));
+  const key = m.key, info = mpInfo(key);
+  if (info.supports.qr === false) {                 // 只支持 Cookie 的平台：按钮不给，直接把可用方式摊开
     clearCookieErr();
+    openCookie(true);
+    loginSay(m, `${info.label}只能用 Cookie 登录：把 Cookie 粘进来就行。`);
     return toast(`${info.label}只能用 Cookie 登录`);
   }
-  m.qrLoading = true;
-  $('#mineQrState').textContent = '正在获取二维码…';
+  stopQrPoll();                                    // 上一轮（可能是别的平台的）先收干净
+  const seq = ++m.reqSeq;
+  const ac = new AbortController();
+  qrLive = { key, seq, poll: null, tick: null, ac };
+  const hadQr = !!m.qr;                            // 刷新时旧码先留着，别闪成空白
+  m.qrLoading = true; m.qrNetFails = 0; m.qrFail = false;
+  if (hadQr) m.qrExpired = false;
+  loginSay(m, '');
+  qrSay(m, 'loading');
+  renderMine();
   try {
-    const d = await post(acct(m.key, 'qr'));
-    if (!d || !d.png) throw new Error(d && d.error ? d.error : '没拿到二维码');
+    const d = await postTo(acct(key, 'qr'), {}, ac.signal);
+    if (!qrAlive(key, seq)) return;                // 换平台 / 取消 / 又刷新了：这轮作废
+    if (!d || !d.png) throw new Error((d && d.error) || '没拿到二维码');
     m.qr = { id: d.qrId, png: d.png };
-    m.qrExpired = false; m.qrFail = false;
+    m.qrExpired = false; m.qrFail = false; m.qrNetFails = 0;
     m.qrEnd = Date.now() + (+d.expiresIn || 120) * 1000;
     $('#mineQrImg').src = d.png;
-    $('#mineQrState').textContent = '等待扫码';
-    $('#mineQrState').className = 'ml-qr-state busy';
-    $('#mineQrTip').textContent = info.qrTip;
+    qrSay(m, 'waiting');
+    loginSay(m, '');
     renderMine();
-    tickQrLeft();
-    qrPollTimer = setInterval(minePollQr, 2000);
+    tickQrLeft(key, seq);
+    qrLive.poll = setInterval(function qrPollTick() { minePollQr(key, seq); }, 2000);
   } catch (err) {
-    $('#mineQrState').textContent = '二维码获取失败: ' + err.message;
-    $('#mineQrState').className = 'ml-qr-state err';
+    if (!qrAlive(key, seq)) return;                // 自己取消掉的请求：不报错
+    if (err && err.name === 'AbortError') return;
+    const msg = (err && err.message) || '没拿到二维码';
+    m.qrFail = true;
+    if (!hadQr) m.qr = null;                       // 有旧码就留着旧码，但不再当有效码用
+    loginSay(m, `${info.label}二维码获取失败：${msg}`);   // 容器外显示错误和重试入口
+    qrSay(m, 'failed', '二维码获取失败', '点「刷新二维码」再试一次');
     renderMine();
   } finally {
-    m.qrLoading = false;
+    if (qrAlive(key, seq)) m.qrLoading = false;    // 旧会话别去动新会话的 loading
   }
 }
-async function minePollQr() {
+async function minePollQr(key, seq) {
+  if (!qrAlive(key, seq)) return;                  // 不是当前会话：连定时器都别碰
   const m = S.mine;
-  if (!m || !m.qr) return stopQrPoll();
+  if (!m.qr) return stopQrPoll();
   if (m.qrPulling) return;
   m.qrPulling = true;
   try {
-    const d = await post(acct(m.key, 'qr_poll'), { qrId: m.qr.id });
+    const d = await post(acct(key, 'qr_poll'), { qrId: m.qr.id });
+    if (!qrAlive(key, seq)) return;                // 迟到的响应：作废
     const state = (d && d.state) || 'waiting';
     if (state === 'waiting') {
-      $('#mineQrState').textContent = '等待扫码';
-      $('#mineQrState').className = 'ml-qr-state busy';
+      m.qrNetFails = 0; loginSay(m, '');
+      qrSay(m, 'waiting');
     } else if (state === 'scanned') {
-      $('#mineQrState').textContent = '已扫码，请在手机上确认';
-      $('#mineQrState').className = 'ml-qr-state busy';
-      $('#mineQrTip').textContent = d.msg || '手机点一下「确认登录」';
+      m.qrNetFails = 0; loginSay(m, '');
+      qrSay(m, 'scanned', null, d.msg || '手机点一下「确认登录」');
     } else if (state === 'ok') {
-      stopQrPoll();
-      m.qr = null;
-      if (d.platform) mpRaw.set(m.key, Object.assign({}, mpRaw.get(m.key) || {}, d.platform));
-      m.account = pickPlat(Object.assign({ loggedIn: true }, d.account || {}), null, mpInfo(m.key));
-      m.expire = false;
-      toast(`${mpInfo(m.key).label}登录成功${m.account && m.account.nickname ? '：' + m.account.nickname : ''}`);
-      if (m === S.mine) { renderMineTabs(); renderMine(); }
-      await loadMineLists(m);
-      loadMineFm(20, m);
+      stopQrPoll();                                // 收定时器 + 作废这一轮的后续（含在飞的响应）
+      qrSay(m, 'success');
+      renderMine();
+      await mineLoginDone(m, d);
     } else if (state === 'expired') {
       stopQrPoll();
       m.qrExpired = true;
-      $('#mineQrState').textContent = '二维码已过期，点「刷新二维码」重新获取';
-      $('#mineQrState').className = 'ml-qr-state err';
-      $('#mineQrTip').textContent = '过期的码扫不出结果';
+      qrSay(m, 'expired');
       renderMine();
     } else if (state === 'failed') {
       stopQrPoll();
       m.qrFail = true;
-      $('#mineQrState').textContent = (d && d.msg) || '登录没成功，换一次再试';
-      $('#mineQrState').className = 'ml-qr-state err';
+      loginSay(m, (d && d.msg) || '这次登录没成功，点「刷新二维码」换一张');
+      qrSay(m, 'failed');
       renderMine();
     }
   } catch (err) {
+    if (!qrAlive(key, seq)) return;
+    m.qrNetFails = (m.qrNetFails || 0) + 1;
+    if (m.qrNetFails >= 2) {                       // 连着读不到：说清是"读取失败"，登录状态一个字不动
+      loginSay(m, '读取失败，重试（网络恢复后会自动继续等待扫码）');
+      qrSay(m, 'net');
+    }
     // 单次失败不动状态，接着轮询
   } finally {
-    m.qrPulling = false;
+    if (qrAlive(key, seq)) m.qrPulling = false;    // 只有还属于当前会话才把它放回可轮询
   }
 }
-function stopQrPoll() {
-  clearInterval(qrPollTimer); qrPollTimer = null;
-  clearInterval(qrLeftTimer); qrLeftTimer = null;
-  if (S.mine) S.mine.qrEnd = 0;
+/* 扫码 / 粘 Cookie 成功：先把这个平台旧账号的数据清干净，再换成新账号（新号不显示上个号的歌单） */
+async function mineLoginDone(m, d) {
+  if (!m || m !== S.mine) return false;
+  const key = m.key, info = mpInfo(key);
+  if (d && d.platform) mpRaw.set(key, Object.assign({}, mpRaw.get(key) || {}, d.platform));
+  const acc = pickPlat(Object.assign({ loggedIn: true }, (d && d.account) || {}), null, info);
+  if (!acc) {                                       // 说成功却没给账号信息：当失败，别乱清也别乱标
+    m.qrFail = true;
+    loginSay(m, '登录成功但没拿到账号信息，点「刷新二维码」再试一次');
+    qrSay(m, 'failed');
+    renderMine();
+    return false;
+  }
+  mineResetData(m);                                 // 换号前的数据一律不留
+  m.account = acc; m.account.logged = true;
+  m.expire = false; m.loadErr = ''; m.unknown = false;
+  m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = false;
+  loginSay(m, '');
+  toast(`${info.label}登录成功${acc.nickname ? '：' + acc.nickname : ''}`);
+  renderMineTabs(); renderMine();
+  const seq = ++m.reqSeq;                           // 之后的歌单加载也归这一轮
+  await loadMineLists(m);
+  if (m !== S.mine || m.reqSeq !== seq) return true;
+  if (!mineIsCollect(key) && mpInfo(key).supports.fm !== false) loadMineFm(MINE_FM_N, m);
+  return true;
 }
-function tickQrLeft() {
-  clearInterval(qrLeftTimer);
-  qrLeftTimer = setInterval(() => {
+function tickQrLeft(key, seq) {
+  if (!qrAlive(key, seq)) return;
+  const g = qrLive;
+  if (g.tick) clearInterval(g.tick);
+  const step = () => {
+    if (!qrAlive(key, seq)) { clearInterval(g.tick); g.tick = null; return; }   // 旧会话自己停掉
     const m = S.mine;
-    if (!m || !m.qrEnd) { clearInterval(qrLeftTimer); qrLeftTimer = null; return; }
+    if (!m || !m.qrEnd) { clearInterval(g.tick); g.tick = null; return; }
     const left = Math.max(0, Math.round((m.qrEnd - Date.now()) / 1000));
     const el = $('#mineQrLeft');
     if (el) el.textContent = left ? `二维码 ${left} 秒后过期` : '二维码已过期';
     if (!left) {
-      clearInterval(qrLeftTimer); qrLeftTimer = null;
+      clearInterval(g.tick); g.tick = null;
       if (m.qr && !m.qrExpired) {
         m.qrExpired = true;
-        $('#mineQrState').textContent = '二维码已过期，点「刷新二维码」重新获取';
-        $('#mineQrState').className = 'ml-qr-state err';
+        qrSay(m, 'expired');
         renderMine();
       }
       stopQrPoll();
     }
-  }, 1000);
+  };
+  step();                                            // 立刻写一次，别让人先看一秒"—"
+  g.tick = setInterval(function qrCountdown() { step(); }, 1000);
 }
 $('#mineQrBtn').onclick = () => mineStartQr();
 $('#mineQrRefresh').onclick = () => mineStartQr();
+$('#mineQrCancel').onclick = () => {                // 取消：只收自己这一摊，不打后端、不动登录状态
+  const m = S.mine;
+  if (!m) return;
+  stopQrPoll();
+  m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = false;
+  m.qrLoading = false; m.qrNetFails = 0;
+  loginSay(m, '');
+  renderMine();
+  toast('已取消扫码登录');
+};
 
 /* ---- 兜底：粘贴这个平台的整段 Cookie 登录（只在未登录/失效态出现；不支持扫码的平台这就是唯一入口） ---- */
 let cookieBusy = false;
@@ -1414,10 +1688,12 @@ function cookieCheck(raw, p) {
 $('#mineCookieBtn').onclick = async () => {
   if (cookieBusy) return;
   const m = S.mine;
-  const info = mpInfo(m.key);
+  if (!m) return;
+  const key = m.key;
+  const info = mpInfo(key);
   const ta = $('#mineCookieText'), btn = $('#mineCookieBtn'), err = $('#mineCookieErr');
   const raw = (ta.value || '').trim();                // 整段原文（trim 后）——后端自己解析成字典，保留所有 cookie 对
-  const chk = cookieCheck(raw, m.key);                // 本地只做放行/拦下
+  const chk = cookieCheck(raw, key);                  // 本地只做放行/拦下
   if (!chk.ok) {
     err.textContent = chk.msg;
     err.classList.remove('hidden');
@@ -1429,37 +1705,40 @@ $('#mineCookieBtn').onclick = async () => {
   const was = btn.textContent;
   btn.textContent = '登录中…';
   err.classList.add('hidden');
+  stopQrPoll();                                       // 粘 Cookie 就不要再轮询二维码了
+  const seq = ++m.reqSeq;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 20000);   // 最长等 20 秒
   try {
-    const d = await postTo(acct(m.key, 'cookie'), { cookie: raw.slice(0, 4096) }, ac.signal);
-    const p = (d && (d.platform || (d.platforms && d.platforms[m.key]))) || {};
-    if (d && d.platform) mpRaw.set(m.key, Object.assign({}, mpRaw.get(m.key) || {}, d.platform));
+    const d = await postTo(acct(key, 'cookie'), { cookie: raw.slice(0, 4096) }, ac.signal);
+    if (m !== S.mine || m.reqSeq !== seq) return;      // 换平台/换号/取消：DOM 和状态都不许动
+    const p = (d && (d.platform || (d.platforms && d.platforms[key]))) || {};
     const acc = pickPlat(Object.assign({ loggedIn: true }, p), null, info);
-    if (!acc) throw new Error('登录成功但没拿到账号信息');
-    m.account = acc;                                   // 复用已登录渲染路径
+    if (!acc) throw new Error((d && d.error) || '登录成功但没拿到账号信息');
+    if (d && d.platform) mpRaw.set(key, Object.assign({}, mpRaw.get(key) || {}, d.platform));
+    mineResetData(m);                                  // 换号：上个账号的歌单/喜欢/推荐/FM/解析池一律不留
+    m.account = acc;
     m.account.logged = true;
-    m.expire = false;
-    m.qr = null;
-    stopQrPoll();
-    ta.value = '';
+    m.expire = false; m.loadErr = ''; m.unknown = false;
+    m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = false;
+    ta.value = '';                                     // 粘进来的 Cookie 用完就从框里去掉
     clearCookieErr();
-    $('#mineCookie').classList.remove('open');
-    $('#mineCookieFold').setAttribute('aria-expanded', 'false');
-    toast(`${info.label}登录成功`);
+    openCookie(false);
+    toast(`${info.label}登录成功${acc.nickname ? '：' + acc.nickname : ''}`);
     renderMineTabs();
     renderMine();
     await loadMineLists(m);
-    loadMineFm(20, m);
+    if (m !== S.mine || m.reqSeq !== seq) return;
+    if (!mineIsCollect(key) && mpInfo(key).supports.fm !== false) loadMineFm(MINE_FM_N, m);
   } catch (e) {
+    if (m !== S.mine || m.reqSeq !== seq) return;      // 迟到的失败：不打扰新会话
     const msg = (e && e.name === 'AbortError') ? '登录超时（20 秒），稍后重试' : ((e && e.message) || '登录失败');
     err.textContent = msg;
     err.classList.remove('hidden');
   } finally {
     clearTimeout(timer);
-    cookieBusy = false;
-    btn.disabled = false;
-    btn.textContent = was;
+    cookieBusy = false;                                // 这个是模块级的，必须解掉（否则新平台登不进去）
+    if (m === S.mine) { btn.disabled = false; btn.textContent = was; }
   }
 };
 function clearCookieErr() {
@@ -3654,6 +3933,40 @@ function askText(title, value, hint) {
   });
 }
 function closeCtxKeys() { closeCtx(); }
+/* 通用确认弹窗（复用同一个 #modal，把输入框收起来，塞一段说明进去）。返回 true/false。
+   退出登录用它：标题里写清平台 + 昵称，取消就是什么都不做。 */
+function askConfirm(title, html, okText) {
+  return new Promise(resolve => {
+    const m = $('#modal');
+    $('#modalTitle').textContent = title;
+    const inp = $('#modalInput');
+    inp.classList.add('hidden');
+    inp.onkeydown = null;
+    const old = m.querySelector('.modal-pick');
+    if (old) old.remove();
+    const box = document.createElement('div');
+    box.className = 'modal-pick';
+    box.innerHTML = html || '';
+    const acts = m.querySelector('.modal-acts');
+    if (acts) acts.parentNode.insertBefore(box, acts); else m.querySelector('.modal-box').appendChild(box);
+    const ok = $('#modalOk');
+    const okWas = ok.textContent;
+    if (okText) ok.textContent = okText;
+    lgModal(true);
+    const done = v => {
+      ok.textContent = okWas;
+      inp.classList.remove('hidden');
+      inp.onkeydown = null;
+      box.remove();
+      $('#modalOk').onclick = null;
+      $('#modalCancel').onclick = null;
+      lgModal(false);
+      resolve(v);
+    };
+    $('#modalOk').onclick = () => done(true);
+    $('#modalCancel').onclick = () => done(false);
+  });
+}
 function closeModal() {
   lgModal(false);                         // §9 关闭: 180ms
   $('#modalCancel').onclick = null;
