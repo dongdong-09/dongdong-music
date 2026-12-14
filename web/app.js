@@ -27,6 +27,9 @@ const S = {
   // 平台歌单详情（二级页 #view-mineone）的一份上下文：一级页选中的是哪张歌单。
   // 曲目本身仍存在 S.mine.dirTracks（和一级页共用一份，不复制状态），这里只记"看的是哪张"。
   mineOne: { open: false, key: '', kind: '', id: '', name: '', creator: '', total: 0, source: '' },
+  // 下钻之前一级页的现场（平台 / 会话版本 / 分类 / 滚动位置 / 来源歌单 / 焦点），
+  // 全是稳定标识：renderMineCards 每次都会重建卡片节点，记 DOM 引用没有意义。
+  mineBack: null,
 };
 
 const audio = $('#audio');
@@ -266,6 +269,12 @@ function showView(v) {
     loadCache(); loadTray();
   }
   if (v === 'about') loadAbout();
+  // 离开「平台音乐」这一整段（去了搜索/本地库/本机歌单…）：详情上下文收掉，
+  // 一级页那份"返回现场"的许可也一并作废 —— 迟到的返回逻辑再也不许把人拉回歌单。
+  if (v !== 'mine' && v !== 'mineone') {
+    if (S.mineOne.open) S.mineOne.open = false;
+    if (S.mineBack) S.mineBack.restore = false;
+  }
   // [本地补丁·探针] 只在地址带 ?dbg 的窗口里工作(你自己的窗口不会跑它): 切视图之后, 把每一刻的
   // 镜片数 / 还在跑的动画数 / 卡的 backdrop-filter 计算值回传服务端记进 app.log。
   // 为什么要这个: "过一下子才糊"是毫秒级的事, 录屏只能看出"变了", 看不出"是谁在什么时候变的"。
@@ -286,7 +295,11 @@ function showView(v) {
     ['0', '30', '90', '200', '500', '900', '1500'].forEach(ms => setTimeout(() => _snap('t' + ms), +ms));
   }
 }
-$$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
+$$('.nav-item').forEach(b => b.onclick = () => {
+  // 在二级页里点已经高亮的「平台音乐」= 返回，和返回键走同一条路（把分类/位置/焦点放回去）
+  if (b.dataset.view === 'mine' && S.view === 'mineone') { mineReturn(); return; }
+  showView(b.dataset.view);
+});
 
 /* 刷新/深链: #library 直接落在本地库, #search?job=j3 回到那次搜索结果 */
 function restoreRoute() {
@@ -852,13 +865,16 @@ function switchMinePlatform(p) {
   }
   const ta = $('#mineCookieText'); if (ta) ta.value = '';      // 别把上一个平台的 Cookie 发到别的平台去
   clearCookieErr();
-  if (S.mineOne.open) mineOneClose();                          // 详情页是"某个平台的某张歌单"：换平台就退出它
+  if (S.mineOne.open) mineOneClose({ restore: false });   // 详情页是"某个平台的某张歌单"：换平台就退出它
+  S.mineBack = null;                                      // 一级页的现场也跟着作废：新平台不该继承旧位置
   S.mp = p;
   S.mine = mineState(p);
   loginSay(S.mine, '');                                        // 新平台的登录卡不带着旧平台的错误文案
   renderMineTabs();
   renderMine();
   loadMine();
+  // 换了平台就是换了一份列表：位置回到顶部（旧平台的滚动位置留着只会让人以为没切过去）
+  const box = mineScrollBox(); if (box) box.scrollTop = 0;
   lgSync();
 }
 /* 登录卡换皮 + 按能力隐藏整段（每日推荐 / 私人FM 看 supports，扫码按钮在登录卡里处理） */
@@ -949,7 +965,109 @@ function renderMine() {
   renderMineDaily();
   renderMineFm();
   paintMineMode(info);       // 放在最后：collect 的标题/区块/输入行要盖住上面这些默认渲染
+  // 从二级页回来时如果数据是"现补拉"的：卡片现在才长出来，位置与焦点补放一次。
+  // 只在刚回来那 3 秒内、且用户还在这一页时才补（免得把用户自己刚滚到的位置又拽回去）。
+  const b = S.mineBack;
+  if (b && b.applyOnRender && S.view === 'mine' && Date.now() - b.at < 3000) {
+    b.applyOnRender = false;
+    mineApplyScrollFocus(b, 0);
+  }
 }
+/* ============================================================
+   平台音乐：一级页的"现场"（下钻前记下来，返回时放回去）
+   记的全是稳定标识 —— 平台 key、会话版本、分类、滚动容器的 scrollTop、来源歌单的 kind+id、
+   焦点控件的 id / 卡片标识。卡片节点每次 renderMineCards 都会重建，所以不能记旧 DOM 引用；
+   找不回来就只停在原分类，绝不顺手打开第一张歌单。
+   ============================================================ */
+/* 这一份账号会话的稳定标识：退出、换号、重新登录都会变（免登录平台固定 'collect'） */
+function mineSessionOf(m) {
+  if (!m) return '';
+  if (!m.account) return mineIsCollect(m.key) ? 'collect' : '';
+  const a = m.account;
+  return [a.uinMasked || '', a.nickname || '', a.avatar || '', a.vipType || ''].join('|');
+}
+function mineScrollBox() { return $('#view-mine'); }   // 真在滚的是 .view 自己（overflow-y: auto）
+/* 控件 → 稳定标识：id 优先，卡片用 类别+id，平台标签用平台 key */
+function mineFocusIdOf(el) {
+  if (!el || el === document.body || el === document.documentElement) return '';
+  if (el.id) return '#' + el.id;
+  const card = el.closest ? el.closest('#view-mine [data-id][data-kind]') : null;
+  if (card) return 'card:' + card.dataset.kind + ':' + card.dataset.id;
+  if (el.dataset && el.dataset.p) return 'plat:' + el.dataset.p;
+  return '';
+}
+/* 稳定标识 → 节点（重建过的 DOM 也能找回来）；找不回来给 null */
+function mineFocusEl(id) {
+  if (!id) return null;
+  try {
+    if (id.charAt(0) === '#') return document.getElementById(id.slice(1));
+    const parts = id.split(':');
+    if (parts[0] === 'plat') return $('#mineTabs .mine-tab[data-p="' + parts[1] + '"]');
+    if (parts[0] === 'card') {
+      const box = parts[1] === 'created' ? $('#mineCreated') : (parts[1] === 'fav' ? $('#mineFav') : null);
+      if (!box) return null;
+      for (const c of box.children) if (String(c.dataset.id) === String(parts[2])) return c;
+    }
+  } catch (e) { }
+  return null;
+}
+/* 离开一级页之前：把现场记成一份标识 */
+function mineLeaveMemo(kind, id) {
+  const m = S.mine, box = mineScrollBox();
+  S.mineBack = {
+    key: m ? m.key : '', sess: mineSessionOf(m), plTab: m ? m.plTab : '',
+    scrollTop: box ? box.scrollTop : 0,
+    kind: kind || '', id: id == null ? '' : String(id),
+    focusId: mineFocusIdOf(document.activeElement),
+    restore: true, applyOnRender: false, at: Date.now(),
+  };
+  return S.mineBack;
+}
+/* 返回之后放回现场（一次性）。顺序：认平台与会话 → 分类与数据 → 布局 → 滚动 → 焦点 */
+function mineRestoreView() {
+  const b = S.mineBack, m = S.mine;
+  if (!b || !b.restore || !m) return false;
+  if (S.view !== 'mine') return false;               // 用户已经跑到别的页面：迟到的返回不许把人拉回来
+  if (m.key !== b.key) { b.restore = false; return false; }   // 换平台了：这份现场作废
+  b.restore = false;
+  if (mineSessionOf(m) !== b.sess) return false;     // 退出 / 换号：绝不恢复旧账号的现场
+  if (!mineIsCollect(m.key) && (b.plTab === 'created' || b.plTab === 'fav')) {
+    m.plTab = b.plTab;                               // ① 分类先回来（手动定位过，不再自动跳）
+    m.plTabManual = true;
+  }
+  renderMinePlTabs();
+  // ② 数据不在手上（刚重登/换号清过）：补拉一次；等它渲染完再由 renderMine 收尾对齐
+  if ((m.account || mineIsCollect(m.key)) && !m.listsBusy
+    && !(m.plTab === 'fav' ? m.fav.length : m.created.length)) {
+    b.applyOnRender = true;
+    loadMineLists(m);
+  }
+  mineApplyScrollFocus(b, 0);                        // ③ 布局 → 滚动 → 焦点
+  return true;
+}
+/* 放滚动与焦点：列表还没长到位就下一帧再试（最多 8 帧；窗口变窄时自然收敛到能滚的极限） */
+function mineApplyScrollFocus(b, tries) {
+  const box = mineScrollBox();
+  if (!box) return;
+  if (tries < 8 && box.scrollHeight - box.clientHeight + 4 < b.scrollTop) {
+    requestAnimationFrame(() => mineApplyScrollFocus(b, tries + 1));
+    return;
+  }
+  box.scrollTop = b.scrollTop;
+  // 焦点给回"刚才那个控件"；它是重建出来的，只能按标识找。找不到就退到刚才点的那张卡，
+  // 还不存在就什么都不点 —— 既不碰列表状态，也不打开歌单。
+  const el = mineFocusEl(b.focusId) || mineFocusEl('card:' + b.kind + ':' + b.id);
+  if (el && typeof el.focus === 'function') {
+    try { el.focus({ preventScroll: true }); }       // 不让浏览器自己再滚一次
+    catch (e) { try { el.focus(); } catch (e2) { } }
+  }
+}
+/* 从二级页回来：返回键 / 点已经高亮的「平台音乐」/ 没有上层弹层时的 Esc 都走这里 */
+function mineReturn() {
+  if (!S.mineOne.open) return false;
+  return mineOneClose();                             // true = 真的从二级页退回来了
+}
+
 /* ============================================================
    平台歌单详情（二级页 #view-mineone）
    一级页（#view-mine）只负责"选"：点卡片/封面/标题/「查看歌单」都进这里；
@@ -1011,6 +1129,7 @@ function openMineOne(kind, l) {
   const m = S.mine;
   if (!m || !m.account && !mineIsCollect(m.key)) { toast('先登录这个平台才能看歌单'); return; }
   l = l || {};
+  mineLeaveMemo(kind, l.id);    // 走之前先把一级页的现场记下来（稳定标识，不记节点）
   const name = kind === 'liked' ? (l.name || '我喜欢的音乐') : (l.name || '未命名歌单');
   S.mineOne = {
     open: true, key: m.key, kind, id: l.id == null ? '' : l.id,
@@ -1020,6 +1139,7 @@ function openMineOne(kind, l) {
   };
   m.dir = ''; m.dirId = ''; m.dirTracks = []; m.dirTotal = S.mineOne.total; m.dirMore = false;
   showView('mineone');          // 先换页：标题与"正在读取曲目…"立刻可见
+  $('#view-mineone').scrollTop = 0;   // 新详情从顶部开始（二级页容器是复用的）
   renderMineOne();
   mineLoadOne(true).catch(() => { });
 }
@@ -1056,11 +1176,17 @@ async function mineLoadOne(reset) {
     }
   }
 }
-function mineOneClose() {
+/* 关掉二级页上下文。默认顺手把一级页的现场放回去（restore:false 用于换平台/换号这类
+   "现场已经不成立"的场合）。返回 true = 用户确实是从二级页退回来的。 */
+function mineOneClose(opts) {
+  const o = opts || {};
+  const wasHere = S.view === 'mineone';
   S.mineOne.open = false;
-  if (S.view === 'mineone') showView('mine');
+  if (wasHere) showView('mine');                 // 进是 down、返是 up，方向交给 showView，不动效重来一遍
+  if (o.restore !== false) mineRestoreView();    // 分类/数据/滚动/焦点；不在 mine 页时它自己会放弃
+  return wasHere;
 }
-$('#mineoneBack').onclick = () => mineOneClose();
+$('#mineoneBack').onclick = () => mineReturn();
 $('#mineonePlay').onclick = () => {
   const one = S.mineOne, m = S.mine;
   if (!m || !one.open) return;
@@ -1117,9 +1243,12 @@ function renderMineLogin(m, info) {
 }
 function renderMineCards(box, emptyBox, lists, kind) {
   box.innerHTML = '';
-  if (!lists || !lists.length) { emptyBox.classList.remove('hidden'); return; }
+  if (!lists || !lists.length) { emptyBox.classList.remove('hidden'); lgSync(); return; }
   emptyBox.classList.add('hidden');
   lists.forEach((l, i) => box.appendChild(mineCard(l, i, kind)));
+  // 卡片是整批重建的：老节点的镜片已经连着节点一起没了，这里只做"必要的对齐"——
+  // 拆掉断掉的、给新加的建起来（不做整幅重绘，那是 lgReveal 的事）
+  lgSync();
 }
 function mineCard(l, i, kind) {
   const el = document.createElement('button');
@@ -3167,13 +3296,34 @@ function keyHint(text) {
   hintEl.style.animation = '';
 }
 
+/* Esc 的上层顺序：弹窗 > 右键菜单 > 账号菜单 > 播放队列 > 全屏歌词。
+   有上层就只关最上面那一层，并把"关了什么"回报（页面返回留到下一次 Esc）。
+   队列只看 open：它一关就先把 open 摘掉，动画还在收尾时下一次 Esc 就能继续往下走。 */
+function escCloseTopLayer() {
+  if (!$('#modal').classList.contains('hidden')) { closeModal(); return 'Esc 关掉弹窗'; }
+  if (!$('#ctxMenu').classList.contains('hidden')) { closeCtx(); return 'Esc 关掉菜单'; }
+  if (!$('#mineMenu').classList.contains('hidden')) { closeMineMenu(); return 'Esc 关掉账号菜单'; }
+  const q = $('#qDrawer');
+  if (q && q.classList.contains('open')) { toggleQueue(false); return 'Esc 关掉播放队列'; }
+  if (S.fs) { closeFs(); return 'Esc 收起全屏歌词'; }
+  return '';
+}
+
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    // 输入法正在组合候选：这一下 Esc 是"取消候选"，不是导航（229 = IME 处理中的老键盘事件）
+    if (e.isComposing || e.keyCode === 229) return;
+    // 上层优先：一次 Esc 只关掉最上面那一层；关掉之后就此打住，页面返回留给下一次
+    const closed = escCloseTopLayer();
+    if (closed) { keyHint(closed); return; }
+    const el0 = document.activeElement;
+    const tag0 = (el0 && el0.tagName) || '';
+    const typing0 = /INPUT|SELECT|TEXTAREA/.test(tag0) || !!(el0 && el0.isContentEditable);
+    // 焦点在输入框 / 可编辑区域里：不许拿 Esc 退页面
+    if (!typing0 && S.view === 'mineone' && mineReturn()) { keyHint('Esc 返回歌单'); return; }
     keyHint('Esc 关闭 / 退出');
-    closeCtx(); closeModal(false); closeMineMenu();
-    if ($('#qDrawer').classList.contains('open')) { toggleQueue(false); return; }
+    return;
   }
-  if (e.key === 'Escape' && S.fs) { closeFs(); return; }
   const el = document.activeElement;
   const tag = (el && el.tagName) || '';
   const typing = /INPUT|SELECT|TEXTAREA/.test(tag) || !!(el && el.isContentEditable);
