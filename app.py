@@ -416,6 +416,9 @@ def load_config():
         'clients_cfg': {},
         'requests_overrides': {},
         'clients_threadings': {},
+        # 音源搜到、但拿不到可用直链的歌: 保留成"明确不可用"的真实行(只带元数据, 不伪造地址)。
+        # 关掉(false)就回到旧行为: 只有拿到直链的歌才出现在结果里
+        'search_keep_unplayable': True,
         'suspend_to_tray': True,          # 关窗后进程继续挂在任务栏托盘里, 不自动退出
         'frameless': True,                # 去掉 Edge 原生标题栏, 顶栏并进软件自己画
         'update_check': True,             # 启动后自动看一眼 GitHub 有没有新版本
@@ -576,15 +579,24 @@ musicdl_mod = None
 MusicClientBuilder = None
 MUSICDL_VERSION = '?'
 IMPORT_ERROR = ''
+# 库自带的几个小工具(与 musicdl 内部同一份实现), 只给「无直链元数据通道」用:
+# 解析搜索结果这种事跟库用同一份代码, 才不至于自己重写一套然后跟库跑偏
+SongInfo = SongInfoUtils = legalizestring = resp2json = safeextractfromdict = None
 
 
 def import_musicdl():
     global musicdl_mod, MusicClientBuilder, MUSICDL_VERSION, IMPORT_ERROR
+    global SongInfo, SongInfoUtils, legalizestring, resp2json, safeextractfromdict
     try:
         from musicdl import musicdl as mod
         from musicdl.modules import MusicClientBuilder as builder
         from musicdl import __version__ as ver
+        from musicdl.modules.utils import (SongInfo as _SongInfo, SongInfoUtils as _SongInfoUtils,
+                                           legalizestring as _legalizestring, resp2json as _resp2json,
+                                           safeextractfromdict as _safeextract)
         musicdl_mod, MusicClientBuilder, MUSICDL_VERSION = mod, builder, ver
+        SongInfo, SongInfoUtils = _SongInfo, _SongInfoUtils
+        legalizestring, resp2json, safeextractfromdict = _legalizestring, _resp2json, _safeextract
     except Exception as err:
         IMPORT_ERROR = str(err)
         log('musicdl import failed:', err)
@@ -681,6 +693,16 @@ def clean_text(v):
     return '' if s.upper() in ('NULL', 'NONE', 'NAN', 'UNDEFINED') else s
 
 
+def stable_uid(source, identifier, name, singer, album=''):
+    '''条目的稳定标识: 优先用音源自己的歌曲标识(酷狗是 FileHash), 没有就按 歌名/歌手/专辑 归一化后算一个。
+    只标识"哪一行", 与播放/下载地址无关, 同一个源同一首歌每次搜索都一样'''
+    ident = clean_text(identifier)
+    if ident:
+        return f'{source}:{ident}'
+    seed = '|'.join((norm_name(name), main_singer(singer), norm_name(album)))
+    return f'{source}:#{hashlib.md5(seed.encode("utf-8")).hexdigest()[:16]}'
+
+
 def song_to_item(song, source, sid=None):
     sid = sid or nextid('s')
     with ST.lock:
@@ -693,6 +715,8 @@ def song_to_item(song, source, sid=None):
         dur = f'{int(song.duration_s) // 60}:{int(song.duration_s) % 60:02d}'
     item = {
         'sid': sid,
+        'uid': stable_uid(source, getattr(song, 'identifier', ''), getattr(song, 'song_name', ''),
+                          getattr(song, 'singers', ''), getattr(song, 'album', '')),
         'name': clean_text(getattr(song, 'song_name', '')),
         'singer': clean_text(getattr(song, 'singers', '')),
         'album': clean_text(getattr(song, 'album', '')),
@@ -727,6 +751,13 @@ def song_to_item(song, source, sid=None):
             old.pop('pending', None)
             old.pop('unavailable', None)
             item = old
+    if getattr(song, '_meta_only', False):
+        # 平台搜到、但拿不到可用直链的元数据行(_meta_only 只在无直链元数据通道里打):
+        # 明确写死"不可用", 不挂 pending/defer, 也不留任何地址 —— 语义就是"这首现在放不了"
+        with ST.lock:
+            item['unavailable'] = True
+            item['pending'] = False
+            item['defer'] = False
     return item
 
 
@@ -754,19 +785,25 @@ def start_search(keyword, sources, size, diag=False):
 def _search_one(job, source, keyword, size):
     t0 = time.time()
     try:
-        items = _raw_search(source, keyword, size)
-        added = 0
+        meta_diag = {}
+        items = _raw_search(source, keyword, size, with_meta=True, diag=meta_diag)
+        added = meta_kept = 0
         with ST.lock:
             index = job.setdefault('index', {})
             for song in items:
                 item = song_to_item(song, source)
                 if merge_unique(job['results'], index, item):
                     added += 1
+                    if getattr(song, '_meta_only', False):
+                        meta_kept += 1
         job['progress'][source] = 'ok' if added else 'empty'
         if job.get('diag') is not None:
             job['diag'][source] = {'raw': len(items), 'added': added, 'dup': max(0, len(items) - added),
                                    'sec': round(time.time() - t0, 1), 'state': job['progress'][source]}
-        log(f'  {source}: {len(items)} results, {added} new')
+            if meta_diag:
+                job['diag'][source].update(meta_diag)
+                job['diag'][source]['meta_kept'] = meta_kept
+        log(f'  {source}: {len(items)} results, {added} new' + (f' (其中 {meta_kept} 条无直链元数据)' if meta_kept else ''))
     except Exception as err:
         job['progress'][source] = f'error {err}'
         if job.get('diag') is not None:
@@ -2130,14 +2167,110 @@ def _trim_jobs():
             ST.jobs.pop(k, None)
 
 
-def _raw_search(source, keyword, size):
+def _kugou_meta_page(client, keyword):
+    '''照抄 KugouMusicClient._search 的取数方式: 自己构造搜索 URL, 走 client 自己的 get/headers/cookies, 只取第一页'''
+    urls = client._constructsearchurls(keyword) or []
+    if not urls:
+        return []
+    resp = client.get(urls[0])                 # 不带任何 request_overrides, 就是库搜索时那一次请求的样子
+    resp.raise_for_status()
+    lists = safeextractfromdict(resp2json(resp=resp), ['data', 'lists'], None)
+    return [r for r in lists if isinstance(r, dict)] if isinstance(lists, list) else []
+
+
+def _kugou_meta_song(search_result, source):
+    '''一条酷狗原始搜索结果 -> SongInfo。字段名逐字照抄 kugou.py 自己解析 search_result 时读的那些键,
+    一个不新造; 缺字段就给空(缺失字段下面 duration 也兜了 0), 认不出来的返回 None'''
+    hash_ = search_result.get('hash') or search_result.get('FileHash') or ''
+    name = (search_result.get('songname') or search_result.get('SongName') or search_result.get('songname_original')
+            or search_result.get('OriSongName') or search_result.get('filename') or search_result.get('FileName')
+            or search_result.get('name') or search_result.get('Name'))
+    singers = (search_result.get('singername') or search_result.get('SingerName')
+               or ', '.join([s.get('name') for s in (search_result.get('singerinfo') or search_result.get('Singers') or [])
+                             if isinstance(s, dict) and s.get('name')]))
+    album = (search_result.get('album_name') or search_result.get('AlbumName')
+             or safeextractfromdict(search_result, ['albuminfo', 'name'], None))
+    try:
+        duration_s = float(search_result.get('duration') or search_result.get('Duration') or 0) or (float(search_result.get('timelen') or 0) / 1000)
+    except Exception:
+        duration_s = 0.0
+    if not clean_text(name) and not clean_text(hash_):
+        return None                              # 名字和标识都没有: 不知道这是哪首歌, 不摆上桌
+    song = SongInfo(
+        raw_data={'search': search_result, 'download': {}, 'lyric': {}}, source=source,
+        song_name=legalizestring(name), singers=legalizestring(singers), album=legalizestring(album),
+        identifier=hash_, duration_s=duration_s, duration=SongInfoUtils.seconds2hms(duration_s),
+        cover_url=(safeextractfromdict(search_result, ['trans_param', 'union_cover'], None)
+                   or search_result.get('cover_url') or search_result.get('Image')),
+    )
+    if isinstance(song.cover_url, str) and '{size}' in song.cover_url:
+        song.cover_url = song.cover_url.format(size=300)
+    song._meta_only = True                       # 见 song_to_item: 这个标记 = 明确不可用, 不挂 pending/defer
+    return song
+
+
+# 无直链元数据通道: 源名 -> (取第一页原始结果, 原始结果 -> SongInfo)
+META_SEARCH_SOURCES = {'KugouMusicClient': (_kugou_meta_page, _kugou_meta_song)}
+
+
+def _meta_search_songs(source, keyword, client, diag):
+    '''补回"平台搜到、但拿不到可用直链"的歌(只补元数据, 不构造任何地址)。
+    配置 search_keep_unplayable=false 或这个源没适配 -> 返回 None: 连请求都不发, diag 里也不留字段,
+    与旧行为完全一致。任何异常都退回旧行为(返回 []), 并把失败原因写进 diag'''
+    conf = META_SEARCH_SOURCES.get(source)
+    if client is None or conf is None or not CONFIG.get('search_keep_unplayable', True):
+        return None
+    fetch, build = conf
+    try:
+        rows = fetch(client, keyword) or []
+    except Exception as err:
+        diag['meta_raw'] = 0
+        diag['meta_extra'] = 0
+        diag['meta_drop'] = 0
+        diag['meta_error'] = f'{type(err).__name__}: {err}'
+        log(f'  {source} meta 通道取数失败, 这次只保留有直链的歌: {err}')
+        return []
+    out, seen, dropped = [], set(), 0
+    for row in rows:
+        try:
+            song = build(row, source)
+        except Exception as err:
+            song = None
+            diag['meta_error'] = f'{type(err).__name__}: {err}'
+        if song is None:
+            dropped += 1
+            continue
+        if song.identifier in seen:              # 同一页里重复的看一眼就够
+            continue
+        seen.add(song.identifier)
+        out.append(song)
+    diag['meta_raw'] = len(rows)
+    diag['meta_drop'] = dropped
+    diag['meta_extra'] = len(out)
+    return out
+
+
+def _raw_search(source, keyword, size, with_meta=False, diag=None):
     client = get_client(source, size)
     raw = client.search(keyword=keyword)
     if isinstance(raw, dict):                      # MusicClient 包装层返回 {source: [...]}
-        return [it for it in (raw.get(source) or []) if it is not None]
-    if isinstance(raw, list):                      # 单音源客户端直接返回 list[SongInfo]
-        return [it for it in raw if it is not None]
-    return []
+        items = [it for it in (raw.get(source) or []) if it is not None]
+    elif isinstance(raw, list):                    # 单音源客户端直接返回 list[SongInfo]
+        items = [it for it in raw if it is not None]
+    else:
+        items = []
+    if with_meta and musicdl_mod:
+        box = diag if diag is not None else {}
+        extra = _meta_search_songs(source, keyword, client, box)
+        if extra:
+            # 库自己已经给出的那些歌(有直链的)按"这个源自己的歌曲标识"排掉, 剩下的才是被库丢掉的
+            have = {clean_text(getattr(it, 'identifier', '')).upper() for it in items}
+            extra = [s for s in extra if clean_text(getattr(s, 'identifier', '')).upper() not in have]
+            box['meta_dup'] = box.get('meta_extra', 0) - len(extra)
+            items = items + extra
+        elif extra is not None:
+            box.setdefault('meta_dup', 0)          # 通道跑了但一条都没补到(或取数失败), 数字写清楚
+    return items
 
 
 def start_multi_search(units, kind='reco', label='', note=''):
