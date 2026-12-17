@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse, parse_qs, unquote, quote
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import desktop_lyrics as _desktop_lyrics
+import window_guard
 
 def _dir_writable(path):
     try:
@@ -385,9 +386,9 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.4.0'
+APP_VERSION = '1.4.1'
 APP_AUTHOR = '大冬冬红色帝国'
-APP_BUILD = '2026-12-17'
+APP_BUILD = '2026-12-18'
 APP_UPSTREAM = 'https://github.com/CharlesPikachu/musicdl'
 APP_LICENSES = [
     {'name': 'liquidGL', 'version': '3.0.0', 'license': 'MIT', 'url': 'https://github.com/naughtyduk/liquidGL',
@@ -5769,7 +5770,9 @@ class Handler(BaseHTTPRequestHandler):
                     tray_open()
                     return self._json({'ok': True, 'did': 'open'})
                 if what == 'suspend':
-                    return self._json({'ok': True, 'did': 'suspend', 'closed': close_app_window()})
+                    n = close_app_window()
+                    return self._json({'ok': True, 'did': 'suspend', 'closed': n,
+                                       'hidden': bool(n and not find_app_window())})
                 if what == 'clear':
                     rep = clear_cache(['search', 'cover', 'probe', 'log', 'pycache'])
                     return self._json({'ok': True, 'did': 'clear', 'freedBytes': rep['freedBytes'],
@@ -6236,6 +6239,7 @@ IDLE_LIMIT = [IDLE_SHUTDOWN_SECONDS]
 def _delayed_exit():
     time.sleep(0.5)
     log('shutdown requested')
+    close_browser_windows()
     DESKTOP_LYRICS.shutdown()
     os._exit(0)
 
@@ -6262,6 +6266,7 @@ def _idle_watchdog():
                 tray_notify('窗口关了，我还在后台待着；点托盘图标能叫回来')
         else:
             log('idle timeout, exiting')
+            close_browser_windows()
             DESKTOP_LYRICS.shutdown()
             os._exit(0)
 
@@ -6976,7 +6981,12 @@ def window_action(action):
         if action == 'minimize':
             u.ShowWindow(hwnd, 6)                      # SW_MINIMIZE
         elif action == 'close':
-            u.PostMessageW(hwnd, 0x0010, 0, 0)         # WM_CLOSE -> 缩进托盘
+            # 不能真的销毁 Edge 页面：<audio> 和播放队列都在页面里，销毁后声音会停。
+            # 留在托盘时先把窗口隐藏，进程、页面和音频解码线程都继续运行；托盘「彻底退出」才真关。
+            n = close_app_window()
+            if not n:
+                return {'ok': False, 'error': '没找到播放器窗口'}
+            return {'ok': True, 'action': 'close', 'hwnd': hwnd, 'closed': n, 'hidden': not bool(find_app_window())}
         elif action == 'restore':
             u.ShowWindow(hwnd, 9)                      # SW_RESTORE
             u.SetForegroundWindow(hwnd)
@@ -7264,8 +7274,9 @@ def reveal_app_window(reason=''):
         return False
 
 
-def find_app_window():
-    '''找播放器窗口(Edge/Chrome 的 --app 窗口), 返回 hwnd 列表'''
+def find_app_window(include_hidden=False):
+    '''找播放器窗口(Edge/Chrome 的 --app 窗口), 返回 hwnd 列表。
+    include_hidden=True 时也把为了后台播放而隐藏的窗口找出来（叫回窗口用）。'''
     if os.name != 'nt':
         return []
     try:
@@ -7275,7 +7286,7 @@ def find_app_window():
         out = []
 
         def cb(hwnd, _):
-            if not user32.IsWindowVisible(hwnd):
+            if not include_hidden and not user32.IsWindowVisible(hwnd):
                 return True
             cls = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(hwnd, cls, 128)
@@ -7296,31 +7307,69 @@ def find_app_window():
 
 
 def close_app_window():
-    '''给播放器窗口发 WM_CLOSE: 窗口关掉, 进程继续挂在托盘里'''
+    '''点关闭按钮：默认只隐藏播放器窗口，页面/播放队列/音频继续在后台运行。
+    只有托盘可用且开启「关窗后继续驻留」才隐藏；其他情况仍真正关闭窗口。'''
     if os.name != 'nt':
         return 0
     try:
         import ctypes
         wins = find_app_window()
-        for hwnd in wins:
-            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)      # WM_CLOSE
-        if wins:
-            log(f'tray: 关闭播放器窗口 x{len(wins)} (进程继续挂起)')
+        if not wins:
+            return 0
+        u = ctypes.windll.user32
+        hide = bool(TRAY.get('ready') and CONFIG.get('suspend_to_tray', True))
+        if hide:
+            for hwnd in wins:
+                u.ShowWindow(hwnd, 0)                 # SW_HIDE: 只藏窗，不销毁页面
+            log(f'tray: 隐藏播放器窗口 x{len(wins)}（页面保持运行，播放不中断）')
+        else:
+            for hwnd in wins:
+                u.PostMessageW(hwnd, 0x0010, 0, 0)    # 不能驻留托盘时才发 WM_CLOSE
+            log(f'tray: 关闭播放器窗口 x{len(wins)}（未开启托盘驻留，播放停止）')
         return len(wins)
     except Exception as err:
         log('close_app_window failed:', err)
         return 0
 
 
+def close_browser_windows():
+    '''真正退出程序时销毁所有播放器窗口（包括已隐藏的），避免留下无声的 Edge 孤儿窗。'''
+    if os.name != 'nt':
+        return 0
+    try:
+        wins = find_app_window(include_hidden=True)
+        for hwnd in wins:
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)      # WM_CLOSE
+        if wins:
+            log(f'exit: 关闭播放器窗口 x{len(wins)}')
+        return len(wins)
+    except Exception as err:
+        log('close_browser_windows failed:', err)
+        return 0
+
+
+def native_close_should_hide():
+    '''系统关闭手势何时改成隐藏：只有托盘真挂着且用户开着驻留开关。'''
+    return bool(TRAY.get('ready') and CONFIG.get('suspend_to_tray', True))
+
+
+def native_close_to_tray():
+    n = close_app_window()
+    if n:
+        log(f'guard: 原生关闭手势改为隐藏窗口 x{n}（页面与音频继续）')
+    return n
+
+
 def tray_open(icon=None, item=None):
     '''已经有窗口就把它叫到前面来, 没有才新开一个'''
-    wins = find_app_window()
+    # 后台播放时窗口是隐藏的：普通查找只认可见窗，会误以为没有窗口而再开第二个。
+    wins = find_app_window(include_hidden=True)
     if wins and os.name == 'nt':
         try:
             import ctypes
             u = ctypes.windll.user32
             for hwnd in wins:
-                u.ShowWindow(hwnd, 9)                       # SW_RESTORE
+                u.ShowWindow(hwnd, 9 if u.IsIconic(hwnd) else 5)   # 最小化→还原；隐藏→显示并保留最大化状态
                 try:
                     u.SwitchToThisWindow(hwnd, True)        # 绕过前台锁定
                 except Exception:
@@ -7381,7 +7430,7 @@ def tray_start(port):
             pystray.MenuItem('打开播放器窗口', tray_open, default=True),
             pystray.MenuItem(lambda _item: '正在播放: ' + (TRAY['song'] or '—'), None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem('关掉窗口，留在托盘', tray_suspend),
+            pystray.MenuItem('隐藏窗口，继续后台播放', tray_suspend),
             pystray.MenuItem('清理缓存', tray_clear),
             pystray.MenuItem('打开下载目录', tray_folder),
             pystray.Menu.SEPARATOR,
@@ -7405,17 +7454,21 @@ def tray_start(port):
 
 
 def tray_info():
+    visible = find_app_window()
+    all_wins = find_app_window(include_hidden=True)
     return {
         'ok': True,
         'available': TRAY['ready'],
         'error': TRAY['error'],
         'song': TRAY['song'],
         'resident': bool(CONFIG.get('suspend_to_tray', True)),
-        'windowOpen': bool(find_app_window()),
+        'windowOpen': bool(visible),
+        'windowHidden': bool(all_wins) and not bool(visible),
         'idleSeconds': int(time.time() - LAST_HIT[0]),
         'idleLimit': IDLE_LIMIT[0],
         'port': SERVER_PORT[0],
         'pystray': pystray is not None,
+        'nativeGuard': window_guard.status(),
         'pid': os.getpid(),
     }
 
@@ -7521,6 +7574,7 @@ def stop_running():
 
 def main():
     global PORT
+    window_guard.enable_dpi_awareness()
     for a in sys.argv:                       # --port=8766 可以指定端口(同时跑两份时用得上)
         if a.startswith('--port='):
             try:
@@ -7565,6 +7619,10 @@ def main():
     LAST_HIT[0] = time.time()
     if '--no-tray' not in sys.argv:
         tray_start(port)
+    if os.name == 'nt' and '--no-tray' not in sys.argv:
+        window_guard.start(APP_NAME, native_close_should_hide, native_close_to_tray)
+        gs = window_guard.status()
+        log(f'native close guard: hooks={gs["installed"]}/2 errors={gs["errors"]}')
     threading.Thread(target=_idle_watchdog, daemon=True).start()
     threading.Thread(target=we_warm_cache, daemon=True).start()
     if CONFIG.get('frameless', True):

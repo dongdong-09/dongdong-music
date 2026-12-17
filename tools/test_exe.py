@@ -104,8 +104,9 @@ check('清理接口: 空选择什么都不动', cres.get('ok') and cres.get('fre
 
 # 后台挂起(托盘): exe 里 pystray + Pillow 都得真的能用
 tray = json.loads(get('/api/tray'))
-check('托盘在 exe 里挂上了', tray.get('available') is True and tray.get('pystray') is True,
-      f"available={tray.get('available')} error={tray.get('error')!r}")
+check('托盘和原生关闭保护在 exe 里都挂上了', tray.get('available') is True and tray.get('pystray') is True
+      and tray.get('nativeGuard', {}).get('installed') == 2,
+      f"available={tray.get('available')} nativeGuard={tray.get('nativeGuard')} error={tray.get('error')!r}")
 for _ in range(40):                     # Edge 窗口起来要几秒, 先等它
     if json.loads(get('/api/tray')).get('windowOpen'):
         break
@@ -121,19 +122,22 @@ check('托盘提示能跟着换正在播放', json.loads(get('/api/tray')).get('
 areq = urllib.request.Request(f'http://127.0.0.1:{port}/api/tray/action', data=b'{"action":"suspend"}',
                               headers={'Content-Type': 'application/json'}, method='POST')
 sres = json.loads(urllib.request.urlopen(areq, timeout=30).read().decode())
-check('托盘"关掉窗口"动手了', sres.get('closed', 0) >= 1, f"closed={sres.get('closed')}")
+check('托盘隐藏窗口动作生效（页面留作后台播放）', sres.get('closed', 0) >= 1 and sres.get('hidden') is True,
+      f"closed={sres.get('closed')} hidden={sres.get('hidden')}")
 time.sleep(3)
 tray2 = json.loads(get('/api/tray'))
-check('关窗后 exe 进程还挂在托盘里(pid 不变)',
-      tray2.get('pid') == tray.get('pid') and tray2.get('available') is True and tray2.get('windowOpen') is False,
-      f"pid={tray2.get('pid')} windowOpen={tray2.get('windowOpen')} available={tray2.get('available')}")
+check('关窗后窗口隐藏、进程仍挂在托盘里(pid 不变)',
+      tray2.get('pid') == tray.get('pid') and tray2.get('available') is True and tray2.get('windowOpen') is False
+      and tray2.get('windowHidden') is True,
+      f"pid={tray2.get('pid')} windowOpen={tray2.get('windowOpen')} windowHidden={tray2.get('windowHidden')} available={tray2.get('available')}")
 urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/api/tray/action', data=b'{"action":"open"}',
                                               headers={'Content-Type': 'application/json'}, method='POST'), timeout=30).read()
 back = False
 for _ in range(40):
     time.sleep(1)
     try:
-        if json.loads(get('/api/tray')).get('windowOpen'):
+        tr = json.loads(get('/api/tray'))
+        if tr.get('windowOpen') and not tr.get('windowHidden'):
             back = True
             break
     except Exception:

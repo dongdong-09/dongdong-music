@@ -4326,8 +4326,8 @@ async function loadTray() {
     const mins = Math.max(1, Math.round((t.idleLimit || 1800) / 60));
     $('#trayText').textContent = [
       t.available ? '托盘图标已挂在任务栏右下角' : '托盘没起来：' + (t.error || '原因未知'),
-      t.windowOpen ? '窗口开着' : '窗口关着',
-      t.resident ? '关窗后继续驻留' : `关窗后 ${mins} 分钟没动静就退出`,
+      t.windowHidden ? '窗口已隐藏，后台继续运行' : (t.windowOpen ? '窗口开着' : '窗口关着'),
+      t.resident ? '关窗只隐藏，音乐继续播放' : `关窗会停止播放，${mins} 分钟没动静就退出`,
       '进程 ' + t.pid,
       t.song ? '正在播放：' + t.song : '',
     ].filter(Boolean).join(' · ');
@@ -4339,13 +4339,13 @@ async function loadTray() {
 }
 $('#setTray').onchange = async e => {
   await post('/api/config', { suspend_to_tray: e.target.checked });
-  toast(e.target.checked ? '关窗后会留在托盘里' : '关窗后仍会按空闲时间自动退出');
+  toast(e.target.checked ? '关闭窗口只隐藏，音乐继续在后台播放' : '关闭窗口会停止播放，并按空闲时间自动退出');
   loadTray();
 };
 $('#trayOpen').onclick = async () => { await post('/api/tray/action', { action: 'open' }); toast('窗口叫回来了'); setTimeout(loadTray, 1200); };
 $('#traySuspend').onclick = async () => {
   const r = await post('/api/tray/action', { action: 'suspend' });
-  toast(r.closed ? `关掉了 ${r.closed} 个窗口，进程还在托盘里` : '没找到播放器窗口（可能已经关了）');
+  toast(r.hidden ? '窗口已隐藏，音乐继续在后台播放' : (r.closed ? `关闭了 ${r.closed} 个窗口` : '没找到播放器窗口（可能已经关了）'));
   setTimeout(loadTray, 1200);
 };
 $('#trayClear').onclick = async () => {
@@ -7294,7 +7294,11 @@ async function winAct(action) {
 }
 $('#winMin').onclick = () => winAct('minimize');
 $('#winMax').onclick = async () => { const r = await winAct('toggle-max'); if (r && r.ok === false) toast(r.error); };
-$('#winClose').onclick = () => winAct('close');
+$('#winClose').onclick = async () => {
+  const r = await winAct('close');
+  if (!r || !r.ok) { toast((r && r.error) || '关闭窗口失败'); return; }
+  if (r.hidden) toast(audio.paused ? '窗口已隐藏，后台继续运行' : '窗口已隐藏，音乐继续在后台播放');
+};
 function dragWindow(e) {
   if (e.button !== 0 || !document.body.classList.contains('frameless')) return;
   if (e.target.closest('button, input, select, a, textarea, .searchbox, .wctl')) return;
