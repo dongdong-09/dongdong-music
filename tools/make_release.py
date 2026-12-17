@@ -27,12 +27,12 @@ TMP = os.environ.get('TEMP') or os.environ.get('TMP') or '/tmp'
 
 # 要带的顶层东西
 INCLUDE_FILES = [
-    'app.py', 'we_pkg.py', 'config.json', 'icon.ico', '使用说明.md',
+    'app.py', 'desktop_lyrics.py', 'we_pkg.py', 'config.json', 'icon.ico', 'README.md', '使用说明.md',
     'requirements.txt', '首次运行.bat', '分享说明.md',
     'LICENSE', 'LICENSE-中文说明.md', 'CHANGELOG.md',
     '启动 冬冬音乐.bat', '停止 冬冬音乐.bat', '自检.bat', '冬冬音乐 命令行版.bat',
 ]
-INCLUDE_DIRS = ['web', 'tools', 'legacy']
+INCLUDE_DIRS = ['web', 'vendor', 'tools', 'legacy']
 
 # 无论如何都不带的
 SKIP_DIRS = {'__pycache__', 'runtime', 'cache', '下载', '截图', '.git', '.idea', '.vscode', 'node_modules', 'build', 'dist'}
@@ -109,6 +109,8 @@ def clean_config(text):
     except Exception:
         cfg = {}
     cfg['save_dir'] = '下载'
+    # 不带出本机调好的主题 / 壁纸（尤其 we_pick 会指向个人文件）；缺少该项时程序自动用内置默认外观。
+    cfg.pop('appearance', None)
     for name, c in (cfg.get('clients_cfg') or {}).items():
         if isinstance(c, dict):
             for k in list(c):
@@ -245,7 +247,8 @@ def main(argv):
     files = sorted(iter_files(stage))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path in files:
-            z.write(path, os.path.join(pkg, os.path.relpath(path, stage)))
+            # ZIP 规范用正斜杠；Windows 的 os.path.join 会产生反斜杠，跨平台解压时会变成文件名的一部分。
+            z.write(path, os.path.join(pkg, os.path.relpath(path, stage)).replace(os.sep, '/'))
     size = os.path.getsize(zip_path)
     h = hashlib.sha256()
     with open(zip_path, 'rb') as fp:

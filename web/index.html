@@ -78,6 +78,7 @@
       </div>
       <div class="top-right">
         <span class="pill" id="statusPill">就绪</span>
+        <button type="button" data-wt-open aria-haspopup="dialog" aria-expanded="false" aria-controls="wtPanel" id="wtQuick" title="自定义文字和底色" aria-label="调字"><span aria-hidden="true">Aa</span>调字</button>
         <div class="wctl" id="winCtl">
           <button class="wbtn" id="winMin" title="最小化">
             <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
@@ -374,6 +375,19 @@
     <!-- 设置 -->
     <section class="view hidden" id="view-settings">
       <div class="cards">
+        <div class="card glass dl-entry" id="dlEntryCard">
+          <div class="dl-entry-copy">
+            <span class="dl-entry-kicker">独立置顶窗口</span>
+            <h3>桌面歌词</h3>
+            <p class="muted">雾面、透明、模糊、玻璃四种材质，配色、字号和显示内容都能细调。</p>
+          </div>
+          <div class="row dl-entry-foot">
+            <span class="dl-entry-state" id="dlEntryState"><i></i><span>已关闭</span></span>
+            <button type="button" class="primary dlset-launch" id="openDlSettings" title="桌面歌词设置" aria-label="桌面歌词设置">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9"/><path d="M17 7h3"/><circle cx="15" cy="7" r="2"/><path d="M4 17h3"/><path d="M11 17h9"/><circle cx="9" cy="17" r="2"/><path d="M4 12h1"/><path d="M9 12h11"/><circle cx="7" cy="12" r="2"/></svg>
+            </button>
+          </div>
+        </div>
         <div class="card glass">
           <h3>下载目录</h3>
           <p class="muted">下载的音乐默认保存到这里，本地库扫描同一个目录。</p>
@@ -457,6 +471,15 @@
                 <option value="tile">平铺</option>
               </select>
             </label>
+            <label class="field">文字对比度
+              <select id="wallTextMode" title="自定义壁纸下，自动按背景亮度调整文字区域的衬色。加强模式适合高亮、复杂的动态壁纸。">
+                <option value="auto">自动</option>
+                <option value="strong">加强</option>
+                <option value="custom">自定义</option>
+                <option value="off">原样</option>
+              </select>
+            </label>
+            <button type="button" data-wt-open aria-haspopup="dialog" aria-expanded="false" aria-controls="wtPanel" id="wtSettings">调节文字</button>
           </div>
         </div>
         <div class="card glass" id="winCard">
@@ -508,6 +531,138 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- 桌面歌词设置（二级页，从设置页或歌词窗工具栏进入） -->
+    <section class="view hidden" id="view-lyricset" aria-label="桌面歌词设置">
+      <header class="dlset-hero glass">
+        <button type="button" class="icon dlset-back" id="dlSetBack" title="返回设置" aria-label="返回设置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5"/><path d="m11 18-6-6 6-6"/></svg>
+        </button>
+        <div class="dlset-heading">
+          <div class="dlset-eyebrow">设置 <span>/</span> 桌面歌词</div>
+          <h2>让歌词，刚好融进你的桌面</h2>
+          <p>选一种材质和配色，调好字号。点选立即生效，歌词窗会保持置顶显示。</p>
+        </div>
+        <div class="dlset-hero-actions">
+          <span class="pill dlset-state" id="dlSetState">已关闭</span>
+          <button type="button" class="primary dlset-power" id="dlSetPower" title="开启桌面歌词" aria-label="开启桌面歌词" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.3 6.5a8.2 8.2 0 1 0 11.4 0"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="dlset-layout">
+        <section class="dlset-preview-card glass">
+          <div class="dlset-card-head">
+            <div><span class="dlset-step">PREVIEW</span><h3>实时预览</h3></div>
+            <span class="dlset-summary" id="dlSetSummary">雾面 · 绯雾 · 34px</span>
+          </div>
+          <div class="dlset-stage" id="dlSetStage">
+            <div class="dlset-wallpaper" aria-hidden="true"><i class="orb a"></i><i class="orb b"></i><i class="orb c"></i><i class="hill one"></i><i class="hill two"></i></div>
+            <span class="dlset-stage-tag">DESKTOP · 桌面预览</span>
+            <div class="dlset-mock shadow" id="dlSetMock" data-style="solid" aria-hidden="true">
+              <div class="dlset-mock-cur">晚风吹过安静的城市</div>
+              <div class="dlset-mock-next">灯火把回家的路照亮</div>
+              <div class="dlset-mock-bar"><i></i></div>
+            </div>
+            <span class="dlset-stage-note">示意预览 · 桌面上的原生歌词窗会同步变化</span>
+          </div>
+          <div class="dlset-opacity">
+            <div class="dlset-opacity-head"><label for="dlSetOpacity">材质不透明度</label><b id="dlSetOpacityVal">100%</b></div>
+            <input type="range" id="dlSetOpacity" min="40" max="100" step="1" value="100">
+            <div class="dlset-range-ends"><span>更通透</span><span>更清晰</span></div>
+          </div>
+          <div class="dlset-material-note" id="dlSetHint"><i></i><span>柔和渐变卡片，衬底最稳，适合长时间看歌词。</span></div>
+        </section>
+
+        <div class="dlset-controls">
+          <section class="dlset-panel glass">
+            <div class="dlset-panel-head"><span class="dlset-step">01</span><h3>材质样式</h3><span class="dlset-panel-sub">真透明、实时磨砂与折光玻璃</span></div>
+            <div class="dlset-styles" id="dlSetStyles" role="group" aria-label="材质样式">
+              <button type="button" class="dlset-style" data-style="solid" aria-pressed="true" title="雾面：柔和渐变，衬底最稳，适合长时间看歌词">
+                <span class="dlset-art art-solid"><i></i><i></i></span>
+                <span class="dlset-option-copy"><b>雾面</b></span>
+                <span class="dlset-radio"></span>
+              </button>
+              <button type="button" class="dlset-style" data-style="clear" aria-pressed="false" title="透明：不画底板，只留带描边的歌词与进度">
+                <span class="dlset-art art-clear"><i></i><i></i></span>
+                <span class="dlset-option-copy"><b>透明</b></span>
+                <span class="dlset-radio"></span>
+              </button>
+              <button type="button" class="dlset-style" data-style="blur" aria-pressed="false" title="模糊：对窗后的桌面实时模糊，再轻轻染上配色">
+                <span class="dlset-art art-blur"><i></i><i></i></span>
+                <span class="dlset-option-copy"><b>模糊</b></span>
+                <span class="dlset-radio"></span>
+              </button>
+              <button type="button" class="dlset-style" data-style="glass" aria-pressed="false" title="玻璃：更浓的主题染色、强调色细边与顶部折射高光">
+                <span class="dlset-art art-glass"><i></i><i></i></span>
+                <span class="dlset-option-copy"><b>玻璃</b></span>
+                <span class="dlset-radio"></span>
+              </button>
+            </div>
+          </section>
+
+          <div class="dlset-pair">
+            <section class="dlset-panel glass">
+              <div class="dlset-panel-head"><span class="dlset-step">02</span><h3>配色</h3><span class="dlset-panel-sub">与材质自由叠搭</span></div>
+              <div class="dlset-themes" id="dlSetThemes" role="group" aria-label="配色">
+                <button type="button" class="dlset-theme" data-theme="0" aria-pressed="true" style="--sw1:#23152b;--sw2:#17111f;--sw3:#ff7dbe"><span class="dlset-orbs"><i></i><i></i><i></i></span><b>绯雾</b></button>
+                <button type="button" class="dlset-theme" data-theme="1" aria-pressed="false" style="--sw1:#142536;--sw2:#0d1723;--sw3:#45d4ff"><span class="dlset-orbs"><i></i><i></i><i></i></span><b>冰蓝</b></button>
+                <button type="button" class="dlset-theme" data-theme="2" aria-pressed="false" style="--sw1:#2b2115;--sw2:#1b150f;--sw3:#ffc15a"><span class="dlset-orbs"><i></i><i></i><i></i></span><b>琥珀</b></button>
+                <button type="button" class="dlset-theme" data-theme="3" aria-pressed="false" style="--sw1:#242731;--sw2:#15171e;--sw3:#dbe8ff"><span class="dlset-orbs"><i></i><i></i><i></i></span><b>月白</b></button>
+              </div>
+            </section>
+
+            <section class="dlset-panel glass dlset-font-panel">
+              <div class="dlset-panel-head"><span class="dlset-step">03</span><h3>字号</h3><span class="dlset-panel-sub">长句自动缩排</span></div>
+              <div class="dlset-font-value"><b id="dlSetFontVal">34</b><span>px</span></div>
+              <input type="range" id="dlSetFont" min="22" max="48" step="1" value="34" aria-label="歌词字号">
+              <div class="dlset-range-ends"><span>小巧</span><span>醒目</span></div>
+            </section>
+          </div>
+
+          <section class="dlset-panel glass">
+            <div class="dlset-panel-head"><span class="dlset-step">04</span><h3>文字与显示</h3><span class="dlset-panel-sub">按观看习惯取舍</span></div>
+            <div class="dlset-toggles">
+              <label class="dlset-toggle"><input type="checkbox" id="dlSetNext" checked><span class="dlset-switch"></span><span><b>显示下一句</b><small>提前看到下一句歌词</small></span></label>
+              <label class="dlset-toggle"><input type="checkbox" id="dlSetProgress" checked><span class="dlset-switch"></span><span><b>显示进度线</b><small>底部跟随歌曲进度</small></span></label>
+              <label class="dlset-toggle"><input type="checkbox" id="dlSetShadow" checked><span class="dlset-switch"></span><span><b>歌词描边</b><small>复杂壁纸上也能看清；透明材质尤其推荐</small></span></label>
+            </div>
+          </section>
+
+          <section class="dlset-panel glass dlset-size-panel">
+            <div class="dlset-panel-head"><span class="dlset-step">05</span><h3>框体大小</h3><span class="dlset-panel-sub">宽高独立调，保持居中原位</span></div>
+            <div class="dlset-size-grid">
+              <div class="dlset-size-control">
+                <div class="dlset-opacity-head"><label for="dlSetWidth">宽度</label><b><span id="dlSetWidthVal">980</span> px</b></div>
+                <input type="range" id="dlSetWidth" min="640" max="1440" step="2" value="980" aria-label="歌词框宽度">
+                <div class="dlset-range-ends"><span>紧凑</span><span>舒展</span></div>
+              </div>
+              <div class="dlset-size-control">
+                <div class="dlset-opacity-head"><label for="dlSetHeight">高度</label><b><span id="dlSetHeightVal">190</span> px</b></div>
+                <input type="range" id="dlSetHeight" min="150" max="360" step="1" value="190" aria-label="歌词框高度">
+                <div class="dlset-range-ends"><span>修长</span><span>宽敞</span></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="dlset-panel glass dlset-window-panel">
+            <div class="dlset-window-copy">
+              <span class="dlset-step">WINDOW</span>
+              <h3>窗口与操作</h3>
+              <p>直接拖动桌面歌词窗可换位置；右侧滑杆分别调宽、高，悬停或用快捷设置也能微调框体。</p>
+            </div>
+            <div class="dlset-window-acts">
+              <label class="dlset-lock"><input type="checkbox" id="dlSetLock"><span class="dlset-switch"></span><span><b>鼠标穿透</b><small id="dlSetLockHint">锁定后可在本页或底栏右键解锁</small></span></label>
+              <button type="button" class="icon dlset-reset" id="dlSetReset" title="外观恢复默认" aria-label="外观恢复默认">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.8-6.3L3.5 8"/><path d="M3.5 3.5V8h4.5"/></svg>
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+      <p class="dlset-footprint">外观设置即时保存，下次启动自动带回；关闭桌面歌词不会丢失这些偏好。</p>
     </section>
 
     <!-- 关于 -->
@@ -575,7 +730,11 @@
 <footer class="player glass">
   <div class="now">
     <div class="cover" id="npCover" role="button" tabindex="0" title="点开全屏歌词" aria-label="打开全屏歌词"></div>
-    <div class="meta"><div class="t" id="npTitle">未播放</div><div class="a" id="npArtist">选一首歌开始</div></div>
+    <div class="meta">
+      <div class="t" id="npTitle">未播放</div>
+      <div class="a" id="npArtist">选一首歌开始</div>
+      <div class="play-src-line" id="playSrcWrap"><span class="src-cap">播放源</span><select id="playSrc" aria-label="底栏选择播放源"></select></div>
+    </div>
   </div>
   <div class="controls">
     <button class="icon" id="btnPrev" title="上一首">
@@ -604,6 +763,9 @@
     <button class="icon" id="btnLyric" title="歌词面板 (F)">
       <svg viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 11h9"/><path d="M4 16h9"/><circle cx="17.2" cy="14.4" r="2.6"/><path d="M19.8 14.4V7.2l2.2 1"/></svg>
     </button>
+    <button class="icon" id="btnDesktopLyric" title="桌面歌词（左键开关，右键锁定）" aria-label="桌面歌词" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.8" y="3.8" width="18.4" height="13.2" rx="2.6"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="M6.8 8.4h6"/><path d="M6.8 12h4"/><path d="M16.2 9.3v5.1"/><circle cx="14.8" cy="14.4" r="1.4"/><path d="M16.2 9.3l2.5.6"/></svg>
+    </button>
     <button class="icon" id="btnLoop" title="循环模式">
       <svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 12V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 12v3a3 3 0 0 1-3 3H3"/></svg>
     </button>
@@ -625,6 +787,7 @@
         <div class="fs-title" id="fsTitle">未播放</div>
         <div class="fs-artist" id="fsArtist">—</div>
         <div class="fs-cd" id="fsCd">—</div>
+        <div class="play-src-line fs-src" id="fsPlaySrcWrap"><span class="src-cap">播放源</span><select id="fsPlaySrc" aria-label="全屏播放界面选择播放源"></select></div>
         <button class="fs-like" id="fsLike" title="喜欢这首歌">♥ 喜欢</button>
       </div>
     </div>
@@ -680,6 +843,46 @@
 
 <!-- 液态玻璃：上游库 liquidGL v3.0.0 (MIT, github.com/naughtyduk/liquidGL)，WebGPU/WebGL 真折射，
      不支持的机器它会自己降级成 CSS backdrop-filter。见 web/vendor/liquidGL.LICENSE.txt -->
+<section id="wtPanel" class="hidden" role="dialog" aria-labelledby="wtTitle" aria-describedby="wtHint">
+  <header class="wt-head">
+    <div>
+      <h2 id="wtTitle">文字调节</h2>
+      <div id="wtHint" role="status">实时预览，自动保存</div>
+    </div>
+    <button type="button" id="wtMove" class="wt-icon" title="移到左侧" aria-label="移到左侧">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 4v16M17 9l-3 3 3 3"/></svg>
+    </button>
+    <button type="button" id="wtClose" class="wt-icon" aria-label="关闭" title="关闭 (Esc)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+    </button>
+  </header>
+  <div class="wt-modes" role="group" aria-label="对比度模式">
+    <button type="button" data-wt-mode="auto">自动</button>
+    <button type="button" data-wt-mode="strong">加强</button>
+    <button type="button" data-wt-mode="custom">自定义</button>
+    <button type="button" data-wt-mode="off">原样</button>
+  </div>
+  <div class="wt-colors" role="group" aria-label="文字颜色">
+    <strong>文字颜色</strong>
+    <button type="button" data-ink="#ffffff" style="--dot:#ffffff" title="纯白" aria-label="纯白"></button>
+    <button type="button" data-ink="#ffedba" style="--dot:#ffedba" title="暖黄" aria-label="暖黄"></button>
+    <button type="button" data-ink="#b7ebff" style="--dot:#b7ebff" title="冰蓝" aria-label="冰蓝"></button>
+    <button type="button" data-ink="#14192c" style="--dot:#14192c" title="深墨色，配浅底" aria-label="深墨色，配浅底"></button>
+    <label class="wt-picker" title="自选文字颜色">
+      <input type="color" id="wtColor" aria-label="自选文字颜色" value="#ffffff">
+    </label>
+  </div>
+  <div class="wt-row"><label for="wtTint">底色浓度</label><input id="wtTint" data-wt-val="tint" type="range" min="0" max="100" step="1"><output for="wtTint"></output></div>
+  <div class="wt-row"><label for="wtDetail">小字浓度</label><input id="wtDetail" data-wt-val="detail" type="range" min="55" max="100" step="1"><output for="wtDetail"></output></div>
+  <div class="wt-row"><label for="wtShadow">文字阴影</label><input id="wtShadow" data-wt-val="shadow" type="range" min="0" max="100" step="1"><output for="wtShadow"></output></div>
+  <div class="wt-row"><label for="wtSize">字号放大</label><input id="wtSize" data-wt-val="size" type="range" min="0" max="3" step="1"><output for="wtSize"></output></div>
+  <div class="wt-bold-line"><span id="wtPair">浅色字 · 深色底</span><button type="button" id="wtBold" aria-pressed="false"><b>B</b> 加粗</button></div>
+  <footer class="wt-actions">
+    <button type="button" id="wtReset">重置</button>
+    <button type="button" id="wtClear">一键清晰</button>
+    <button type="button" id="wtDone">完成</button>
+  </footer>
+</section>
 <script src="/web/vendor/liquidGL.js"></script>
 <script src="/web/app.js"></script>
 </body>

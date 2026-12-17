@@ -114,7 +114,7 @@ def main(argv):
     except ImportError:
         print('没装 PyInstaller。先跑:  python -m pip install pyinstaller')
         return 1
-    for need in ('app.py', 'web\\index.html', 'web\\app.js', 'icon.ico'):
+    for need in ('app.py', 'web\\index.html', 'web\\app.js', 'icon.ico', 'vendor\\haze\\haze.dll'):
         if not os.path.exists(os.path.join(APP_DIR, need)):
             print(f'缺少 {need}，先确认这是不是完整的程序目录')
             return 1
@@ -133,13 +133,13 @@ def main(argv):
         '--icon', os.path.join(APP_DIR, 'icon.ico'),
         '--add-data', os.path.join(APP_DIR, 'web') + os.pathsep + 'web',
         '--add-data', os.path.join(APP_DIR, 'icon.ico') + os.pathsep + '.',
+        '--add-data', os.path.join(APP_DIR, 'vendor', 'haze') + os.pathsep + os.path.join('vendor', 'haze'),
         '--collect-all', 'musicdl',          # 各音源客户端是动态登记的, 静态分析抓不全
         '--collect-all', 'curl_cffi',        # 带 libcurl-impersonate 的二进制
         '--collect-all', 'pystray',          # 后台挂起用的任务栏托盘(pystray 后端是运行时选的, 静态分析抓不到)
         '--hidden-import', 'pystray._win32',
         '--hidden-import', 'we_pkg',         # 场景包拆图(we_pkg.py 是在函数里 import 的)
         '--collect-submodules', 'musicdl',
-        '--exclude-module', 'tkinter',       # 旧版 Tkinter 界面不打包, 省几十兆
         '--exclude-module', 'matplotlib',
         # numpy 不排除: 拆 scene.pkg 里 8K 的 DXT5 贴图要靠它, 纯 Python 兜底要几分钟
         '--paths', APP_DIR,
@@ -175,6 +175,8 @@ def main(argv):
             if extra == 'config.json':
                 cfg = json.loads(open(src, encoding='utf-8-sig').read())
                 cfg['save_dir'] = '下载'
+                # 发布包不带本机的主题与壁纸路径；启动时由内置默认外观补齐。
+                cfg.pop('appearance', None)
                 for _, c in (cfg.get('clients_cfg') or {}).items():
                     if isinstance(c, dict):
                         for k in list(c):
@@ -211,7 +213,8 @@ def main(argv):
         for dp, dn, fn in os.walk(exe_dir):
             for f in fn:
                 fp = os.path.join(dp, f)
-                z.write(fp, os.path.join(name, os.path.relpath(fp, exe_dir)))
+                # ZIP 规范用正斜杠，保证 Windows / 其他解压工具都能还原目录层级。
+                z.write(fp, os.path.join(name, os.path.relpath(fp, exe_dir)).replace(os.sep, '/'))
     h = hashlib.sha256()
     with open(zip_path, 'rb') as fp:
         for chunk in iter(lambda: fp.read(1 << 20), b''):

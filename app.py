@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import json
+import copy
 import time
 import socket
 import shutil
@@ -31,6 +32,7 @@ from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse, parse_qs, unquote, quote
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import desktop_lyrics as _desktop_lyrics
 
 def _dir_writable(path):
     try:
@@ -85,6 +87,7 @@ IDLE_SHUTDOWN_SECONDS = 1800
 
 os.makedirs(RUNTIME_DIR, exist_ok=True)
 os.makedirs(DEFAULT_DOWNLOAD_DIR, exist_ok=True)
+DESKTOP_LYRICS = _desktop_lyrics.Manager(RUNTIME_DIR)
 
 
 # ---------------------------------------------------------------- 日志 / 输出
@@ -382,13 +385,15 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.4.0'
 APP_AUTHOR = '大冬冬红色帝国'
-APP_BUILD = '2026-12-08'
+APP_BUILD = '2026-12-17'
 APP_UPSTREAM = 'https://github.com/CharlesPikachu/musicdl'
 APP_LICENSES = [
     {'name': 'liquidGL', 'version': '3.0.0', 'license': 'MIT', 'url': 'https://github.com/naughtyduk/liquidGL',
      'note': '界面玻璃材质的渲染引擎：WebGPU/WebGL 真折射 + 斜面高光 + 砂面颗粒，不支持时自动降级成 CSS backdrop-filter（未做任何修改，见 web/vendor/liquidGL.LICENSE.txt）'},
+    {'name': 'Haze', 'version': '0.3.0', 'license': 'MIT', 'url': 'https://github.com/spectrvm1337/Haze-blur',
+     'note': '桌面歌词的实时模糊与染色 FFI 构建（未修改上游源码，见 vendor/haze/LICENSE）'},
     {'name': 'musicdl', 'version': '2.14.2', 'license': 'PolyForm Noncommercial 1.0.0',
      'url': 'https://github.com/CharlesPikachu/musicdl',
      'note': '多音源音乐搜索/下载库，本播放器的搜索与下载能力全部来自它（仅限非商业用途）'},
@@ -544,6 +549,7 @@ class Store:
     def __init__(self):
         self.lock = threading.RLock()
         self.sessions = {}          # sid -> SongInfo
+        self.cover_prefs = {}       # sid -> 最初选定源的封面(独立于实际播放源)
         self.clients = {}           # source -> BaseMusicClient
         self.size_used = {}         # source -> search_size_per_source
         self.jobs = {}              # jid -> search job
@@ -685,12 +691,103 @@ def is_downloadable(song):
         return False
 
 
+KG_TRIAL_SECONDS = 30.0
+KG_PREVIEW_CEILING = 45.0
+
+
+def _kg_number(value):
+    try:
+        return float(value or 0)
+    except Exception:
+        return 0.0
+
+
+def _kg_meta_seconds(meta):
+    if not isinstance(meta, dict):
+        return 0.0
+    value = _kg_number(meta.get('duration') or meta.get('Duration') or 0)
+    return value or _kg_number(meta.get('timelen') or 0) / 1000.0
+
+
+def _kg_meta_is_preview(meta):
+    '''酷狗的付费/受限原曲有时另挂一条 30 秒试听目录: 免费、128K、无高质 hash。
+    只认这个指纹, 不把 24/28/33 秒的完整短曲、付费曲或高码率短曲当作试听。'''
+    if not isinstance(meta, dict):
+        return False
+    if abs(_kg_meta_seconds(meta) - KG_TRIAL_SECONDS) > 0.6:
+        return False
+    if 'Privilege' not in meta or 'PayType' not in meta:
+        return False
+    if int(_kg_number(meta.get('Privilege'))) != 0 or int(_kg_number(meta.get('PayType'))) != 0:
+        return False
+    bitrate = _kg_number(meta.get('Bitrate') or meta.get('BitRate') or 0)
+    if not 0 < bitrate <= 128000:
+        return False
+    if any(clean_text(meta.get(key)) for key in
+           ('HQFileHash', 'SQFileHash', 'SuperFileHash', 'ResFileHash')):
+        return False
+    return True
+
+
+def _kg_returned_seconds(song):
+    '''看播放接口实际交付的音频长度。SongInfo.duration_s 在酷狗官方解析里抄的是搜索元数据,
+    元数据写 214 秒时它也可能仍是 214; 真正说明拿到 30 秒音频的是 download.timeLength。'''
+    raw = getattr(song, 'raw_data', None) or {}
+    download = raw.get('download') if isinstance(raw, dict) else None
+    if not isinstance(download, dict):
+        return 0.0
+    for key in ('timeLength', 'timelength', 'duration', 'length'):
+        value = _kg_number(download.get(key))
+        if value > 0:
+            return value / 1000.0 if value > 3600 else value
+    return 0.0
+
+
+def _is_kugou_preview_song(song, expected_s=0):
+    '''是否为酷狗交付的短试听。除了试听目录指纹, 还拦截"元数据是整首、接口只给 30 秒"
+    的条目; 后者不能靠 SongInfo.duration_s 判断。'''
+    if not song or getattr(song, 'source', '') != 'KugouMusicClient':
+        return False
+    raw = getattr(song, 'raw_data', None) or {}
+    meta = raw.get('search') if isinstance(raw, dict) else None
+    if isinstance(meta, dict) and _kg_meta_is_preview(meta):
+        return True
+    actual = _kg_returned_seconds(song)
+    if not 0 < actual <= KG_PREVIEW_CEILING:
+        return False
+    intended = _kg_number(expected_s)
+    meta_seconds = _kg_meta_seconds(meta)
+    if meta_seconds > actual + 12:
+        intended = max(intended, meta_seconds)
+    return intended > actual + 12
+
+
 def clean_text(v):
     '''musicdl 有些音源缺字段会给字符串 'NULL' / 'None', 统一清掉'''
     if v is None:
         return ''
     s = str(v).strip()
     return '' if s.upper() in ('NULL', 'NONE', 'NAN', 'UNDEFINED') else s
+
+
+def _usable_cover_url(url):
+    '''可取的封面地址。酷狗部分目录封面带 {size} 占位符, 先补成实际尺寸再保存。'''
+    s = clean_text(url)
+    if s.startswith('//'):
+        s = 'https:' + s
+    if not re.match(r'^https?://', s, re.I):
+        return ''
+    return s.replace('{size}', '300')
+
+
+def _remember_cover(sid, url):
+    '''记住条目最初选定源的封面; 后续换到别的实际播放源也不覆盖。'''
+    u = _usable_cover_url(url)
+    if not sid or not u:
+        return ''
+    with ST.lock:
+        ST.cover_prefs.setdefault(sid, u)
+        return ST.cover_prefs.get(sid, '')
 
 
 def stable_uid(source, identifier, name, singer, album=''):
@@ -787,9 +884,33 @@ def sort_field_diag(items):
 
 def song_to_item(song, source, sid=None):
     sid = sid or nextid('s')
+    # [第11轮] _meta_only 不再等于"这首放不了": 它表示只有平台原始元数据, 还没解析直链。
+    # 把原始 search_result 留在 ST.pending, 界面先显示, 可视区/点播时再原地升级。
+    meta_only = bool(getattr(song, '_meta_only', False))
+    _raw_data = getattr(song, 'raw_data', None) or {}
+    _search_meta = _raw_data.get('search') if isinstance(_raw_data, dict) else None
+    preview_only = _is_kugou_preview_song(song)
     with ST.lock:
+        old_song = ST.sessions.get(sid)
+        old_item = ST.items.get(sid)
+        if sid not in ST.cover_prefs:
+            # 原地补全前, 先把"打开的那一条"的封面存下来。只有选源本身没有封面时,
+            # 才让新解析到的实际源封面作为回退。
+            prior = _usable_cover_url(getattr(old_song, 'cover_url', None)) if old_song is not None else ''
+            if not prior and isinstance(old_item, dict):
+                old_cover = str(old_item.get('coverUrl') or '')
+                if old_cover.startswith('/api/img?u='):
+                    prior = _usable_cover_url(unquote(old_cover[len('/api/img?u='):]))
+            if not prior and not (isinstance(old_item, dict) and old_item.get('coverUrl')):
+                prior = _usable_cover_url(getattr(song, 'cover_url', None))
+            if prior:
+                ST.cover_prefs[sid] = prior
+        chosen_cover = ST.cover_prefs.get(sid, '')
         ST.sessions[sid] = song
-        ST.pending.pop(sid, None)
+        if meta_only and not preview_only and isinstance(_search_meta, dict) and _search_meta:
+            ST.pending[sid] = {'source': source, 'meta': _search_meta}
+        else:
+            ST.pending.pop(sid, None)
     ext = (getattr(song, 'ext', '') or '').lstrip('.').lower()
     url = getattr(song, 'download_url', None)
     dur = clean_text(getattr(song, 'duration', ''))
@@ -818,11 +939,13 @@ def song_to_item(song, source, sid=None):
         'source': source,
         'sourceLabel': SOURCE_LABELS.get(source, source),
         'lossless': ext in LOSSLESS_EXTS,
-        'ok': is_downloadable(song),
-        'stream': isinstance(url, str) and url.lower().startswith('http'),
+        'ok': is_downloadable(song) and not preview_only,
+        'stream': isinstance(url, str) and url.lower().startswith('http') and not preview_only,
         'hasLyric': bool(getattr(song, 'lyric', None)),
-        'hasCover': bool(getattr(song, 'cover_url', None)),
+        'hasCover': bool(chosen_cover),
     }
+    if preview_only:
+        item['previewOnly'] = True
     item['coverUrl'] = f'/api/cover?sid={sid}' if item['hasCover'] else ''
     with ST.lock:
         if not item['stream'] and sid not in ST.pending:
@@ -841,13 +964,17 @@ def song_to_item(song, source, sid=None):
             old.pop('pending', None)
             old.pop('unavailable', None)
             item = old
-    if getattr(song, '_meta_only', False):
-        # 平台搜到、但拿不到可用直链的元数据行(_meta_only 只在无直链元数据通道里打):
-        # 明确写死"不可用", 不挂 pending/defer, 也不留任何地址 —— 语义就是"这首现在放不了"
+    if meta_only and not preview_only:
+        # 有可解析的原始元数据 -> 待解析; 没带元数据的坏行才明确标不可用。
         with ST.lock:
-            item['unavailable'] = True
-            item['pending'] = False
-            item['defer'] = False
+            if isinstance(_search_meta, dict) and _search_meta and sid in ST.pending:
+                item['pending'] = True
+                item['defer'] = False
+                item.pop('unavailable', None)
+            else:
+                item['unavailable'] = True
+                item['pending'] = False
+                item['defer'] = False
     return item
 
 
@@ -863,6 +990,7 @@ def start_search(keyword, sources, size, diag=False):
             for k in sorted(ST.jobs, key=lambda k: ST.jobs[k]['started'])[:-20]:
                 ST.jobs.pop(k, None)
     sources = [s for s in sources if s in all_sources()] or list(COMMON_SOURCES)
+    job['_src_order'] = list(sources)            # 内部用: 完成后按"各源第0名、各源第1名…"交错排, 不让晚到的源沉到底部
     for src in sources:
         job['progress'][src] = 'running'
     for src in sources:
@@ -880,14 +1008,27 @@ def _search_one(job, source, keyword, size):
         added = meta_kept = 0
         made = []
         with ST.lock:
-            index = job.setdefault('index', {})
+            # [第11轮] 搜索结果保留每个音源自己的候选, 不再跨源 merge_unique。
+            # 原因是 APP 还提供按源筛选; 把同名歌折叠成一行、只留"质量更高"的那个来源,
+            # 会让 QQ/网易/酷狗的原始结果看起来凭空消失(命令行 musicdl 本来就是分源全部列出)。
             for song in items:
                 item = song_to_item(song, source)
                 made.append(item)
-                if merge_unique(job['results'], index, item):
-                    added += 1
-                    if getattr(song, '_meta_only', False):
-                        meta_kept += 1
+                added += 1
+                if getattr(song, '_meta_only', False):
+                    meta_kept += 1
+            # 每个源先各留一份桶, 再按源顺序做轮转交错(第0名→第1名→…):
+            # 三源同时成功时, 首屏前三条就是三个源各自的第1首, 不会因为酷狗先返回就把 QQ 挤到屏幕外。
+            buckets = job.setdefault('_parts', {})
+            buckets[source] = made
+            order = job.get('_src_order') or list(buckets)
+            flat = []
+            for pos in range(max((len(v) for v in buckets.values()), default=0)):
+                for src in order:
+                    arr = buckets.get(src) or []
+                    if pos < len(arr):
+                        flat.append(arr[pos])
+            job['results'][:] = flat
         job['progress'][source] = 'ok' if added else 'empty'
         if job.get('diag') is not None:
             job['diag'][source] = {'raw': len(items), 'added': added, 'dup': max(0, len(items) - added),
@@ -897,7 +1038,7 @@ def _search_one(job, source, keyword, size):
             if meta_diag:
                 job['diag'][source].update(meta_diag)
                 job['diag'][source]['meta_kept'] = meta_kept
-        log(f'  {source}: {len(items)} results, {added} new' + (f' (其中 {meta_kept} 条无直链元数据)' if meta_kept else ''))
+        log(f'  {source}: {len(items)} results, {added} new' + (f' (其中 {meta_kept} 条先列元数据，稍后解析直链)' if meta_kept else ''))
     except Exception as err:
         job['progress'][source] = f'error {err}'
         if job.get('diag') is not None:
@@ -1975,7 +2116,7 @@ def nc_meta_item(meta, sid):
     ar = ', '.join(clean_text(a.get('name')) for a in (meta.get('ar') or []) if isinstance(a, dict) and clean_text(a.get('name')))
     al = meta.get('al') if isinstance(meta.get('al'), dict) else {}
     dur_s = int((meta.get('dt') or 0) / 1000)
-    cover = clean_text(al.get('picUrl'))
+    cover = _remember_cover(sid, al.get('picUrl'))
     return {
         'sid': sid,
         'name': clean_text(meta.get('name')) or '未知歌曲',
@@ -2053,7 +2194,7 @@ def _nc_list_worker(job, fetch_meta, limit):
         log(f'  list failed: {err}')
 
 
-CROSS_SOURCES = ('QQMusicClient', 'MiguMusicClient', 'KugouMusicClient', 'KuwoMusicClient')
+CROSS_SOURCES = ('QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient', 'MiguMusicClient', 'KuwoMusicClient')
 
 
 def _http_alive(url, timeout=4):
@@ -2082,13 +2223,40 @@ def _cross_source_one(src, key, kw, dur=0):
     '''单个音源找同名同歌手的可播版本; 命中返回 (SongInfo, src), 不改任何全局状态'''
     if src not in all_sources():
         return None
+    fast = src in FAST_META_SOURCES and CONFIG.get('search_fast_meta', True) and musicdl_mod
+    client = None
     try:
-        songs = _raw_search(src, kw, 5)
+        if fast:
+            # [第11轮] 补全也先拿原始元数据, 只对同名同歌手的候选调官方解析;
+            # 不再让每个替补源跑一遍 1~3 分钟的"三几十个第三方解析站"全链。
+            songs = _fast_meta_songs(src, kw, 5, {})
+        else:
+            songs = _raw_search(src, kw, 5)
     except Exception:
         return None
     fallback = None
+    parsed_tries = 0
     for s in songs:
         if item_key(getattr(s, 'song_name', ''), getattr(s, 'singers', '')) != key:
+            continue
+        if fast:
+            raw = getattr(s, 'raw_data', None) or {}
+            meta = raw.get('search') if isinstance(raw, dict) else None
+            if not isinstance(meta, dict):
+                continue
+            if parsed_tries >= 3:
+                break
+            parsed_tries += 1
+            try:
+                if client is None:
+                    client = build_client(src, _reco_size())
+                parsed = client._parsewithofficialapiv1(search_result=meta, song_info_flac=None, request_overrides={})
+            except Exception:
+                parsed = None
+            if not parsed or not getattr(parsed, 'with_valid_download_url', False):
+                continue
+            s = parsed
+        if _is_kugou_preview_song(s, dur):
             continue
         if not getattr(s, 'with_valid_download_url', False):
             continue
@@ -2153,7 +2321,7 @@ def _cross_source_resolve(sid, item, exclude, timeout=9, grace=2.6):
 
 TAIL_RESOLVE = 60       # 后台最多继续补这么多(可视区里被点到的排最前面)
 TAIL_WORKERS = 3
-SLOW_PARSE_BUDGET = 12  # 第三方慢通道单曲预算(秒): 超时就当这首没直链
+SLOW_PARSE_BUDGET = 20  # 第三方慢通道单曲预算(秒): 超时就当这首没直链
 LAZY_HEAD = 12          # 榜单/歌单先解析头 12 首就交差, 剩下的等可视区来点
 _tail_state = {'active': 0}
 
@@ -2232,6 +2400,9 @@ def _nc_resolve_inner(sid, allow_slow=True):
             song = client._parsewithofficialapiv1(search_result=meta, song_info_flac=None, request_overrides={})
         except Exception as err:
             log(f'  official parse failed {sid}: {err}')
+        if _is_kugou_preview_song(song):
+            log(f'  resolve {sid}: 酷狗官方接口只交付试听, 不计为可播版本')
+            song = None
         if not getattr(song, 'with_valid_download_url', False) and allow_slow:
             # 先跨音源找一个同名同歌手的可播版本(快), 实在没有再走第三方慢通道(单曲 ~25s)
             hit = None
@@ -2246,8 +2417,25 @@ def _nc_resolve_inner(sid, allow_slow=True):
                 # 第三方慢通道(单曲曾经 25s+, 有时拖到两分钟): 给个硬预算, 超时就当这首没直链,
                 # 让界面快点给出"点播/无直链"的结论, 而不是一直转圈
                 def _slow():
+                    # [第11轮] 官方解析不到不等于没救: QQ 的会员原曲、网易的 VIP 曲在
+                    # 上游"全链"里要排在十几个已失效/超时(20s)的解析站之后才能轮到能用的那个。
+                    # 这里把实测可用的两个解析器提前单独试, 成功就立刻返回(实测 0.4~5s)。
+                    preferred = {
+                        'QQMusicClient': ('_parsewithcyapi',),
+                        'NeteaseMusicClient': ('_parsewithjfjtapi',),
+                    }.get(source, ())
+                    for fn_name in preferred:
+                        try:
+                            candidate = getattr(client, fn_name)(search_result=meta, request_overrides={})
+                            if getattr(candidate, 'with_valid_download_url', False):
+                                return candidate
+                        except Exception:
+                            pass
                     return client._parsewiththirdpartapis(search_result=meta, request_overrides={})
                 song = _with_timeout(_slow, SLOW_PARSE_BUDGET)
+    if _is_kugou_preview_song(song):
+        log(f'  resolve {sid}: 丢弃酷狗返回的试听片段')
+        song = None
     if not getattr(song, 'with_valid_download_url', False):
         with ST.lock:
             item = ST.items.get(sid)
@@ -2279,15 +2467,307 @@ def _trim_jobs():
             ST.jobs.pop(k, None)
 
 
+# ---------------------------------------------------------------- 第11轮: 三源"元数据优先"快搜
+# 根因不是 App 没发搜索请求, 而是 musicdl.search() 把"搜索"和"逐首试解析直链"绑在一起:
+# QQ 原始搜索接口会随机连续返回空 item_song, 网易/酷狗又要对每首歌串行试几十个坏掉的解析站,
+# 于是 App 要等 1~4 分钟, 且大量本来平台搜到的歌被 with_valid_download_url 过滤掉。
+# 现在主搜索只取平台原始元数据(实测 <1s/源), 全部先展示为"解析中"; 可视区与点播再按需解析。
+FAST_META_SOURCES = ('QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient')
+QQ_META_TRIES = 14
+KG_META_TRIES = 3
+FAST_META_CACHE_TTL = 300
+FAST_META_CACHE_MAX = 200
+FAST_META_CACHE = {}                         # (source, 关键词规范化, size) -> (写入时间, 原始 rows)
+FAST_META_CACHE_LOCK = threading.Lock()
+FAST_META_LOCKS = {}                         # 同一个 key 并发搜索只让一个线程去上游, 其余等它写缓存
+
+
+def _fast_meta_key(source, keyword, size):
+    norm = re.sub(r'\s+', ' ', str(keyword or '')).strip().casefold()
+    return (source, norm, int(size or 10))
+
+
+def _fast_meta_lock(key):
+    with FAST_META_CACHE_LOCK:
+        lock = FAST_META_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            FAST_META_LOCKS[key] = lock
+        return lock
+
+
+def _fast_meta_cache_get(key):
+    with FAST_META_CACHE_LOCK:
+        entry = FAST_META_CACHE.get(key)
+        if not entry:
+            return None
+        ts, rows = entry
+        if time.time() - ts > FAST_META_CACHE_TTL:
+            FAST_META_CACHE.pop(key, None)
+            return None
+        return copy.deepcopy(rows)
+
+
+def _fast_meta_cache_put(key, rows):
+    now = time.time()
+    with FAST_META_CACHE_LOCK:
+        for old_key in [k for k, (ts, _) in FAST_META_CACHE.items() if now - ts > FAST_META_CACHE_TTL]:
+            FAST_META_CACHE.pop(old_key, None)
+        while len(FAST_META_CACHE) >= FAST_META_CACHE_MAX and FAST_META_CACHE:
+            FAST_META_CACHE.pop(next(iter(FAST_META_CACHE)))
+        FAST_META_CACHE[key] = (now, copy.deepcopy(rows))
+
+
+def _qq_meta_rows_once(client, keyword, size):
+    rows = []
+    pcode = None
+    for entry in (client._constructsearchurls(keyword) or []):
+        if not isinstance(entry, dict):
+            continue
+        meta = dict(entry)
+        url = meta.pop('url', '')
+        meta.pop('page_no', None)
+        if not url:
+            continue
+        resp = client.post(url, **meta)
+        resp.raise_for_status()
+        payload = resp2json(resp=resp)
+        node = payload.get('music.search.SearchCgiService.DoSearchForQQMusicMobile') if isinstance(payload, dict) else None
+        if isinstance(node, dict) and pcode is None:
+            pcode = node.get('code')
+        batch = safeextractfromdict(payload, ['music.search.SearchCgiService.DoSearchForQQMusicMobile', 'data', 'body', 'item_song'], None)
+        if isinstance(batch, list):
+            rows.extend(r for r in batch if isinstance(r, dict))
+        if len(rows) >= size:
+            break
+    return rows[:size], pcode
+
+
+def _qq_meta_rows(keyword, size, diag):
+    last = ''
+    for attempt in range(1, QQ_META_TRIES + 1):
+        try:
+            client = build_client('QQMusicClient', size)
+            rows, code = _qq_meta_rows_once(client, keyword, size)
+            if rows:
+                diag['meta_attempts'] = attempt
+                return rows
+            last = 'empty' if code in (None, 0, '0') else f'code={code}'
+        except Exception as err:
+            last = type(err).__name__
+            code = None
+        # 实测 QQ 连续约 20 次后会短时返回 code=2001(约 5s 恢复); 这时不要再每 0.5s 敲一次,
+        # 留出 2s 冷却。普通 code=0 的空结果则快速换新 searchid 重试。
+        if code not in (None, 0, '0'):
+            time.sleep(2.0)
+        else:
+            time.sleep(min(0.18 + 0.1 * attempt, 0.6))
+    diag['meta_attempts'] = QQ_META_TRIES
+    diag['meta_error'] = last or 'empty'
+    log(f'  QQMusicClient meta: {QQ_META_TRIES} 次都未取到原始结果 ({last or "empty"})')
+    return []
+
+
+def _nc_meta_rows_cloud_once(client, keyword, size):
+    raw = []
+    for entry in (client._constructsearchurls(keyword, rule={'limit': int(size)}) or []):
+        if not isinstance(entry, dict):
+            continue
+        meta = dict(entry)
+        url = meta.pop('url', '')
+        meta.pop('page', None)
+        if not url:
+            continue
+        resp = client.post(url, **meta)
+        resp.raise_for_status()
+        batch = safeextractfromdict(resp2json(resp=resp), ['result', 'songs'], None)
+        if isinstance(batch, list):
+            raw.extend(r for r in batch if isinstance(r, dict))
+        if len(raw) >= size:
+            break
+    return raw[:size]
+
+
+def _nc_meta_rows(keyword, size, diag):
+    last = ''
+    # [第11轮调序] 优先走 musicdl 网易客户端自己的云搜索原始接口(实测 0.3s, 排名稳定):
+    # 先前的 /api/search/get/web 单次很快, 但连续搜几次后会连续空响应, 4 次重试反而更慢。
+    for attempt in range(1, 3):
+        try:
+            client = build_client('NeteaseMusicClient', size)
+            raw = _nc_meta_rows_cloud_once(client, keyword, size)
+            rows = []
+            for item in raw:
+                meta = nc_song_to_meta(item)
+                if isinstance(meta, dict) and meta.get('id') and meta.get('name'):
+                    rows.append(meta)
+            if rows:
+                diag['meta_attempts'] = attempt
+                diag['meta_api'] = 'cloudsearch'
+                return rows
+            last = 'empty'
+        except Exception as err:
+            last = type(err).__name__
+        time.sleep(0.2 * attempt)
+    # 云搜索连续异常时再用现有秒开引擎的 /api/search/get/web(仍只取元数据, 不解析直链)。
+    for attempt in range(1, 3):
+        try:
+            rows = netease_search_songs(keyword, limit=size) or []
+            if rows:
+                diag['meta_attempts'] = 2 + attempt
+                diag['meta_fallback'] = 'searchweb'
+                return rows[:size]
+            last = 'empty'
+        except Exception as err:
+            last = type(err).__name__
+        time.sleep(0.15 * attempt)
+    diag['meta_attempts'] = 4
+    diag['meta_error'] = last or 'empty'
+    log(f'  NeteaseMusicClient meta: 云搜索与快接口均未取到原始结果 ({last or "empty"})')
+    return []
+
+
+def _kugou_meta_rows_once(client, keyword, size):
+    rows = []
+    for url in (client._constructsearchurls(keyword) or []):
+        resp = client.get(url)
+        resp.raise_for_status()
+        batch = safeextractfromdict(resp2json(resp=resp), ['data', 'lists'], None)
+        if isinstance(batch, list):
+            rows.extend(r for r in batch if isinstance(r, dict))
+        if len(rows) >= size:
+            break
+    return rows[:size]
+
+
+def _kugou_meta_rows(keyword, size, diag):
+    last = ''
+    for attempt in range(1, KG_META_TRIES + 1):
+        try:
+            client = build_client('KugouMusicClient', size)
+            rows = _kugou_meta_rows_once(client, keyword, size)
+            if rows:
+                diag['meta_attempts'] = attempt
+                return rows
+            last = 'empty'
+        except Exception as err:
+            last = type(err).__name__
+        time.sleep(0.15 * attempt)
+    diag['meta_attempts'] = KG_META_TRIES
+    diag['meta_error'] = last or 'empty'
+    log(f'  KugouMusicClient meta: {KG_META_TRIES} 次都未取到原始结果 ({last or "empty"})')
+    return []
+
+
+def _qq_meta_song(row, source='QQMusicClient'):
+    mid = str(row.get('mid') or row.get('songmid') or '')
+    name = row.get('title') or row.get('songname') or row.get('name')
+    singer_rows = row.get('singer') or []
+    singers = ', '.join(s.get('name') for s in singer_rows if isinstance(s, dict) and s.get('name'))
+    album = safeextractfromdict(row, ['album', 'title'], None) or row.get('albumname')
+    album_mid = safeextractfromdict(row, ['album', 'mid'], None) or row.get('albummid')
+    try:
+        duration_s = float(row.get('interval') or 0)
+    except Exception:
+        duration_s = 0.0
+    if not clean_text(name) or not mid:
+        return None
+    cover = f'https://y.gtimg.cn/music/photo_new/T002R800x800M000{album_mid}.jpg' if album_mid else ''
+    song = SongInfo(
+        raw_data={'search': row, 'download': {}, 'lyric': {}}, source=source,
+        song_name=legalizestring(name), singers=legalizestring(singers), album=legalizestring(album),
+        identifier=mid, duration_s=duration_s, duration=SongInfoUtils.seconds2hms(duration_s),
+        cover_url=cover,
+    )
+    song._meta_only = True
+    return song
+
+
+def _nc_meta_search_song(meta, source='NeteaseMusicClient'):
+    song_id = meta.get('id')
+    name = meta.get('name')
+    singers = ', '.join(a.get('name') for a in (meta.get('ar') or []) if isinstance(a, dict) and a.get('name'))
+    album = safeextractfromdict(meta, ['al', 'name'], None)
+    try:
+        duration_s = float(meta.get('dt') or 0) / 1000.0
+    except Exception:
+        duration_s = 0.0
+    if not clean_text(name) or not song_id:
+        return None
+    song = SongInfo(
+        raw_data={'search': meta, 'download': {}, 'lyric': {}}, source=source,
+        song_name=legalizestring(name), singers=legalizestring(singers), album=legalizestring(album),
+        identifier=str(song_id), duration_s=duration_s, duration=SongInfoUtils.seconds2hms(duration_s),
+        cover_url=safeextractfromdict(meta, ['al', 'picUrl'], None),
+    )
+    song._meta_only = True
+    return song
+
+
+def _fast_meta_songs(source, keyword, size, diag):
+    '''只取平台搜索第一页原始条目并转成展示用 SongInfo; 不发逐首直链解析请求。'''
+    size = max(1, int(size or 10))
+    if diag is None:
+        diag = {}
+    if source == 'QQMusicClient':
+        build = _qq_meta_song
+    elif source == 'NeteaseMusicClient':
+        build = _nc_meta_search_song
+    elif source == 'KugouMusicClient':
+        build = _kugou_meta_song
+    else:
+        return []
+    key = _fast_meta_key(source, keyword, size)
+    with _fast_meta_lock(key):
+        rows = _fast_meta_cache_get(key)
+        if rows is not None:
+            diag['meta_cache'] = 'hit'
+            diag['meta_attempts'] = 0
+        else:
+            diag['meta_cache'] = 'miss'
+            try:
+                if source == 'QQMusicClient':
+                    rows = _qq_meta_rows(keyword, size, diag)
+                elif source == 'NeteaseMusicClient':
+                    rows = _nc_meta_rows(keyword, size, diag)
+                else:
+                    rows = _kugou_meta_rows(keyword, size, diag)
+            except Exception as err:
+                diag['meta_error'] = f'{type(err).__name__}: {str(err)[:120]}'
+                log(f'  {source} fast-meta failed: {type(err).__name__}')
+                rows = []
+            if rows:
+                _fast_meta_cache_put(key, rows)
+    out, seen, dropped, preview_dropped = [], set(), 0, 0
+    for row in rows:
+        if source == 'KugouMusicClient' and _kg_meta_is_preview(row):
+            dropped += 1
+            preview_dropped += 1
+            continue
+        try:
+            song = build(row, source)
+        except Exception:
+            song = None
+        if song is None:
+            dropped += 1
+            continue
+        ident = str(getattr(song, 'identifier', '') or '').upper()
+        if not ident:
+            ident = f"{getattr(song, 'song_name', '')}|{getattr(song, 'singers', '')}|{getattr(song, 'duration_s', 0)}"
+        if ident in seen:
+            continue
+        seen.add(ident)
+        song._rank = len(out)
+        out.append(song)
+    diag.update({'meta_mode': 'fast', 'meta_raw': len(rows), 'meta_built': len(out), 'meta_drop': dropped})
+    if preview_dropped:
+        diag['meta_preview_drop'] = preview_dropped
+    return out
+
+
 def _kugou_meta_page(client, keyword):
     '''照抄 KugouMusicClient._search 的取数方式: 自己构造搜索 URL, 走 client 自己的 get/headers/cookies, 只取第一页'''
-    urls = client._constructsearchurls(keyword) or []
-    if not urls:
-        return []
-    resp = client.get(urls[0])                 # 不带任何 request_overrides, 就是库搜索时那一次请求的样子
-    resp.raise_for_status()
-    lists = safeextractfromdict(resp2json(resp=resp), ['data', 'lists'], None)
-    return [r for r in lists if isinstance(r, dict)] if isinstance(lists, list) else []
+    return _kugou_meta_rows_once(client, keyword, 10)
 
 
 def _kugou_meta_song(search_result, source):
@@ -2317,7 +2797,7 @@ def _kugou_meta_song(search_result, source):
     )
     if isinstance(song.cover_url, str) and '{size}' in song.cover_url:
         song.cover_url = song.cover_url.format(size=300)
-    song._meta_only = True                       # 见 song_to_item: 这个标记 = 明确不可用, 不挂 pending/defer
+    song._meta_only = True                       # 见 song_to_item: 这个标记 = 只有原始元数据, 待按需解析直链
     return song
 
 
@@ -2363,7 +2843,15 @@ def _meta_search_songs(source, keyword, client, diag):
 
 
 def _raw_search(source, keyword, size, with_meta=False, diag=None):
-    client = get_client(source, size)
+    # [第11轮修] App 主搜索走元数据优先快搜; 不再调用 musicdl.search() 的"逐首解析成功才返回"。
+    # 保留 with_meta=False 的旧通道给榜单/补全等非主搜索调用; 每次仍新建客户端(第10轮修的复用问题)。
+    # 酷狗不论入口都先拿原始元数据: 库的旧 search() 会把 30 秒试听目录当成已解析歌曲直接交上来,
+    # 绕过统一的试听判定。先挂 pending, 由点播解析统一校验/换源/标明无完整版。
+    if source in FAST_META_SOURCES and CONFIG.get('search_fast_meta', True) and musicdl_mod and (
+            with_meta or source == 'KugouMusicClient'):
+        return _fast_meta_songs(source, keyword, size, diag)
+    # [第10轮修] 旧通道每次新造客户端, 避免 QQ 实例第二次 search 稳定返回 0 的复用缺陷。
+    client = build_client(source, size)
     raw = client.search(keyword=keyword)
     if isinstance(raw, dict):                      # MusicClient 包装层返回 {source: [...]}
         items = [it for it in (raw.get(source) or []) if it is not None]
@@ -2390,6 +2878,201 @@ def _raw_search(source, keyword, size, with_meta=False, diag=None):
         except Exception:
             pass
     return items
+
+
+# ---------------------------------------------------------------- 播放器手动选源
+# 只用于「当前正在播放的歌曲」：保留原播放条目的 sid 不动，另建一个只供音频流代理的会话。
+# 这样选源不会改写搜索结果/歌单，也不会影响歌词、喜欢和下载使用的那条原始记录。
+PLAYBACK_SOURCE_POOL = (
+    'QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient',
+    'KuwoMusicClient', 'MiguMusicClient',
+)
+MANUAL_SOURCE_CACHE = {}
+MANUAL_SOURCE_LOCK = threading.Lock()
+MANUAL_SOURCE_CACHE_TTL = 180
+
+
+def playback_source_catalog():
+    known = set(all_sources())
+    return [{'id': src, 'label': SOURCE_LABELS.get(src, src)}
+            for src in PLAYBACK_SOURCE_POOL if src in known]
+
+
+def _manual_source_valid(song, dur=0):
+    if not song or not getattr(song, 'with_valid_download_url', False):
+        return False
+    if _is_kugou_preview_song(song, dur):
+        return False
+    if not _http_alive(getattr(song, 'download_url', None)):
+        return False
+    try:
+        got = float(getattr(song, 'duration_s', 0) or 0)
+    except Exception:
+        got = 0
+    # 同名同歌手的候选按当前曲目时长排序；差得特别多的不拿来顶替，避免误播现场/翻唱版。
+    return not (dur and got and abs(dur - got) > 12)
+
+
+def _manual_source_slow(client, source, meta):
+    '''选定平台后，官方解析拿不到直链时的平台内慢通道；绝不在这里悄悄换到别的平台。'''
+    preferred = {
+        'QQMusicClient': ('_parsewithcyapi',),
+        'NeteaseMusicClient': ('_parsewithjfjtapi',),
+    }.get(source, ())
+    for fn_name in preferred:
+        try:
+            candidate = getattr(client, fn_name)(search_result=meta, request_overrides={})
+            if getattr(candidate, 'with_valid_download_url', False):
+                return candidate
+        except Exception:
+            pass
+    try:
+        return client._parsewiththirdpartapis(search_result=meta, request_overrides={})
+    except Exception:
+        return None
+
+
+def _manual_source_matches(song, name, singer):
+    '''手动选源时允许平台把歌手写成别名/补充说明，例如 买辣椒也用券 -> 冯沁苑(买辣椒也用券)。
+    歌名仍要求归一化后完全一致；歌手至少有一方能包含另一方，避免拿同名翻唱顶替。'''
+    if norm_name(getattr(song, 'song_name', '')) != norm_name(name):
+        return False
+    want = main_singer(singer)
+    got = main_singer(getattr(song, 'singers', ''))
+    if not want or not got:
+        return True
+    if want == got:
+        return True
+    shorter, longer = sorted((want, got), key=len)
+    return len(shorter) >= 2 and shorter in longer
+
+
+def _manual_playback_song(source, name, singer, duration_s=0, log_result=True):
+    '''只在用户指定的平台里找同名同歌手且真能取到音频的版本。
+    返回 SongInfo 或 None，不改当前播放状态。'''
+    source = clean_text(source)
+    name = clean_text(name)
+    singer = clean_text(singer)
+    if source not in {s['id'] for s in playback_source_catalog()} or not name:
+        return None
+    key = item_key(name, singer)
+    if not key[0]:
+        return None
+    try:
+        dur = float(duration_s or 0)
+    except Exception:
+        dur = 0.0
+    cache_key = (source, key, int(round(dur / 3.0)) if dur else 0)
+    now = time.time()
+    with MANUAL_SOURCE_LOCK:
+        hit = MANUAL_SOURCE_CACHE.get(cache_key)
+        if hit and now - hit[0] < MANUAL_SOURCE_CACHE_TTL:
+            return hit[1]
+        if hit:
+            MANUAL_SOURCE_CACHE.pop(cache_key, None)
+
+    started = time.time()
+    label = SOURCE_LABELS.get(source, source)
+    first = re.split(r'[、,，/&;；]', singer)[0].strip() if singer else ''
+    kw = f'{name} {first}'.strip()
+    fast = source in FAST_META_SOURCES and CONFIG.get('search_fast_meta', True) and musicdl_mod
+    try:
+        songs = _fast_meta_songs(source, kw, 5, {}) if fast else _raw_search(source, kw, 5)
+    except Exception as err:
+        log(f'  playback-source {label}: 搜索失败 {err}')
+        return None
+    matches = [s for s in songs if _manual_source_matches(s, name, singer)]
+    if not matches:
+        log(f'  playback-source {label}: 没有同名同歌手候选 {name!r} / {singer!r}')
+        return None
+
+    def distance(song):
+        try:
+            got = float(getattr(song, 'duration_s', 0) or 0)
+        except Exception:
+            got = 0.0
+        return abs(dur - got) if dur and got else 1e9
+
+    # 时长只用于同名的多个录音之间排序；同分钟时保留平台搜索顺序。
+    matches = sorted(matches, key=distance)
+    chosen = None
+    client = None
+    if fast:
+        metas = []
+        for raw in matches[:4]:
+            raw_data = getattr(raw, 'raw_data', None) or {}
+            meta = raw_data.get('search') if isinstance(raw_data, dict) else None
+            if isinstance(meta, dict):
+                metas.append(meta)
+        if metas:
+            try:
+                client = build_client(source, _reco_size())
+            except Exception:
+                client = None
+        # 先逐个试平台的官方解析（快且通常给出原版音质），命中后立即收手。
+        if client is not None:
+            for meta in metas[:4]:
+                try:
+                    candidate = client._parsewithofficialapiv1(
+                        search_result=meta, song_info_flac=None, request_overrides={})
+                except Exception:
+                    candidate = None
+                if _manual_source_valid(candidate, dur):
+                    chosen = candidate
+                    break
+        # 官方没有直链（典型情况是会员曲），只在这一个平台内补走慢通道。
+        if chosen is None and client is not None:
+            for meta in metas[:2]:
+                candidate = _with_timeout(
+                    lambda m=meta: _manual_source_slow(client, source, m), SLOW_PARSE_BUDGET)
+                if _manual_source_valid(candidate, dur):
+                    chosen = candidate
+                    break
+    else:
+        # 酷我/咪咕等旧通道返回的已带直链候选；同样只认同名同歌手并且实际能取流的那一个。
+        for raw in matches[:4]:
+            if _manual_source_valid(raw, dur):
+                chosen = raw
+                break
+
+    if chosen is None:
+        if log_result:
+            log(f'  playback-source {label}: {len(matches)} 个同名候选均无可播直链 ({time.time() - started:.1f}s)')
+        return None
+    with MANUAL_SOURCE_LOCK:
+        MANUAL_SOURCE_CACHE[cache_key] = (time.time(), chosen)
+    if log_result:
+        log(f'  playback-source {label}: {name!r} -> {getattr(chosen, "ext", "")} '
+            f'{getattr(chosen, "file_size_bytes", 0)} B ({time.time() - started:.1f}s)')
+    return chosen
+
+
+def manual_playback_result(source, name, singer, duration_s=0):
+    '''为当前播放器的指定源建立独立流会话；返回可直接交给前端的快照。'''
+    source = clean_text(source)
+    name = clean_text(name)
+    singer = clean_text(singer)
+    catalog = {s['id']: s['label'] for s in playback_source_catalog()}
+    if source not in catalog:
+        return {'ok': False, 'error': '这个播放源当前没有启用'}
+    if not name:
+        return {'ok': False, 'error': '当前歌曲缺少标题，换一首试试'}
+    song = _manual_playback_song(source, name, singer, duration_s)
+    if song is None:
+        return {'ok': False, 'source': source, 'sourceLabel': catalog[source],
+                'error': f'{catalog[source]}暂时没有找到这首的可播放版本'}
+    pid = nextid('p')
+    item = song_to_item(song, source, pid)
+    if not item.get('stream'):
+        return {'ok': False, 'source': source, 'sourceLabel': catalog[source],
+                'error': f'{catalog[source]}返回的地址不可播放'}
+    return {
+        'ok': True, 'streamSid': pid, 'streamUrl': f'/api/stream?sid={pid}',
+        'source': source, 'sourceLabel': item.get('sourceLabel') or catalog[source],
+        'ext': item.get('ext') or '', 'lossless': bool(item.get('lossless')),
+        'size': item.get('size') or '', 'sizeBytes': item.get('sizeBytes') or 0,
+        'coverUrl': item.get('coverUrl') or '',
+    }
 
 
 def start_multi_search(units, kind='reco', label='', note=''):
@@ -2754,11 +3437,12 @@ def pl_parse_import(text, fmt=''):
     return songs
 
 
-def reopen_song(name, singer, duration_s=0):
+def reopen_song(name, singer, duration_s=0, preferred_cover=''):
     '''歌单里点一首歌: 本地库有同名同歌手就直接给本地曲目, 否则重新搜音源拿一个新条目。
     返回 (kind, payload): kind='local' -> 曲目 dict; kind='net' -> 搜索条目 dict(照旧 pending/defer 流程)'''
     name = clean_text(name)
     singer = clean_text(singer)
+    origin_cover = _usable_cover_url(preferred_cover)
     if not name:
         return None, None
     key = item_key(name, singer)
@@ -2789,6 +3473,13 @@ def reopen_song(name, singer, duration_s=0):
     if hit is not None:
         log(f'  reopen {name!r} -> 本地 {hit.get("file")}')
         return 'local', hit
+
+    def _cover_sid():
+        sid = nextid('s')
+        if origin_cover:
+            _remember_cover(sid, origin_cover)
+        return sid
+
     # 2) 网易云元数据(能走官方快速解析) 和 跨音源直链, 两头同时找 —— 串着等太慢
     meta_err = []
     # 歌名里带「（feat. xxx）」「(Live)」这种后缀的, 原样拿去搜基本搜不到: 去掉括号再来一遍
@@ -2820,16 +3511,33 @@ def reopen_song(name, singer, duration_s=0):
             keys.append(k)
 
     def _probe(src):
-        for k in keys:
-            for q in queries:
-                try:
-                    got = _cross_source_one(src, k, q, dur)
-                except Exception:
-                    got = None
-                if got:
-                    with hits_lock:
+        # 歌名带 (Album Version)/(Remastered) 时, base 与原名两条查询分别配各自的 key。
+        # 两条同时试: 有的平台只认带后缀的原名, 有的只认去掉后缀的基础名; 串着等会白白多花 7 秒。
+        pairs = []
+        for q in queries:
+            k = key if (q == name or q.startswith(name + ' ')) else keys[0]
+            if (k, q) not in pairs:
+                pairs.append((k, q))
+        got_first = threading.Event()
+
+        def _attempt(k, q):
+            if got_first.is_set():
+                return
+            try:
+                got = _cross_source_one(src, k, q, dur)
+            except Exception:
+                got = None
+            if got:
+                with hits_lock:
+                    if not got_first.is_set():
                         hits.append((src, got))
-                    return
+                        got_first.set()
+
+        probes = [threading.Thread(target=_attempt, args=pair, daemon=True) for pair in pairs]
+        for probe_thread in probes:
+            probe_thread.start()
+        for probe_thread in probes:
+            probe_thread.join()
 
     workers = [threading.Thread(target=_probe, args=(src,), daemon=True) for src in CROSS_SOURCES]
     workers.append(threading.Thread(target=_meta_probe, daemon=True))
@@ -2861,7 +3569,24 @@ def reopen_song(name, singer, duration_s=0):
         first = hits[0] if hits else None
     if first:
         src, hit = first
-        item = song_to_item(hit[0], hit[1])
+        item = song_to_item(hit[0], hit[1], _cover_sid())
+        log(f'  reopen {name!r} -> {hit[1]} 直链直接可播 {item.get("sid")}')
+        return 'net', item
+    # 酷狗试听被拦下后, 有时先等到的是网易云元数据, 而完整替代的直链还在路上(约 7~8 秒)。
+    # 元数据兜底还要再解析一轮; 给在途直链一小段收尾时间, 别让刚到的完整版本被它抢跑。
+    settle_until = time.time() + 3.5
+    while time.time() < settle_until:
+        with hits_lock:
+            if hits:
+                break
+        if not any(w.is_alive() for w in workers):
+            break
+        time.sleep(0.05)
+    with hits_lock:
+        first = hits[0] if hits else None
+    if first:
+        src, hit = first
+        item = song_to_item(hit[0], hit[1], _cover_sid())
         log(f'  reopen {name!r} -> {hit[1]} 直链直接可播 {item.get("sid")}')
         return 'net', item
     best = None
@@ -2879,7 +3604,7 @@ def reopen_song(name, singer, duration_s=0):
     if best is None:
         best = _pick_meta()
     if best is not None:
-        sid = nextid('s')
+        sid = _cover_sid()
         item = nc_meta_item(best, sid)
         with ST.lock:
             ST.items[sid] = item
@@ -2891,7 +3616,7 @@ def reopen_song(name, singer, duration_s=0):
         first = hits[0] if hits else None
     if first:
         src, hit = first
-        item = song_to_item(hit[0], hit[1])
+        item = song_to_item(hit[0], hit[1], _cover_sid())
         log(f'  reopen {name!r} -> {hit[1]} 直链直接可播 {item.get("sid")}')
         return 'net', item
     log(f'  reopen {name!r} -> 没找到')
@@ -3703,7 +4428,7 @@ def acct_track(name, singer, album='', sid=0, cover='', durationS=0, mid=''):
     if not name:
         return None
     return {'name': name, 'singer': clean_text(singer) or '', 'album': clean_text(album) or '',
-            'mid': str(mid or ''), 'songId': int(sid or 0), 'cover': cover or '',
+            'mid': str(mid or ''), 'songId': int(sid or 0), 'cover': str(cover or '').replace('{size}', '300'),
             'durationS': int(durationS or 0)}
 
 
@@ -4810,7 +5535,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         route, q = u.path, parse_qs(u.query)
-        if not route.startswith('/api/tray'):        # 托盘自己的轮询不算"有人在用"
+        if not route.startswith('/api/tray') and not (route == '/api/desktop-lyrics/state' and q.get('worker')):
+            # 托盘/桌面歌词窗口自己的轮询不算"主界面有人在用", 否则主窗口关了以后永远不挂起。
             LAST_HIT[0] = time.time()
             TRAY['seen'] = time.time()
         try:
@@ -4830,6 +5556,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._bytes(b'', 'image/x-icon')
             if route == '/api/tray':
                 return self._json(tray_info())
+            if route == '/api/desktop-lyrics/status':
+                return self._json(DESKTOP_LYRICS.status())
+            if route == '/api/desktop-lyrics/state':
+                return self._json(DESKTOP_LYRICS.state_for_worker())
             if route == '/api/cache':
                 return self._json(cache_report())
             if route == '/api/health':
@@ -4840,6 +5570,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/sources':
                 return self._json({'sources': source_catalog(), 'picked': CONFIG.get('music_sources') or COMMON_SOURCES,
                                    'size': CONFIG.get('search_size_per_source', 5)})
+            if route == '/api/playback-sources':
+                return self._json({'sources': playback_source_catalog()})
             if route == '/api/config':
                 safe = dict(CONFIG)
                 safe['save_dir'] = library_dir()
@@ -5247,12 +5979,16 @@ class Handler(BaseHTTPRequestHandler):
                         code = 401 if res.get('loggedIn') is False else 400
                     return self._json(res, code)
             if route == '/api/reopen':
-                kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'))
+                kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'),
+                                            body.get('cover') or body.get('coverUrl') or '')
                 if kind == 'local':
                     return self._json({'ok': True, 'kind': 'local', 'item': payload})
                 if kind == 'net':
                     return self._json({'ok': True, 'kind': 'net', 'item': payload})
                 return self._json({'ok': False, 'error': '音源里没找到这首，可能下架了'}, 404)
+            if route == '/api/playback-source':
+                return self._json(manual_playback_result(
+                    body.get('source'), body.get('name'), body.get('singer'), body.get('durationS') or 0))
             if route == '/api/resolve':
                 sids = body.get('sids')
                 lazy = bool(sids)                      # 可视区批量: 只走快通道, 别让单条慢通道拖住首屏
@@ -5306,6 +6042,22 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/history':
                 note_play(body.get('name') or '', body.get('artist') or '')
                 return self._json({'ok': True})
+            if route == '/api/desktop-lyrics/toggle':
+                on = bool(body.get('on'))
+                port = SERVER_PORT[0] or PORT
+                res = DESKTOP_LYRICS.set_enabled(on, port)
+                log('desktop lyrics:', 'on' if res.get('active') else 'off', res.get('error') or '')
+                return self._json(res)
+            if route == '/api/desktop-lyrics/sync':
+                since = _desktop_lyrics._as_int(body.get('since'), 0, 0, 1000000000)
+                return self._json(DESKTOP_LYRICS.sync(body, since))
+            if route == '/api/desktop-lyrics/config':
+                return self._json(DESKTOP_LYRICS.update_config(body))
+            if route == '/api/desktop-lyrics/command':
+                cmd = str(body.get('cmd') or '')
+                if cmd == 'close':
+                    return self._json(DESKTOP_LYRICS.request_close())
+                return self._json(DESKTOP_LYRICS.add_command(cmd))
             if route == '/api/boot-ok':
                 # 页面画好了(镜片已就绪): 可以把屏幕外的窗口挪进来了
                 reveal_app_window('页面已就绪')
@@ -5441,16 +6193,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._bytes(got[0], got[1])
 
     def _proxy_cover(self, sid):
-        '''条目封面代理: 走同一套 内存 → 磁盘 → 网络 缓存, 重启后也能直接读盘'''
+        '''条目封面代理: 优先最初选定源的封面, 取不到才回退当前实际源。
+        缓存按封面 URL 区分, 同一 sid 换播放源不会串图。'''
         with ST.lock:
             song = ST.sessions.get(sid)
-        if song is None:
-            return self._json({'error': 'unknown session'}, 404)
-        url = getattr(song, 'cover_url', None)
-        if not (isinstance(url, str) and url.startswith('http')):
+            preferred = ST.cover_prefs.get(sid, '')
+        actual = getattr(song, 'cover_url', None) if song is not None else ''
+        urls = []
+        for raw in (preferred, actual):
+            url = _usable_cover_url(raw)
+            if url and url not in urls:
+                urls.append(url)
+        if not urls:
             return self._json({'error': 'no cover'}, 404)
 
-        def fetch():
+        def fetch_for(url):
             import requests
             resp = requests.get(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': url}, timeout=12)
             if resp.status_code >= 400:
@@ -5458,13 +6215,17 @@ class Handler(BaseHTTPRequestHandler):
             ctype = (resp.headers.get('Content-Type') or 'image/jpeg').split(';')[0]
             return _shrink_image(resp.content, ctype)
 
-        try:
-            got = img_cached('cover:' + sid, fetch)
-        except Exception as err:
-            return self._json({'error': str(err)}, 404)
-        if not got:
-            return self._json({'error': 'no cover'}, 404)
-        return self._bytes(got[0], got[1])
+        last_error = None
+        for url in urls:
+            key = 'coverurl:' + hashlib.sha1(url.encode('utf-8')).hexdigest()
+            try:
+                got = img_cached(key, lambda u=url: fetch_for(u))
+            except Exception as err:
+                last_error = err
+                continue
+            if got:
+                return self._bytes(got[0], got[1])
+        return self._json({'error': str(last_error or 'no image')}, 404)
 
 
 START_TIME = time.time()
@@ -5475,6 +6236,7 @@ IDLE_LIMIT = [IDLE_SHUTDOWN_SECONDS]
 def _delayed_exit():
     time.sleep(0.5)
     log('shutdown requested')
+    DESKTOP_LYRICS.shutdown()
     os._exit(0)
 
 
@@ -5500,6 +6262,7 @@ def _idle_watchdog():
                 tray_notify('窗口关了，我还在后台待着；点托盘图标能叫回来')
         else:
             log('idle timeout, exiting')
+            DESKTOP_LYRICS.shutdown()
             os._exit(0)
 
 
@@ -5576,7 +6339,7 @@ def read_changelog():
     '''CHANGELOG.md -> {versions:[{version,date,groups:[{title,items}]}], latest, current}
 
     格式就两行能认:
-        ## 1.3.0 · 2026-12-08
+        ## 1.4.0 · 2026-12-17
         ### 新增
         - 某件事
     其余行(标题、说明、空行)一律忽略, 条目下面的续行会并到上一条里。
@@ -6806,15 +7569,21 @@ def main():
     threading.Thread(target=we_warm_cache, daemon=True).start()
     if CONFIG.get('frameless', True):
         threading.Thread(target=frameless_watch, daemon=True).start()
+    DESKTOP_LYRICS.auto_start(port)
     if '--no-window' not in sys.argv:
         open_window(port)
     try:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
-        pass
+        DESKTOP_LYRICS.shutdown()
     return 0
 
 
 if __name__ == '__main__':
+    if '--desktop-lyrics-worker' in sys.argv:
+        # PyInstaller 的 exe 入口是 app.py；歌词子进程也从这个 exe 起，
+        # 但这个开关必须在主服务初始化前分流，不能启动第二套 HTTP / 托盘。
+        _desktop_lyrics.worker_cli()
+        raise SystemExit(0)
     sys.exit(main())
