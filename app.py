@@ -15,6 +15,7 @@ import io
 import os
 import re
 import sys
+import atexit
 import json
 import copy
 import time
@@ -34,6 +35,7 @@ from urllib.parse import urlparse, parse_qs, unquote, quote
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import desktop_lyrics as _desktop_lyrics
 import window_guard
+import online_go as _online_go
 
 def _dir_writable(path):
     try:
@@ -48,15 +50,27 @@ def _dir_writable(path):
 
 
 FROZEN = bool(getattr(sys, 'frozen', False))
+
+def _plain_local_path(path):
+    r"""去掉 Windows 扩展长度前缀。Rust canonicalize 返回 \\?\D:\...，直接作为 __file__
+    传入时 musicdl 的路径清理会把工作目录截成 \\?\D:/，导致所有音源客户端无法初始化。"""
+    if os.name == 'nt':
+        if path.startswith('\\\\?\\UNC\\'):
+            return '\\\\' + path[8:]
+        if path.startswith('\\\\?\\') and len(path) > 6:
+            return path[4:]
+    return path
+
+
 if FROZEN:
     # 打包成 exe: __file__ 指向临时解包目录, 可写数据(日志/歌单/下载)要挨着 exe 放;
     # exe 被放在只读位置(比如压缩包里直接双击)时退到 %LOCALAPPDATA%
-    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    APP_DIR = _plain_local_path(os.path.dirname(os.path.abspath(sys.executable)))
     if not _dir_writable(APP_DIR):
         APP_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), '冬冬音乐')
         os.makedirs(APP_DIR, exist_ok=True)
 else:
-    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    APP_DIR = _plain_local_path(os.path.dirname(os.path.abspath(__file__)))
 BUNDLE_DIR = getattr(sys, '_MEIPASS', APP_DIR)     # exe 版打进包里的静态资源
 WEB_DIR = os.path.join(APP_DIR, 'web')
 if not os.path.isdir(WEB_DIR):
@@ -66,6 +80,14 @@ if not os.path.exists(ICON_PATH):
     ICON_PATH = os.path.join(BUNDLE_DIR, 'icon.ico')
 RUNTIME_DIR = os.path.join(APP_DIR, 'runtime')
 CONFIG_PATH = os.path.join(APP_DIR, 'config.json')
+if not FROZEN:
+    # 仅开发/自动测试使用：让测试数据、日志、账号态完全落进临时目录。
+    _rt_override = os.environ.get('DD_MUSIC_RUNTIME_DIR', '').strip()
+    if _rt_override:
+        RUNTIME_DIR = os.path.abspath(_rt_override)
+    _cfg_override = os.environ.get('DD_MUSIC_CONFIG_PATH', '').strip()
+    if _cfg_override:
+        CONFIG_PATH = os.path.abspath(_cfg_override)
 DEFAULT_DOWNLOAD_DIR = os.path.join(APP_DIR, '下载')
 SEARCH_CACHE_DIR = os.path.join(APP_DIR, 'cache', 'search')
 LOG_PATH = os.path.join(RUNTIME_DIR, 'app.log')
@@ -321,6 +343,7 @@ SOURCE_LABELS = {
     'NeteaseMusicClient': '网易云音乐', 'QQMusicClient': 'QQ音乐', 'KugouMusicClient': '酷狗音乐',
     'KuwoMusicClient': '酷我音乐', 'MiguMusicClient': '咪咕音乐', 'QianqianMusicClient': '千千音乐',
     'BilibiliMusicClient': 'B站音频', 'SodaMusicClient': '汽水音乐', 'MyFreeMP3MusicClient': 'MyFreeMP3',
+    'FiveSingMusicClient': '5sing', 'JooxMusicClient': 'JOOX',
     'GequbaoMusicClient': '歌曲宝', 'YinyuedaoMusicClient': '音乐岛', 'BuguyyMusicClient': '布谷音乐',
     'GDStudioMusicClient': 'GD音乐台', 'JBSouMusicClient': '煎饼搜', 'TuneHubMusicClient': 'TuneHub',
     'XiaoBaiMusicClient': '小白音乐', 'MP3JuiceMusicClient': 'MP3Juice', 'MituMusicClient': '米兔音乐',
@@ -386,18 +409,21 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.4.1'
+APP_VERSION = '1.4.2'
 APP_AUTHOR = '大冬冬红色帝国'
-APP_BUILD = '2026-12-18'
-APP_UPSTREAM = 'https://github.com/CharlesPikachu/musicdl'
+APP_BUILD = '2026-12-21'
+APP_UPSTREAM = 'https://github.com/guohuiyuan/go-music-dl'
 APP_LICENSES = [
+    {'name': 'go-music-dl / music-lib', 'version': 'v1.1.11', 'license': 'AGPL-3.0',
+     'url': 'https://github.com/guohuiyuan/go-music-dl',
+     'note': '当前默认在线引擎：官方 Windows amd64 可执行文件以本机 sidecar 运行，提供平台搜索、受控解析、取流和歌词；本项目只通过它的公开 HTTP 接口调用，未修改上游二进制（许可证与版本记录见 build/go）'},
     {'name': 'liquidGL', 'version': '3.0.0', 'license': 'MIT', 'url': 'https://github.com/naughtyduk/liquidGL',
      'note': '界面玻璃材质的渲染引擎：WebGPU/WebGL 真折射 + 斜面高光 + 砂面颗粒，不支持时自动降级成 CSS backdrop-filter（未做任何修改，见 web/vendor/liquidGL.LICENSE.txt）'},
     {'name': 'Haze', 'version': '0.3.0', 'license': 'MIT', 'url': 'https://github.com/spectrvm1337/Haze-blur',
      'note': '桌面歌词的实时模糊与染色 FFI 构建（未修改上游源码，见 vendor/haze/LICENSE）'},
     {'name': 'musicdl', 'version': '2.14.2', 'license': 'PolyForm Noncommercial 1.0.0',
      'url': 'https://github.com/CharlesPikachu/musicdl',
-     'note': '多音源音乐搜索/下载库，本播放器的搜索与下载能力全部来自它（仅限非商业用途）'},
+     'note': '旧版在线引擎，仅作兼容回滚保留；默认 go 模式不导入、不调用（仅限非商业用途）'},
     {'name': 'Python', 'version': '3.15.2', 'license': 'PSF License 2.0',
      'url': 'https://www.python.org/', 'note': '运行时（后台服务就靠它）'},
     {'name': 'requests', 'version': '', 'license': 'Apache-2.0',
@@ -422,6 +448,10 @@ def load_config():
         'clients_cfg': {},
         'requests_overrides': {},
         'clients_threadings': {},
+        # 在线搜索/解析后端：go = go-music-dl sidecar（默认）；legacy_musicdl = 旧引擎回滚。
+        'online_engine': 'go',
+        'go_resolve_concurrency': 2,      # 全局同时解析的曲目数，建议 1-3
+        'go_auto_fallback': True,         # 指定源失败/只给短试听时，至多再查一个完整替补源
         # 音源搜到、但拿不到可用直链的歌: 保留成"明确不可用"的真实行(只带元数据, 不伪造地址)。
         # 关掉(false)就回到旧行为: 只有拿到直链的歌才出现在结果里
         'search_keep_unplayable': True,
@@ -575,6 +605,201 @@ ST.history = _load_state()
 _seq = [0]
 
 
+# ---------------------------------------------------------------- 在线引擎 (go-music-lib)
+# 默认把搜索、解析、取流、歌词交给独立的本机 go-music-dl sidecar。
+# 旧 musicdl 代码完整保留在下面，只用于显式回滚，默认既不导入也不执行其慢链。
+GO_ENGINE_MODE = str(CONFIG.get('online_engine') or 'go').strip().lower()
+GO_ENABLED = GO_ENGINE_MODE != 'legacy_musicdl'
+GO_BOOT_LOCK = threading.RLock()
+GO_BACKEND = None
+GO_BOOTSTRAPPED = [False]
+GO_FALLBACK_SOURCES = ('MiguMusicClient', 'KuwoMusicClient', 'QianqianMusicClient')
+
+
+def _go_exe_path():
+    cands = [os.path.join(APP_DIR, 'build', 'go', 'music-dl.exe')]
+    if BUNDLE_DIR != APP_DIR:
+        cands.append(os.path.join(BUNDLE_DIR, 'build', 'go', 'music-dl.exe'))
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return cands[0]
+
+
+def _go_backend():
+    """懒启动 sidecar，首次启动时同步本应用已有登录态。"""
+    global GO_BACKEND
+    if not GO_ENABLED:
+        raise RuntimeError('当前配置使用 legacy_musicdl 在线引擎')
+    with GO_BOOT_LOCK:
+        if GO_BACKEND is None:
+            GO_BACKEND = _online_go.get_backend(
+                _go_exe_path(), os.path.join(RUNTIME_DIR, 'go-engine'),
+                os.path.join(RUNTIME_DIR, 'go-engine.log'))
+        if not GO_BOOTSTRAPPED[0]:
+            GO_BACKEND.ensure_started()
+            changed = GO_BACKEND.sync_cookies(acct_load(), restart=True)
+            GO_BOOTSTRAPPED[0] = True
+            h = GO_BACKEND.health()
+            log(f"online engine: go-music-lib {_online_go.BACKEND_VERSION} ready (pid {h.get('pid')}, cookies {'updated' if changed else 'unchanged'})")
+        return GO_BACKEND
+
+
+def _go_sync_login_cookies():
+    """账号登录/退出后热同步给 sidecar；仅在它已经运行时生效，未运行则首次懒启动同步。"""
+    with GO_BOOT_LOCK:
+        if not GO_ENABLED or not GO_BOOTSTRAPPED[0] or GO_BACKEND is None:
+            return
+        try:
+            changed = GO_BACKEND.sync_cookies(acct_load(), restart=True)
+            if changed:
+                log('online engine: local account cookies synchronized')
+        except Exception as err:
+            log(f'online engine: cookie sync skipped ({type(err).__name__})')
+
+
+def go_engine_health():
+    if not GO_ENABLED:
+        return {'engine': 'musicdl-legacy', 'engineLabel': 'musicdl（回滚模式）',
+                'version': MUSICDL_VERSION, 'running': False, 'pid': 0}
+    try:
+        if GO_BACKEND is not None:
+            h = GO_BACKEND.health()
+        else:
+            h = {'engine': 'go-music-lib', 'version': _online_go.BACKEND_VERSION, 'running': False, 'pid': 0}
+    except Exception:
+        h = {'engine': 'go-music-lib', 'version': _online_go.BACKEND_VERSION, 'running': False, 'pid': 0}
+    h['engineLabel'] = 'go-music-lib'
+    return h
+
+
+def shutdown_online_backend():
+    """在 os._exit 之前显式关 sidecar；正常情况下 Job Object 也会兜底清理。"""
+    global GO_BACKEND
+    try:
+        if GO_BACKEND is not None:
+            GO_BACKEND.shutdown()
+    except Exception:
+        pass
+    GO_BOOTSTRAPPED[0] = False
+
+
+atexit.register(shutdown_online_backend)
+
+
+def _safe_file_part(text, fallback='track'):
+    value = clean_text(text) if 'clean_text' in globals() else str(text or '')
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', value).strip(' .')
+    return (value[:120] or fallback)
+
+
+def _go_duration_text(seconds):
+    try:
+        s = max(0, int(seconds or 0))
+    except Exception:
+        s = 0
+    if s >= 3600:
+        return f'{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}'
+    return f'{s // 60}:{s % 60:02d}'
+
+
+def _go_ext_from_inspect(result):
+    try:
+        path = unquote(urlparse(str((result or {}).get('url') or '')).path).lower()
+        suffix = os.path.splitext(path)[1].lstrip('.')
+        if suffix in {e.lstrip('.') for e in AUDIO_EXTS}:
+            return suffix
+    except Exception:
+        pass
+    return 'mp3'
+
+
+class GoTrack:
+    """把一个 go-music-lib 候选适配成前端已有的轻量歌曲对象。
+
+    未解析：_meta_only=True，只带元数据；解析后：带 sidecar 的稳定流地址。
+    不伪造热度、原唱标记或音频时长；短版只是明确标记，绝不冒充完整原曲。
+    """
+
+    def __init__(self, meta, source=None, result=None):
+        meta = dict(meta or {})
+        self.meta = meta
+        self.source = source or meta.get('source') or ''
+        self.identifier = str(meta.get('id') or '')
+        self.song_name = clean_text(meta.get('name'))
+        self.singers = clean_text(meta.get('singer'))
+        self.album = clean_text(meta.get('album'))
+        self._rank = meta.get('rank')
+        self.duration_s = max(0, int(meta.get('durationS') or 0))
+        self.duration = str(meta.get('duration') or '') or _go_duration_text(self.duration_s)
+        self.cover_url = _usable_cover_url(meta.get('cover'))
+        self.raw_data = {'search': meta, 'provider': 'go-music-lib'}
+        self.lyric = ''
+        self._meta_only = True
+        self._short_version = False
+        self.with_valid_download_url = False
+        self.ext = ''
+        self.file_size = ''
+        self.file_size_bytes = 0
+        self.work_dir = ''
+        self._save_path = None
+        self._download_url_cache = ''
+        self._download_url_port = 0
+        self._inspect = None
+        if result is not None:
+            self.apply_resolution(result)
+
+    def apply_resolution(self, result):
+        """只有通过 valid、非 preview_only 的 inspect 才能调用。"""
+        self._inspect = dict(result or {})
+        self.ext = _go_ext_from_inspect(result)
+        self.file_size = str(result.get('size') or '') or human_size(result.get('size_bytes') or 0)
+        self.file_size_bytes = int(result.get('size_bytes') or 0)
+        self.with_valid_download_url = True
+        self._meta_only = False
+        self._download_url_cache = ''
+        self._download_url_port = 0
+        self._short_version = bool(self.duration_s and self.duration_s <= 150)
+        self.raw_data['inspect'] = dict(result.get('raw') or {})
+
+    @property
+    def download_url(self):
+        if not self.with_valid_download_url or self._meta_only:
+            return None
+        be = GO_BACKEND
+        try:
+            port = int(getattr(be, '_port', 0) or 0)
+            if not self._download_url_cache or port != self._download_url_port:
+                self._download_url_cache = be.stream_url(self.meta) if be is not None else ''
+                self._download_url_port = port
+            return self._download_url_cache
+        except Exception as err:
+            log(f'online stream url failed: {type(err).__name__}')
+            return None
+
+    @property
+    def save_path(self):
+        if self._save_path:
+            return self._save_path
+        base = self.work_dir or CONFIG.get('save_dir') or DEFAULT_DOWNLOAD_DIR
+        title = _safe_file_part(self.song_name, 'track')
+        artist = _safe_file_part((self.singers or '').split('、')[0], '')
+        name = f'{title} - {artist}' if artist else title
+        return os.path.join(base, f'{name}.{self.ext or "mp3"}')
+
+
+def _go_search_raw(source, keyword, size, diag=None):
+    t0 = time.time()
+    rows = _go_backend().search(source, keyword, int(size or 5))
+    out = [GoTrack(r, source) for r in rows]
+    for i, track in enumerate(out):
+        track._rank = i
+    if diag is not None:
+        diag.update({'provider': 'go-music-lib', 'meta_raw': len(out), 'meta_extra': len(out),
+                     'meta_drop': 0, 'meta_sec': round(time.time() - t0, 3)})
+    return out
+
+
 def nextid(prefix):
     with ST.lock:
         _seq[0] += 1
@@ -610,6 +835,8 @@ def import_musicdl():
 
 
 def all_sources():
+    if GO_ENABLED:
+        return list(_online_go.GO_SOURCE_ORDER)
     if MusicClientBuilder is None:
         return []
     try:
@@ -620,6 +847,17 @@ def all_sources():
 
 def source_catalog():
     known = all_sources()
+    if GO_ENABLED:
+        groups = [('常用国内', COMMON_SOURCES),
+                  ('更多音源', ['SodaMusicClient', 'BilibiliMusicClient', 'FiveSingMusicClient',
+                                'JamendoMusicClient', 'JooxMusicClient', 'AppleMusicClient', 'SpotifyMusicClient'])]
+        seen, out = set(), []
+        for gname, names in groups:
+            for n in names:
+                if n in known and n not in seen:
+                    seen.add(n)
+                    out.append({'id': n, 'label': SOURCE_LABELS.get(n, n), 'group': gname})
+        return out
     groups = [('常用国内', COMMON_SOURCES), ('聚合源', AGGREGATE_SOURCES), ('电台播客', RADIO_SOURCES), ('海外源', GLOBAL_SOURCES)]
     seen, out = set(), []
     for gname, names in groups:
@@ -947,6 +1185,10 @@ def song_to_item(song, source, sid=None):
     }
     if preview_only:
         item['previewOnly'] = True
+    if getattr(song, '_short_version', False):
+        # go-music-lib 的 preview_only 只认平台明确标记的试听；QQ 等仍可能交付
+        # 一条真正完整但只有百余秒的短版。这里如实标出，便于 UI/测试与回退策略识别。
+        item['shortVersion'] = True
     item['coverUrl'] = f'/api/cover?sid={sid}' if item['hasCover'] else ''
     with ST.lock:
         if not item['stream'] and sid not in ST.pending:
@@ -991,6 +1233,15 @@ def start_search(keyword, sources, size, diag=False):
             for k in sorted(ST.jobs, key=lambda k: ST.jobs[k]['started'])[:-20]:
                 ST.jobs.pop(k, None)
     sources = [s for s in sources if s in all_sources()] or list(COMMON_SOURCES)
+    if GO_ENABLED:
+        # 元数据优先：每源只查一次列表，不在搜索时解析任何一条音频地址。
+        job['_src_order'] = list(sources)
+        for src in sources:
+            job['progress'][src] = 'running'
+            threading.Thread(target=_go_search_one, args=(job, src, keyword, size), daemon=True).start()
+        threading.Thread(target=_search_watchdog, args=(job,), daemon=True).start()
+        log(f'search via go-music-lib {keyword!r} sources={len(sources)} size={size}')
+        return jid
     job['_src_order'] = list(sources)            # 内部用: 完成后按"各源第0名、各源第1名…"交错排, 不让晚到的源沉到底部
     for src in sources:
         job['progress'][src] = 'running'
@@ -999,6 +1250,41 @@ def start_search(keyword, sources, size, diag=False):
     threading.Thread(target=_search_watchdog, args=(job,), daemon=True).start()
     log(f'search {keyword!r} sources={len(sources)} size={size}')
     return jid
+
+
+def _go_search_one(job, source, keyword, size):
+    """只填元数据桶；进度/交错顺序与旧搜索 job 契约保持一致。"""
+    t0 = time.time()
+    try:
+        meta_diag = {}
+        tracks = _go_search_raw(source, keyword, size, diag=meta_diag)
+        made = []
+        with ST.lock:
+            for track in tracks:
+                made.append(song_to_item(track, source))
+            buckets = job.setdefault('_parts', {})
+            buckets[source] = made
+            order = job.get('_src_order') or list(buckets)
+            flat = []
+            for pos in range(max((len(v) for v in buckets.values()), default=0)):
+                for src in order:
+                    arr = buckets.get(src) or []
+                    if pos < len(arr):
+                        flat.append(arr[pos])
+            job['results'][:] = flat
+        job['progress'][source] = 'ok' if made else 'empty'
+        if job.get('diag') is not None:
+            job['diag'][source] = dict(meta_diag, raw=len(tracks), added=len(made), dup=0,
+                                       sec=round(time.time() - t0, 3), state=job['progress'][source],
+                                       meta_kept=len(made), provider='go-music-lib')
+        log(f'  go {source}: {len(made)} metadata rows in {time.time() - t0:.2f}s')
+    except Exception as err:
+        job['progress'][source] = f'error {str(err)[:160]}'
+        if job.get('diag') is not None:
+            job['diag'][source] = {'raw': 0, 'added': 0, 'dup': 0, 'meta_kept': 0,
+                                   'sec': round(time.time() - t0, 3), 'state': 'error',
+                                   'provider': 'go-music-lib'}
+        log(f'  go {source} failed: {type(err).__name__}: {str(err)[:180]}')
 
 
 def _search_one(job, source, keyword, size):
@@ -1135,7 +1421,148 @@ def _await_resolved(sid, budget=40):
         return ST.sessions.get(sid)
 
 
+def _go_download_worker(task, song):
+    """go 模式下载：先受控解析（如需要），再流式落 .part，完整后原子重命名。"""
+    sid = task['sid']
+    task['state'] = 'parsing'
+    task['started'] = time.time()
+    deadline = time.time() + 35.0
+    if song is None or getattr(song, '_meta_only', True) or not getattr(song, 'with_valid_download_url', False):
+        for attempt in range(2):
+            with ST.lock:
+                item = dict(ST.items.get(sid) or {})
+            if item.get('unavailable') and sid not in ST.pending:
+                break
+            if time.time() >= deadline:
+                break
+            summary = _go_enqueue_resolve([sid], explicit=True)
+            if not summary.get('accepted'):
+                with ST.lock:
+                    still = sid in ST.pending
+                if not still:
+                    break
+            _go_wait_resolved(sid, timeout=max(0.5, min(20.0, deadline - time.time())))
+            with ST.lock:
+                cur = ST.sessions.get(sid)
+                item = dict(ST.items.get(sid) or {})
+            if isinstance(cur, GoTrack) and not cur._meta_only and cur.with_valid_download_url:
+                song = cur
+                break
+            # 若刚才只是在途的预取失败（标了 defer），download 的显式请求再试一次。
+            if item.get('unavailable') or sid not in ST.pending:
+                break
+        if song is None or not isinstance(song, GoTrack) or getattr(song, '_meta_only', True) or not song.with_valid_download_url:
+            with ST.lock:
+                reason = (ST.items.get(sid) or {}).get('resolveError') or ''
+            task['state'] = 'failed'
+            task['error'] = reason or '没解析到可下载的完整音频（该平台可能仅提供试听或需要登录）'
+            task['finished'] = time.time()
+            log(f'download failed: {task["name"]} resolve unavailable')
+            return
+    src = task['source'] = getattr(song, 'source', '') or task['source']
+    task['sourceLabel'] = SOURCE_LABELS.get(src, task.get('sourceLabel', ''))
+    task['total'] = int(getattr(song, 'file_size_bytes', 0) or 0) or task.get('total') or 0
+    with DL_SEM:
+        task['state'] = 'downloading'
+        task['started'] = time.time()
+        tmp = ''
+        try:
+            path = prepare_target(song, src)
+            if os.path.exists(path):
+                stem, ext = os.path.splitext(path)
+                n = 2
+                while os.path.exists(f'{stem} ({n}){ext}'):
+                    n += 1
+                path = f'{stem} ({n}){ext}'
+            song._save_path = path
+            task['path'] = path
+            tmp = path + '.part'
+            task['total'] = int(getattr(song, 'file_size_bytes', 0) or 0) or task.get('total') or 0
+            url = song.download_url
+            if not url:
+                raise RuntimeError('no_stream_url')
+            import requests
+            last_err = ''
+            for attempt in range(2):
+                got = 0
+                start_t = last_t = time.time()
+                try:
+                    task['pct'] = 0
+                    task['got'] = 0
+                    with requests.get(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'},
+                                      stream=True, timeout=(8, 35)) as resp:
+                        if resp.status_code not in (200, 206):
+                            raise RuntimeError(f'http_{resp.status_code}')
+                        ctype = str(resp.headers.get('Content-Type') or '').lower()
+                        if ctype.startswith('text/html') or 'application/json' in ctype:
+                            raise RuntimeError('upstream_not_audio')
+                        try:
+                            clen = int(resp.headers.get('Content-Length') or 0)
+                        except Exception:
+                            clen = 0
+                        if clen > 0:
+                            task['total'] = clen
+                        with open(tmp, 'wb') as fp:
+                            for chunk in resp.iter_content(chunk_size=128 * 1024):
+                                if not chunk:
+                                    continue
+                                fp.write(chunk)
+                                got += len(chunk)
+                                now = time.time()
+                                task['got'] = got
+                                task['pct'] = min(99.5, got * 100.0 / task['total']) if task.get('total') else 0
+                                if now - last_t >= 0.25:
+                                    task['speed'] = got / max(0.05, now - start_t)
+                                    last_t = now
+                    if got <= 0:
+                        raise RuntimeError('empty_audio')
+                    if clen > 0 and got != clen:
+                        raise RuntimeError('incomplete_audio')
+                    final_size = os.path.getsize(tmp)
+                    if final_size != got:
+                        raise RuntimeError('incomplete_audio')
+                    os.replace(tmp, path)
+                    task['got'] = final_size
+                    task['total'] = final_size
+                    task['pct'] = 100
+                    task['speed'] = 0
+                    task['state'] = 'done'
+                    task['error'] = ''
+                    break
+                except Exception as err:
+                    last_err = type(err).__name__ if not str(err).startswith(('http_', 'upstream_', 'empty_', 'incomplete_', 'no_stream')) else str(err)
+                    with suppress(Exception):
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    log(f'download attempt {attempt + 1} failed: {task["name"]} ({last_err})')
+                    if attempt == 0:
+                        time.sleep(0.25)
+                        continue
+                    raise RuntimeError(last_err)
+        except Exception as err:
+            task['state'] = 'failed'
+            # 不把带签名参数的流 URL 或本地异常细节写进任务错误。
+            code = str(err)
+            if code.startswith('http_'):
+                task['error'] = f'音频服务返回 HTTP {code[5:]}'
+            elif code in ('incomplete_audio', 'empty_audio'):
+                task['error'] = '下载未完整结束，已清理临时文件，请重试'
+            elif code == 'upstream_not_audio':
+                task['error'] = '上游没有返回音频文件，请换一首或稍后再试'
+            else:
+                task['error'] = '下载连接中断或超时，已清理临时文件，请重试'
+            with suppress(Exception):
+                if tmp and os.path.exists(tmp):
+                    os.remove(tmp)
+            log(f'download failed: {task["name"]} {type(err).__name__}')
+        finally:
+            task['finished'] = time.time()
+            log(f'download {task["state"]}: {task["name"]} -> {task["path"]}')
+
+
 def _download_worker(task, song):
+    if GO_ENABLED and (song is None or isinstance(song, GoTrack)):
+        return _go_download_worker(task, song)
     src = task['source']
     if song is None:
         # 榜单里还没解析到的条目: 这里补一次解析, 拿到直链再下
@@ -1511,6 +1938,35 @@ def local_lyric(item):
 
 def fetch_lyric_online(item):
     '''本地没歌词时联网找一份, 顺便存成同名 .lrc'''
+    if GO_ENABLED:
+        kw = ' '.join(x for x in (item.get('title'), item.get('artist')) if x).strip()
+        if not kw:
+            return ''
+        best = ''
+        for src in ('NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient', 'MiguMusicClient'):
+            try:
+                rows = _go_backend().search(src, kw, 3)
+            except Exception as err:
+                log(f'  lyric search {src} failed: {type(err).__name__}')
+                continue
+            for row in rows or []:
+                if norm_name(row.get('name')) != norm_name(item.get('title')):
+                    continue
+                txt = _go_backend().lyric(row, timeout=6)
+                if len(re.findall(r'\[\d+:\d+', txt)) >= 3:
+                    best = txt
+                    break
+            if best:
+                break
+        if best:
+            try:
+                out = os.path.splitext(item['path'])[0] + '.lrc'
+                with open(out, 'w', encoding='utf-8') as fp:
+                    fp.write(best)
+                log(f'  lyric saved: {os.path.basename(out)}')
+            except Exception as err:
+                log('write lrc failed:', err)
+        return best
     if not musicdl_mod:
         return ''
     kw = ' '.join(x for x in (item.get('title'), item.get('artist')) if x).strip()
@@ -1546,6 +2002,30 @@ def fetch_lyric_online(item):
 # ---------------------------------------------------------------- 在线歌词
 def fetch_lyric_by_item(item):
     '''在线歌曲(榜单/搜索)没带歌词时, 按歌名+歌手再找一遍'''
+    if GO_ENABLED:
+        if not item:
+            return ''
+        kw = ' '.join(x for x in (item.get('name'), item.get('singer')) if x).strip()
+        if not kw:
+            return ''
+        want = norm_name(item.get('name'))
+        lead = main_singer(item.get('singer'))
+        for src in ('NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient', 'MiguMusicClient'):
+            try:
+                rows = _go_backend().search(src, kw, 4)
+            except Exception as err:
+                log(f'  lyric search {src} failed: {type(err).__name__}')
+                continue
+            for row in rows or []:
+                if norm_name(row.get('name')) != want:
+                    continue
+                got = main_singer(row.get('singer'))
+                if lead and got and lead != got and lead not in got and got not in lead:
+                    continue
+                txt = _go_backend().lyric(row, timeout=6)
+                if len(re.findall(r'\[\d+:\d+', txt)) >= 3:
+                    return txt
+        return ''
     if not musicdl_mod or not item:
         return ''
     kw = ' '.join(x for x in (item.get('name'), item.get('singer')) if x).strip()
@@ -1611,6 +2091,22 @@ def lyric_for_sid(sid):
             text = ST.lyric_extra.get(sid, '')
     if text:
         return text
+    if GO_ENABLED:
+        if isinstance(song, GoTrack):
+            try:
+                txt = _go_backend().lyric(song.meta, timeout=6)
+            except Exception as err:
+                log(f'  go lyric failed {sid}: {type(err).__name__}')
+                txt = ''
+            if len(re.findall(r'\[\d+:\d+', txt)) >= 3:
+                with ST.lock:
+                    song.lyric = txt
+                    ST.lyric_extra[sid] = txt
+                    cur = ST.items.get(sid)
+                    if cur is not None:
+                        cur['hasLyric'] = True
+                return txt
+        return ''
     song_id = getattr(song, 'identifier', None) if song is not None else None
     if song_id:
         text = netease_lyric(song_id)
@@ -1947,14 +2443,15 @@ def about_info():
     import platform
     py = platform.python_version()
     md = ''
-    try:
-        import musicdl
-        md = getattr(musicdl, '__version__', '') or ''
-        if not md:
-            from importlib.metadata import version as _v
-            md = _v('musicdl')
-    except Exception:
-        md = ''
+    if not GO_ENABLED:
+        try:
+            import musicdl
+            md = getattr(musicdl, '__version__', '') or ''
+            if not md:
+                from importlib.metadata import version as _v
+                md = _v('musicdl')
+        except Exception:
+            md = ''
     req = ''
     try:
         from importlib.metadata import version as _v
@@ -1986,6 +2483,8 @@ def about_info():
         'runtime': {
             'python': py,
             'musicdl': md,
+            'engine': 'go-music-lib' if GO_ENABLED else 'musicdl-legacy',
+            'goVersion': _online_go.BACKEND_VERSION if GO_ENABLED else '',
             'host': f'{HOST}:{PORT}',
             'port': PORT,
             'app_dir': APP_DIR,
@@ -1997,9 +2496,10 @@ def about_info():
             'jobs': jobs,
         },
         'notice': [
-            f'{APP_NAME} 是 {APP_AUTHOR} 基于开源项目 musicdl 做的本机播放器外壳：'
-            '界面、播放器、推荐与本地库由本项目自行实现，搜索与下载能力调用 musicdl。',
-            'musicdl 采用 PolyForm Noncommercial 1.0.0 许可：仅限个人学习研究等非商业用途，不得商用。',
+            f'{APP_NAME} 是 {APP_AUTHOR} 做的本机播放器外壳：界面、播放器、推荐与本地库由本项目自行实现；'
+            + ('当前在线搜索、受控解析、取流与歌词由开源项目 go-music-dl / music-lib 提供（本机 sidecar）。'
+               if GO_ENABLED else '当前显式使用旧版 musicdl 回滚引擎。'),
+            'go-music-dl / music-lib 采用 GNU AGPL-3.0；musicdl 采用 PolyForm Noncommercial 1.0.0（仅旧引擎回滚使用，仅限非商业用途）。',
             '所有音乐版权归各平台与版权方所有，本工具只做本机播放与下载，请遵守对应平台的使用条款。',
             '窗口外壳使用本机已安装的 Microsoft Edge（--app 模式），页面与数据全部留在本机 127.0.0.1，不上传任何内容。',
         ],
@@ -2038,6 +2538,10 @@ def start_chart_reco(chart_id):
             return start_netease_list(label, chart['sub'],
                                       lambda: netease_playlist_meta(pid.group(1), limit=PLAYLIST_LIMIT),
                                       limit=PLAYLIST_LIMIT, kind='chart')
+    if GO_ENABLED:
+        # 实测 go-music-lib v1.1.11 不解析旧的 QQ 26 歌单链接和酷我 playlist_detail；
+        # 不在界面上摆一个点了必然失败的假入口；网易榜单独有官方元数据快路，完整保留。
+        return None
     return start_playlist(chart['source'], chart['url'], label=label)
 
 
@@ -2175,6 +2679,13 @@ def _nc_list_worker(job, fetch_meta, limit):
             job['progress']['NeteaseMusicClient'] = 'empty'
             return
         log(f'  list ready: {len(entries)} tracks ({name})')
+        if GO_ENABLED:
+            # go 模式只交付元数据；滚动可见/点播时才进入全局受控解析队列，
+            # 不再自动预解析前 N 首或后台补齐整张歌单。
+            job['note'] = f'{name} · 共 {len(entries)} 首 · 点播或滚到可见处再解析'
+            job['progress']['NeteaseMusicClient'] = 'ok'
+            log(f'  list metadata ready (go): {len(entries)} tracks ({name})')
+            return
         head = entries[:LAZY_HEAD]                    # 只先解析头几首, 首屏几秒内就能放
         job['note'] = f'{name} · 共 {len(entries)} 首，正在解析前 {len(head)} 首'
         with ThreadPoolExecutor(max_workers=NC_WORKERS) as pool:
@@ -2366,7 +2877,301 @@ def _tail_resolve(job, name, entries):
             _tail_state['active'] = max(0, _tail_state['active'] - 1)
 
 
+# ---------------------------------------------------------------- go 受控解析调度
+# 全进程共用一个有界优先级队列：显式点播/下载 > 可视区预取；同 sid 去重；最多 1-3 个 worker。
+# 每次解析只 inspect 原平台，必要时最多查一个完整替补平台；没有旧跨源线程池、慢链和预取扇出。
+_GO_Q_LOCK = threading.RLock()
+_GO_SCHED = {
+    'cv': threading.Condition(_GO_Q_LOCK), 'heap': [], 'seq': 0,
+    'queued': set(), 'inflight': set(), 'explicit': set(), 'workers': False,
+    'dropped': 0, 'resolved': 0, 'failed': 0, 'fallback_hits': 0, 'short_fallbacks': 0,
+    'last': '',
+}
+_GO_MAX_QUEUE = 32
+
+
+def _go_workers():
+    try:
+        return max(1, min(3, int(CONFIG.get('go_resolve_concurrency') or 2)))
+    except Exception:
+        return 2
+
+
+def _go_enqueue_resolve(sids, explicit=False):
+    """提交解析；只入队不阻塞。重复提交去重，显式请求会提升已排队项优先级。"""
+    summary = {'accepted': 0, 'queued': 0, 'inflight': 0, 'skipped': 0, 'dropped': 0}
+    with _GO_Q_LOCK:
+        q = _GO_SCHED
+        for raw in sids or []:
+            sid = str(raw or '')
+            if not sid:
+                continue
+            # 只检查当前可见的条目；ST 锁不与队列锁交叉持有，避免锁顺序问题。
+            with ST.lock:
+                item = ST.items.get(sid)
+                if item is None or sid not in ST.pending or item.get('stream'):
+                    summary['skipped'] += 1
+                    continue
+                if item.get('unavailable') and not explicit:
+                    summary['skipped'] += 1
+                    continue
+            if sid in q['queued']:
+                if explicit:
+                    q['explicit'].add(sid)
+                summary['accepted'] += 1
+                continue
+            if sid in q['inflight']:
+                if explicit:
+                    q['explicit'].add(sid)
+                summary['accepted'] += 1
+                continue
+            priority = 0 if explicit else 1
+            if priority == 1 and len(q['heap']) >= _GO_MAX_QUEUE:
+                q['dropped'] += 1
+                summary['dropped'] += 1
+                summary['skipped'] += 1
+                continue
+            q['seq'] += 1
+            import heapq
+            heapq.heappush(q['heap'], (priority, q['seq'], sid))
+            q['queued'].add(sid)
+            if explicit:
+                q['explicit'].add(sid)
+            summary['accepted'] += 1
+        summary['queued'] = len(q['queued'])
+        summary['inflight'] = len(q['inflight'])
+        if not q['workers']:
+            q['workers'] = True
+            for i in range(_go_workers()):
+                threading.Thread(target=_go_resolve_worker, name=f'go-resolve-{i + 1}', daemon=True).start()
+        q['cv'].notify_all()
+    return summary
+
+
+def _go_resolve_worker():
+    import heapq
+    q = _GO_SCHED
+    while True:
+        with q['cv']:
+            while not q['heap']:
+                q['cv'].wait(timeout=30.0)
+            priority, _seq, sid = heapq.heappop(q['heap'])
+            q['queued'].discard(sid)
+            q['inflight'].add(sid)
+            explicit = bool(priority == 0 or sid in q['explicit'])
+            q['explicit'].discard(sid)
+        try:
+            _go_resolve_one(sid, explicit)
+        except Exception as err:
+            q['failed'] += 1
+            q['last'] = f'{sid}: {type(err).__name__}'
+            log(f'go resolve worker unexpected error {sid}: {type(err).__name__}: {str(err)[:160]}')
+            _go_mark_failed(sid, explicit, '解析过程出错，请稍后再试')
+        finally:
+            with ST.lock:
+                ST.resolving.discard(sid)
+            with q['cv']:
+                q['inflight'].discard(sid)
+                q['cv'].notify_all()
+
+
+def _go_wait_resolved(sid, timeout=6.0):
+    """等指定 sid 离开队列/在途集合（测试与同步兼容接口用）。"""
+    end = time.time() + max(0.0, float(timeout or 0))
+    with _GO_Q_LOCK:
+        while sid in _GO_SCHED['queued'] or sid in _GO_SCHED['inflight']:
+            rem = end - time.time()
+            if rem <= 0:
+                break
+            _GO_SCHED['cv'].wait(rem)
+    with ST.lock:
+        return dict(ST.items.get(sid) or {}) or None
+
+
+def _go_pending_meta(source, meta):
+    if not isinstance(meta, dict):
+        return None
+    if meta.get('vendor') or ('durationS' in meta and 'extra' in meta):
+        m = dict(meta)
+        m['source'] = m.get('source') or source
+        m['vendor'] = m.get('vendor') or _online_go.SOURCE_TO_VENDOR.get(m['source'], '')
+        return m if m.get('id') and m.get('name') else None
+    # 网易榜单/推荐直接拿到的官方元数据：ar/al/dt 毫秒。
+    gid = meta.get('id')
+    name = clean_text(meta.get('name'))
+    if not gid or not name:
+        return None
+    ar = '、'.join(clean_text(a.get('name')) for a in (meta.get('ar') or []) if isinstance(a, dict) and clean_text(a.get('name')))
+    al = meta.get('al') if isinstance(meta.get('al'), dict) else {}
+    try:
+        dt = float(meta.get('dt') or meta.get('duration') or 0)
+        dur = int(dt / 1000.0) if dt > 1000 else int(dt)
+    except Exception:
+        dur = 0
+    return {'id': str(gid), 'vendor': 'netease', 'source': 'NeteaseMusicClient',
+            'name': name, 'singer': ar, 'album': clean_text(al.get('name')),
+            'durationS': dur, 'cover': _clean_cover_url(al.get('picUrl')), 'extra': {}}
+
+
+def _clean_cover_url(url):
+    try:
+        return _usable_cover_url(url)
+    except Exception:
+        return ''
+
+
+def _go_reason_text(result, source_label):
+    if result and result.get('preview_only'):
+        return f'{source_label} 只返回试听片段'
+    if result and result.get('reason') == 'not_found':
+        return f'{source_label} 暂未返回可播放的完整音频'
+    if result and result.get('retryable'):
+        return f'{source_label} 暂时限流或超时，可稍后重试'
+    return f'{source_label} 暂未返回可播放的完整音频'
+
+
+def _go_candidate_matches(candidate, name, singer):
+    if norm_name(candidate.get('name')) != norm_name(name):
+        return False
+    want, got = main_singer(singer), main_singer(candidate.get('singer'))
+    if not want or not got or want == got:
+        return True
+    shorter, longer = sorted((want, got), key=len)
+    return len(shorter) >= 2 and shorter in longer
+
+
+def _go_find_fallback(name, singer, primary_duration, primary_source, short_primary=False):
+    """仅在用户点播/下载或短版替换时，用一次搜索 + 至多两个 inspect 找一个同歌同歌手的完整替补。"""
+    lead = re.split(r'[、,，/&;；]', singer or '')[0].strip()
+    query = f'{name} {lead}'.strip()
+    if not query:
+        return None
+    dur = float(primary_duration or 0)
+    for source in GO_FALLBACK_SOURCES:
+        if source == primary_source:
+            continue
+        try:
+            rows = _go_backend().search(source, query, 8)
+        except Exception as err:
+            log(f'  go fallback search {source} failed: {type(err).__name__}')
+            continue
+        candidates = [r for r in rows if _go_candidate_matches(r, name, singer)]
+        for cand in candidates[:2]:
+            got_dur = float(cand.get('durationS') or 0)
+            if short_primary:
+                # QQ/网易把一首真完整但只有百余秒的短版标成 valid；只有同歌同歌手、
+                # 明显更长的版本才可替换，绝不拿现场/翻唱或另一首歌凑数。
+                if got_dur < max(150.0, dur + 30.0):
+                    continue
+            elif dur > 0 and got_dur > 0 and abs(got_dur - dur) > 12:
+                continue
+            try:
+                res = _go_backend().inspect(cand)
+            except Exception as err:
+                log(f'  go fallback inspect {source} failed: {type(err).__name__}')
+                continue
+            if not res.get('valid') or res.get('preview_only'):
+                continue
+            if res.get('size_bytes') and res.get('size_bytes') < 180 * 1024:
+                continue
+            return GoTrack(cand, source, res)
+    return None
+
+
+def _go_mark_failed(sid, explicit, reason):
+    with ST.lock:
+        item = ST.items.get(sid)
+        if item is None:
+            return
+        if item.get('stream'):
+            return
+        if explicit:
+            ST.pending.pop(sid, None)
+            item['pending'] = False
+            item['defer'] = False
+            item['unavailable'] = True
+            item['resolveError'] = reason or '暂未找到可播放的完整版本'
+        else:
+            # 可视区预取失败只转成"点一下再试"，保留元数据；不偷偷后台循环扇出。
+            item['pending'] = False
+            item['defer'] = True
+            item.pop('unavailable', None)
+    _GO_SCHED['failed'] += 1
+    _GO_SCHED['last'] = f'{sid}: {reason or "unavailable"}'[:120]
+
+
+def _go_resolve_one(sid, explicit=False):
+    with ST.lock:
+        pend = ST.pending.get(sid)
+        item_now = dict(ST.items.get(sid) or {})
+    if not pend or item_now.get('stream'):
+        return item_now or None
+    source = pend.get('source') or 'NeteaseMusicClient'
+    meta = _go_pending_meta(source, pend.get('meta'))
+    if not meta:
+        _go_mark_failed(sid, explicit, '这条缺少可解析的歌曲标识')
+        return None
+    label = SOURCE_LABELS.get(source, source)
+    try:
+        be = _go_backend()
+        result = be.inspect(meta)
+    except Exception as err:
+        log(f'  go inspect {sid} failed: {type(err).__name__}: {str(err)[:160]}')
+        _go_mark_failed(sid, explicit, f'{label} 解析失败，请稍后重试')
+        return None
+    valid = bool(result.get('valid') and not result.get('preview_only'))
+    dur = int(meta.get('durationS') or 0)
+    short_susp = valid and dur > 0 and dur <= 150 and source in ('QQMusicClient', 'NeteaseMusicClient')
+    auto_fallback = bool(CONFIG.get('go_auto_fallback', True)) and explicit
+    song = None
+    hit_source = source
+    if valid and not short_susp:
+        song = GoTrack(meta, source, result)
+    else:
+        # 指定平台无效/只给试听，或明确是 QQ/网易的百余秒短版：至多找一次完整替补。
+        if auto_fallback:
+            alt = _go_find_fallback(meta.get('name'), meta.get('singer'), dur, source, short_primary=short_susp)
+            if alt is not None:
+                song, hit_source = alt, alt.source
+                with _GO_Q_LOCK:
+                    _GO_SCHED['fallback_hits'] += 1
+                    if short_susp:
+                        _GO_SCHED['short_fallbacks'] += 1
+        if song is None and valid and explicit:
+            # 替补没找到时，完整的短版仍可播放，但明确标 shortVersion；不谎称完整原曲。
+            song = GoTrack(meta, source, result)
+    if song is None:
+        reason = '平台只返回较短版本，点播时再确认完整音频' if (valid and not explicit) else _go_reason_text(result, label)
+        _go_mark_failed(sid, explicit, reason)
+        return None
+    try:
+        fresh = song_to_item(song, hit_source, sid)
+        with ST.lock:
+            ST.pending.pop(sid, None)
+            item = ST.items.get(sid) or fresh
+            item['pending'] = False
+            item['defer'] = False
+            item.pop('unavailable', None)
+            item.pop('resolveError', None)
+            out = dict(item)
+        with _GO_Q_LOCK:
+            _GO_SCHED['resolved'] += 1
+            _GO_SCHED['last'] = f'{sid}: {hit_source} {song.ext}'
+        log(f'  go resolved {sid}: {SOURCE_LABELS.get(hit_source, hit_source)} {song.ext} {song.file_size}' + (' [fallback]' if hit_source != source else ''))
+        return out
+    except Exception as err:
+        log(f'  go apply resolution {sid} failed: {type(err).__name__}: {str(err)[:160]}')
+        _go_mark_failed(sid, explicit, '音频信息写入失败，请重试')
+        return None
+
+
 def nc_resolve(sid, allow_slow=True):
+    if GO_ENABLED:
+        _go_enqueue_resolve([sid], explicit=bool(allow_slow))
+        if allow_slow:
+            _go_wait_resolved(sid, timeout=4.0)
+        with ST.lock:
+            return ST.items.get(sid)
     '''同一条 sid 同一时间只解析一次; 重复调用直接返回当前状态(前端会自己轮询)'''
     with ST.lock:
         if sid in ST.resolving:
@@ -2844,6 +3649,8 @@ def _meta_search_songs(source, keyword, client, diag):
 
 
 def _raw_search(source, keyword, size, with_meta=False, diag=None):
+    if GO_ENABLED:
+        return _go_search_raw(source, keyword, size, diag=diag)
     # [第11轮修] App 主搜索走元数据优先快搜; 不再调用 musicdl.search() 的"逐首解析成功才返回"。
     # 保留 with_meta=False 的旧通道给榜单/补全等非主搜索调用; 每次仍新建客户端(第10轮修的复用问题)。
     # 酷狗不论入口都先拿原始元数据: 库的旧 search() 会把 30 秒试听目录当成已解析歌曲直接交上来,
@@ -2948,6 +3755,67 @@ def _manual_source_matches(song, name, singer):
     return len(shorter) >= 2 and shorter in longer
 
 
+def _go_manual_playback_song(source, name, singer, duration_s=0, log_result=True):
+    """用户手动指定平台：只查该平台；不跨源、不把试听或时长明显不同的版本当原曲。"""
+    try:
+        dur = float(duration_s or 0)
+    except Exception:
+        dur = 0.0
+    key = item_key(name, singer)
+    cache_key = (source, key, int(round(dur / 3.0)) if dur else 0)
+    with MANUAL_SOURCE_LOCK:
+        hit = MANUAL_SOURCE_CACHE.get(cache_key)
+        if hit and time.time() - hit[0] < MANUAL_SOURCE_CACHE_TTL:
+            return hit[1]
+        if hit:
+            MANUAL_SOURCE_CACHE.pop(cache_key, None)
+    label = SOURCE_LABELS.get(source, source)
+    first = re.split(r'[、,，/&;；]', singer)[0].strip() if singer else ''
+    kw = f'{name} {first}'.strip()
+    started = time.time()
+    try:
+        rows = _go_backend().search(source, kw, 8)
+    except Exception as err:
+        log(f'  playback-source {label}: 搜索失败 {type(err).__name__}')
+        return None
+    matches = [r for r in rows if _go_candidate_matches(r, name, singer)]
+    if not matches:
+        if log_result:
+            log(f'  playback-source {label}: 没有同名同歌手候选')
+        return None
+    matches.sort(key=lambda r: abs(dur - float(r.get('durationS') or 0)) if dur and r.get('durationS') else 1e9)
+    chosen = None
+    for cand in matches[:4]:
+        got_dur = float(cand.get('durationS') or 0)
+        if dur and got_dur:
+            if dur <= 150:
+                # 当前若是百余秒短版，允许手动选到同歌同歌手、明显更长的完整录音；同长短版也接受。
+                if abs(dur - got_dur) > 12 and not (got_dur >= 150 and got_dur >= dur + 30):
+                    continue
+            elif abs(dur - got_dur) > 12:
+                continue
+        try:
+            res = _go_backend().inspect(cand)
+        except Exception as err:
+            log(f'  playback-source {label}: 解析失败 {type(err).__name__}')
+            continue
+        if not res.get('valid') or res.get('preview_only'):
+            continue
+        if res.get('size_bytes') and res.get('size_bytes') < 180 * 1024:
+            continue
+        chosen = GoTrack(cand, source, res)
+        break
+    if chosen is None:
+        if log_result:
+            log(f'  playback-source {label}: {len(matches)} 个同名候选无可播放完整版本 ({time.time() - started:.1f}s)')
+        return None
+    with MANUAL_SOURCE_LOCK:
+        MANUAL_SOURCE_CACHE[cache_key] = (time.time(), chosen)
+    if log_result:
+        log(f'  playback-source {label}: {name!r} -> {chosen.ext} {chosen.file_size_bytes} B ({time.time() - started:.1f}s)')
+    return chosen
+
+
 def _manual_playback_song(source, name, singer, duration_s=0, log_result=True):
     '''只在用户指定的平台里找同名同歌手且真能取到音频的版本。
     返回 SongInfo 或 None，不改当前播放状态。'''
@@ -2956,6 +3824,8 @@ def _manual_playback_song(source, name, singer, duration_s=0, log_result=True):
     singer = clean_text(singer)
     if source not in {s['id'] for s in playback_source_catalog()} or not name:
         return None
+    if GO_ENABLED:
+        return _go_manual_playback_song(source, name, singer, duration_s, log_result=log_result)
     key = item_key(name, singer)
     if not key[0]:
         return None
@@ -3438,6 +4308,53 @@ def pl_parse_import(text, fmt=''):
     return songs
 
 
+def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
+    """收藏/歌单重新找在线音频：只查元数据、选同歌同歌手最优候选，再交给受控解析队列。"""
+    if not name:
+        return None, None
+    lead = re.split(r'[、,，/&;；]', singer or '')[0].strip()
+    query = f'{name} {lead}'.strip()
+    sources = ('MiguMusicClient', 'KuwoMusicClient', 'NeteaseMusicClient', 'QQMusicClient', 'KugouMusicClient')
+
+    def one(src):
+        try:
+            return src, _go_backend().search(src, query, 5)
+        except Exception as err:
+            log(f'  reopen go search {src} failed: {type(err).__name__}')
+            return src, []
+
+    from concurrent.futures import ThreadPoolExecutor
+    candidates = []
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        for src, rows in pool.map(one, sources):
+            for row in rows or []:
+                if _go_candidate_matches(row, name, singer):
+                    candidates.append((src, row))
+    if not candidates:
+        log(f'  reopen {name!r} -> go 没找到同歌同歌手元数据')
+        return None, None
+    dur = float(duration_s or 0)
+
+    def score(pair):
+        src, row = pair
+        got = float(row.get('durationS') or 0)
+        distance = abs(dur - got) if dur and got else 1e9
+        return (distance, sources.index(src), row.get('rank') or 0)
+
+    candidates.sort(key=score)
+    src, row = candidates[0]
+    sid = nextid('s')
+    if origin_cover:
+        _remember_cover(sid, origin_cover)
+    track = GoTrack(row, src)
+    item = song_to_item(track, src, sid)
+    # reopen 本身是用户动作：直接以显式优先级进入队列，不预解析无关候选。
+    _go_enqueue_resolve([sid], explicit=True)
+    log(f'  reopen {name!r} -> go {SOURCE_LABELS.get(src, src)} metadata {sid}')
+    with ST.lock:
+        return 'net', dict(ST.items.get(sid) or item)
+
+
 def reopen_song(name, singer, duration_s=0, preferred_cover=''):
     '''歌单里点一首歌: 本地库有同名同歌手就直接给本地曲目, 否则重新搜音源拿一个新条目。
     返回 (kind, payload): kind='local' -> 曲目 dict; kind='net' -> 搜索条目 dict(照旧 pending/defer 流程)'''
@@ -3474,6 +4391,8 @@ def reopen_song(name, singer, duration_s=0, preferred_cover=''):
     if hit is not None:
         log(f'  reopen {name!r} -> 本地 {hit.get("file")}')
         return 'local', hit
+    if GO_ENABLED:
+        return _go_reopen_song(name, singer, duration_s, origin_cover)
 
     def _cover_sid():
         sid = nextid('s')
@@ -3651,14 +4570,18 @@ def acct_load():
 
 
 def acct_save(d):
+    saved = False
     try:
         os.makedirs(RUNTIME_DIR, exist_ok=True)
         tmp = ACCOUNT_PATH + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as fp:
             json.dump(d, fp, ensure_ascii=False, indent=2)
         os.replace(tmp, ACCOUNT_PATH)
+        saved = True
     except Exception as e:
         log(f'account: 保存登录态失败 {e}')
+    if saved:
+        _go_sync_login_cookies()
 
 
 def qq_cookies():
@@ -5564,10 +6487,16 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/cache':
                 return self._json(cache_report())
             if route == '/api/health':
+                eng = go_engine_health() if GO_ENABLED else {
+                    'engine': 'musicdl-legacy', 'engineLabel': 'musicdl（回滚模式）',
+                    'version': MUSICDL_VERSION, 'running': bool(musicdl_mod), 'pid': 0}
                 return self._json({'ok': True, 'musicdl': MUSICDL_VERSION, 'import_error': IMPORT_ERROR,
                                    'sources': len(all_sources()), 'save_dir': library_dir(),
                                    'pid': os.getpid(), 'started': START_TIME,
-                                   'app': APP_VERSION, 'frameless': bool(CONFIG.get('frameless', True))})
+                                   'app': APP_VERSION, 'frameless': bool(CONFIG.get('frameless', True)),
+                                   'engine': eng.get('engine', 'go-music-lib'), 'engineLabel': eng.get('engineLabel', ''),
+                                   'goVersion': _online_go.BACKEND_VERSION if GO_ENABLED else '',
+                                   'backend': eng})
             if route == '/api/sources':
                 return self._json({'sources': source_catalog(), 'picked': CONFIG.get('music_sources') or COMMON_SOURCES,
                                    'size': CONFIG.get('search_size_per_source', 5)})
@@ -5586,7 +6515,7 @@ class Handler(BaseHTTPRequestHandler):
                     size = 5
                 if not kw:
                     return self._json({'error': 'empty keyword'}, 400)
-                if not musicdl_mod:
+                if not GO_ENABLED and not musicdl_mod:
                     return self._json({'error': f'musicdl 不可用: {IMPORT_ERROR}'}, 500)
                 note_keyword(kw)
                 return self._json({'job': start_search(kw, srcs, size, diag=(q.get('dbg') or [''])[0] == '1')})
@@ -5676,7 +6605,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/reco/topics':
                 with ST.lock:
                     pls = dict(ST.history.get('topic_playlists') or {})
-                return self._json({'topics': RECO_TOPICS, 'charts': RECO_CHARTS, 'seeds': reco_seeds(6),
+                go_charts = [c for c in RECO_CHARTS if c.get('source') == 'NeteaseMusicClient'] if GO_ENABLED else RECO_CHARTS
+                return self._json({'topics': RECO_TOPICS, 'charts': go_charts, 'seeds': reco_seeds(6),
                                    'playlists': pls, 'libCount': len(ST.lib_items)})
             if route == '/api/dbg':
                 # [本地补丁] 页面探针(?dbg=1 时才有)把"切视图之后某一刻"的镜片数、还在跑的
@@ -6004,6 +6934,29 @@ class Handler(BaseHTTPRequestHandler):
                     pend = sid in ST.pending
                 if item is None:
                     return self._json({'error': '没有这个条目'}, 404)
+                if GO_ENABLED:
+                    if lazy:
+                        want = []
+                        with ST.lock:
+                            for s in sids[:16]:
+                                s = str(s)
+                                if s in want or s not in ST.pending:
+                                    continue
+                                it = ST.items.get(s) or {}
+                                if it.get('stream') or it.get('unavailable') or it.get('defer'):
+                                    continue
+                                want.append(s)
+                                if s not in ST.wanted:
+                                    ST.wanted.append(s)
+                            ST.wanted[:] = ST.wanted[-200:]
+                        summary = _go_enqueue_resolve(want, explicit=False)
+                        return self._json({'ok': True, 'batch': True, 'n': summary['accepted'], 'queue': summary})
+                    if not pend or item.get('stream'):
+                        return self._json({'ok': True, 'item': dict(item)})
+                    summary = _go_enqueue_resolve([sid], explicit=True)
+                    with ST.lock:
+                        cur = dict(ST.items.get(sid) or item)
+                    return self._json({'ok': False, 'pending': True, 'item': cur, 'queue': summary})
                 if lazy:
                     want, seen = [], set()
                     with ST.lock:
@@ -6123,9 +7076,16 @@ class Handler(BaseHTTPRequestHandler):
             pending = sid in ST.pending
         if song is None:
             if pending:
-                threading.Thread(target=nc_resolve, args=(sid,), daemon=True).start()
+                if GO_ENABLED:
+                    _go_enqueue_resolve([sid], explicit=True)
+                else:
+                    threading.Thread(target=nc_resolve, args=(sid,), daemon=True).start()
                 return self._json({'error': '这首还在解析下载地址，稍等几秒再点'}, 409)
             return self._json({'error': 'unknown session'}, 404)
+        if GO_ENABLED and getattr(song, '_meta_only', False):
+            if pending:
+                _go_enqueue_resolve([sid], explicit=True)
+            return self._json({'error': '这首还在解析下载地址，稍等几秒再点'}, 409)
         url = getattr(song, 'download_url', None)
         if not (isinstance(url, str) and url.lower().startswith('http')):
             return self._json({'error': '该来源没有可直接播放的直链'}, 400)
@@ -6149,6 +7109,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'error': f'上游返回 {resp.status_code}'}, 502)
             ext = (getattr(song, 'ext', '') or '').lstrip('.').lower()
             upstream = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            if GO_ENABLED and (upstream.startswith('text/html') or upstream == 'application/json'):
+                resp.close()
+                return self._json({'error': '上游没有返回音频文件，请稍后再试或换一首'}, 502)
             # 上游经常把 flac 也标成 audio/mpeg, 优先按扩展名给类型, 否则浏览器可能不认
             ctype = MIME_BY_EXT.get(ext) or upstream or mimetypes.guess_type(url)[0] or 'audio/mpeg'
             if upstream.startswith('text/html'):
@@ -6241,6 +7204,7 @@ def _delayed_exit():
     log('shutdown requested')
     close_browser_windows()
     DESKTOP_LYRICS.shutdown()
+    shutdown_online_backend()
     os._exit(0)
 
 
@@ -6268,6 +7232,7 @@ def _idle_watchdog():
             log('idle timeout, exiting')
             close_browser_windows()
             DESKTOP_LYRICS.shutdown()
+            shutdown_online_backend()
             os._exit(0)
 
 
@@ -6283,6 +7248,7 @@ except Exception as _tray_err:
 
 TRAY = {'icon': None, 'ready': False, 'error': TRAY_ERR, 'song': '', 'seen': 0.0, 'notified': False}
 SERVER_PORT = [PORT]
+UI_PORT = [PORT]   # 用户浏览器实际访问的入口；Rust 托管时是本机公开端口，不是内部工作端口
 
 
 def tray_tip():
@@ -6708,8 +7674,8 @@ def _we_one(path):
         for name in ('index.html', 'index.htm'):
             if os.path.isfile(os.path.join(d, name)):
                 one = out(os.path.join(d, name), 'web', '网页壁纸')
-                # 网页壁纸是 iframe, 液态玻璃抓不到它的像素; 带上同目录的静帧,
-                # 前端会把它垫在 iframe 底下 —— 玻璃里的背景就跟着张图走, 和图片档一样。
+                # 带上同目录的静帧只作 iframe 加载前的海报，不供玻璃取样：很多预览图
+                # 与网页内容/比例并不一致（例如方形 logo），网页实时画面直接由 CSS 模糊采样。
                 one['still'] = _we_preview_path(d, prev) or ''
                 return one
         if ptype.lower() == 'web':
@@ -7415,9 +8381,9 @@ def tray_quit(icon=None, item=None):
     _delayed_exit()
 
 
-def tray_start(port):
+def tray_start(port, public_port=None):
     '''把图标挂到任务栏右下角(可能在 ^ 折叠区)。失败不影响播放器本体'''
-    SERVER_PORT[0] = port
+    SERVER_PORT[0] = public_port or port
     if pystray is None:
         log('tray unavailable:', TRAY_ERR or 'pystray 没装')
         return False
@@ -7548,7 +8514,7 @@ def open_window(port):
 def find_running_port():
     """找一个正在跑的本机实例(exe 版第二次启动、以及停止脚本都用得上)"""
     import urllib.request
-    for cand in range(PORT, PORT + 20):
+    for cand in range(UI_PORT[0], UI_PORT[0] + 20):
         try:
             with urllib.request.urlopen(f'http://{HOST}:{cand}/api/health', timeout=0.6) as resp:
                 if b'"ok"' in resp.read(200):
@@ -7575,10 +8541,16 @@ def stop_running():
 def main():
     global PORT
     window_guard.enable_dpi_awareness()
+    ui_port_arg = 0
     for a in sys.argv:                       # --port=8766 可以指定端口(同时跑两份时用得上)
         if a.startswith('--port='):
             try:
                 PORT = max(1024, min(65535, int(a.split('=', 1)[1])))
+            except Exception:
+                pass
+        elif a.startswith('--ui-port='):
+            try:
+                ui_port_arg = max(1024, min(65535, int(a.split('=', 1)[1])))
             except Exception:
                 pass
     if '--stop' in sys.argv:
@@ -7599,7 +8571,10 @@ def main():
         except Exception:
             print(f'running on http://{HOST}:{pt}')
         raise SystemExit(0)
-    import_musicdl()
+    # go 模式默认完全不导入旧 musicdl（省内存/启动时间，也不触发它的网络工作）。
+    # 只有显式 online_engine=legacy_musicdl 回滚时才加载。
+    if not GO_ENABLED:
+        import_musicdl()
     load_playlists()
     port = PORT
     if port_in_use(port) and alive_instance(port):
@@ -7615,10 +8590,12 @@ def main():
     server.request_queue_size = 128          # 本机播放器会同时开好几条音频流/封面连接, 别让 backlog 卡住新请求
     log(f'serving on http://{HOST}:{port}  (app dir: {APP_DIR})')
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    SERVER_PORT[0] = port
+    ui_port = ui_port_arg or port
+    UI_PORT[0] = ui_port
+    SERVER_PORT[0] = ui_port
     LAST_HIT[0] = time.time()
     if '--no-tray' not in sys.argv:
-        tray_start(port)
+        tray_start(port, public_port=ui_port)
     if os.name == 'nt' and '--no-tray' not in sys.argv:
         window_guard.start(APP_NAME, native_close_should_hide, native_close_to_tray)
         gs = window_guard.status()
@@ -7627,14 +8604,15 @@ def main():
     threading.Thread(target=we_warm_cache, daemon=True).start()
     if CONFIG.get('frameless', True):
         threading.Thread(target=frameless_watch, daemon=True).start()
-    DESKTOP_LYRICS.auto_start(port)
+    DESKTOP_LYRICS.auto_start(ui_port)
     if '--no-window' not in sys.argv:
-        open_window(port)
+        open_window(ui_port)
     try:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
         DESKTOP_LYRICS.shutdown()
+        shutdown_online_backend()
     return 0
 
 

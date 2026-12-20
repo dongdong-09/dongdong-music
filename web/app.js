@@ -2206,7 +2206,7 @@ function syncList(box, items, opts) {
 }
 /* 一行网络歌曲的内容指纹: 后端把 pending 升级成可试听时, 指纹变化 -> 重填 */
 const resolvingOf = it => !!(it.resolving || S.resolving.has(it.sid));
-const trackSig = it => [it.pending, it.defer, resolvingOf(it), it.stream, it.unavailable,
+const trackSig = it => [it.pending, it.defer, resolvingOf(it), it.stream, it.unavailable, it.shortVersion,
   it.ext, it.size, it.lossless, it.duration, it.coverUrl, it.sourceLabel, it.orig].join('|');
 const trackOpts = () => ({
   key: it => it.sid, sig: trackSig,
@@ -2237,6 +2237,7 @@ function fillTrackRow(el, it) {
     <div class="col-main">
       <div class="name">${esc(it.name || '未知歌曲')}
         ${stateTag}
+        ${it.shortVersion ? '<i class="tag warn" title="平台只交付了百余秒的短版，不代表完整原曲">短版</i>' : ''}
         ${it.orig === true ? '<i class="tag ori">原唱</i>' : ''}
         ${it.stream ? '<i class="tag play">可试听</i>' : ''}
       </div>
@@ -4185,12 +4186,18 @@ async function loadAbout() {
         <div class="muted">${esc(d.note || '')}</div>
       </div>`).join('');
     const rt = a.runtime || {};
+    const onlineGo = rt.onlineEngine === 'go-music-lib' || rt.engine === 'go-music-lib';
+    const onlineLegacy = rt.onlineEngine === 'musicdl-legacy' || rt.engine === 'musicdl-legacy';
     const rows = [
       ['应用', `${a.app} ${a.version}`],
       ['制作者', a.author],
       ['构建日期', a.build],
       ['Python', rt.python || '—'],
-      ['musicdl', rt.musicdl || '—'],
+      ...(onlineGo
+        ? [['在线引擎', `go-music-lib ${rt.goVersion || ''}（本机 sidecar）`], ['旧 musicdl', '默认不加载，仅作兼容回滚保留']]
+        : onlineLegacy
+          ? [['在线引擎', 'musicdl（显式回滚模式）'], ['musicdl', rt.musicdl || '—']]
+          : [['在线引擎', '兼容进程启动中或不可用']]),
       ['已注册音源', (rt.sources || 0) + ' 个'],
       ['服务地址', rt.host || '—'],
       ['程序目录', rt.app_dir || '—'],
@@ -4225,7 +4232,13 @@ async function loadConfig() {
 async function loadWindowInfo() {
   try {
     const h = await api('/api/health');
-    $('#healthText').textContent = `musicdl ${h.musicdl} · 已注册音源 ${h.sources} 个 · 进程 ${h.pid} · 下载目录 ${h.save_dir}`;
+    const online = h.onlineEngine || h.engine;
+    const engineText = online === 'go-music-lib'
+      ? `go-music-lib ${h.goVersion || ''}${h.backend && h.backend.running ? '（已就绪）' : '（按需启动）'}`
+      : online === 'musicdl-legacy'
+        ? `musicdl ${h.musicdl || ''}（回滚模式）`
+        : h.engine === 'rust' ? `Rust ${h.rust || ''} · 在线引擎启动中` : `musicdl ${h.musicdl || ''}（兼容模式）`;
+    $('#healthText').textContent = `${engineText} · 已注册音源 ${h.sources} 个 · 进程 ${h.pid} · 下载目录 ${h.save_dir}`;
     $('#sideHint').textContent = h.save_dir || '';
     document.body.classList.toggle('frameless', !!h.frameless);
     if ($('#winCard')) $('#winCard').classList.toggle('hidden', !h.frameless);
@@ -5749,6 +5762,9 @@ let weCache = null, updCache = null;
 let lgMap = new Map();          // 元素 → 镜片, 一一对应。切页面时绝不拆(隐藏的镜片库自己会跳过)
 let lgSeq = 0, lgCreated = 0;
 let lgRes = 1.25, lgResOverride = 0;
+// [本地补丁] 网页壁纸的 iframe 渲染在独立文档里，GPU 镜片抓不到它的实时像素。
+// 这种背景不用镜片，交给浏览器原生 backdrop-filter 直接采样 iframe（见 lgSetWebWallpaper）。
+let lgWebCssOnly = false;
 /* 折射快照的分辨率是这套效果里最贵的一项: 动态壁纸每帧要把整屏重传一次纹理, 得降档;
    静态图和纯色背景可以用高分辨率。lgResOverride 给探针比较用。 */
 function lgWantRes() {
@@ -5909,7 +5925,7 @@ window.addEventListener('resize', () => lgNavPill(true));
 
 /* 同步镜片: 只加新的、只拆真没了的, 别的原地不动 —— 所以切页面是瞬时的, 看不到重载 */
 function lgSync() {
-  if (!startupLayersReady || typeof window.liquidGL !== 'function') return false;
+  if (!startupLayersReady || lgWebCssOnly || typeof window.liquidGL !== 'function') return false;
   if (!lgMap.size) lgRes = lgWantRes();
   for (const [el, lens] of lgMap) {
     if (el.isConnected) continue;
@@ -5960,6 +5976,7 @@ function lgAdd(elements, edge) {
 }
 /* 背景换档(动态↔静态)会改快照分辨率, 那是建渲染器时定死的, 只有这种时候才真的重建 */
 function lgEnsureRes() {
+  if (lgWebCssOnly) return false;
   const want = lgWantRes();
   if (want === lgRes) return false;
   const old = lgMap.size;
@@ -5971,6 +5988,7 @@ function lgEnsureRes() {
 let lgCapTimer = 0;
 function lgRecaptureSoon(delay = 120) {
   clearTimeout(lgCapTimer);
+  if (lgWebCssOnly) return;
   lgCapTimer = setTimeout(() => {
     try { if (!lgEnsureRes()) window.liquidGL?.recapture?.(); } catch (e) { }
   }, delay);
@@ -5981,7 +5999,7 @@ function lgRecaptureSoon(delay = 120) {
    后果: 回到前台时玻璃整块不显示, 卡片还停在 opacity 0(整张卡看不见)。
    窗口重新可见或获得焦点时先重放，700ms 后恢复绘制状态。 */
 function lgHealReveal() {
-  if (document.documentElement.classList.contains('dd-boot')) return;
+  if (lgWebCssOnly || document.documentElement.classList.contains('dd-boot')) return;
   try {
     const L = window.liquidGL;
     if (!L || !L.healReveal) return;
@@ -5995,6 +6013,31 @@ function lgStop() {                      // 只在彻底关掉时用
   for (const lens of lgMap.values()) { try { lens.destroy(); } catch (e) { } }
   lgMap.clear();
   document.body.classList.remove('liquid-on');
+}
+
+/* 网页壁纸走 CSS 光学层。
+   liquidGL 的每块镜片是画在全屏 WebGPU/WebGL 画布上的：它只采样自己抓的整页快照，
+   而快照里没有 iframe 的像素。画布压在网页壁纸上方时，卡片里的位置就被一块近乎
+   纯黑的快照占住了；浏览器自己的 backdrop-filter 又只能看到画布，看不到画布后面的
+   网页，于是卡片既没有折射也没有实时模糊，只剩底色。
+
+   这里在网页壁纸期间彻底卸掉镜片（不占 GPU、也不留画布），恢复 .glass / .topic /
+   .plcard 原生的 backdrop-filter。浏览器能直接对 iframe 的实时画面做高斯模糊，
+   星星、动画、鼠标交互都会跟着变；切回图片、视频或纯色背景时再等素材就绪重建镜片。 */
+function lgSetWebWallpaper(on) {
+  on = !!on;
+  if (lgWebCssOnly === on) return;
+  lgWebCssOnly = on;
+  document.body.classList.toggle('web-wallpaper', on);
+  if (on) {
+    clearTimeout(lgCapTimer);
+    try { lgStop(); } catch (err) { console.warn('网页壁纸切换 CSS 磨砂失败', err); }
+    return;
+  }
+  // 此时调用方已确认非网页背景就绪。网页阶段没有抓图，直接按新背景重建。
+  lgRes = lgWantRes();
+  lgSync();
+  if (startupLayersReady) lgReveal();
 }
 
 /* ==========================================================================
@@ -6375,7 +6418,7 @@ function lgWrapLens(lens) {
 
 /* ⑤ 首帧: 建/复用镜片 → 同一任务里同步几何 → 立刻画一帧。不排队、不 setTimeout。 */
 function lgReveal(root) {
-  if (!startupLayersReady || typeof window.liquidGL !== 'function') return false;
+  if (!startupLayersReady || lgWebCssOnly || typeof window.liquidGL !== 'function') return false;
   lgSync();
   // 几何逐镜片同步, 但**整幅只画一次** —— 一个镜片一次全屏绘制的话,
   // 18 张卡片会在同一个任务里画 18 帧, 直接把这一帧拖到几百毫秒, rAF 跟着掉。
@@ -7034,11 +7077,17 @@ function applyBackground(retryVideo = false) {
     }
   }
   document.body.classList.toggle('has-bg', !!key);
+  // 网页壁纸：立刻停掉 GPU 镜片，让原生背景模糊直接采样正在运行的 iframe。
+  // 退出网页壁纸时不在这里恢复：等下面新背景解码/出帧后再重建，免得镜片先露出旧快照。
+  if (webDir) lgSetWebWallpaper(true);
   const signature = JSON.stringify([key, src, video, webDir, stillSrc]);
   bgPic.classList.toggle('drift', !!key && !live && !video && !webDir);
   wallText.apply(signature !== backgroundSignature || !!retryVideo, fit, blur);
   if (signature === backgroundSignature && !retryVideo) {
     resumeWallpaper();
+    if (!webDir && lgWebCssOnly) {
+      backgroundReady.then(() => { if (backgroundSignature === signature) lgSetWebWallpaper(false); });
+    }
     return;
   }
   backgroundSignature = signature;
@@ -7132,7 +7181,10 @@ function applyBackground(retryVideo = false) {
     });
   }
   backgroundReady.then(() => {
-    if (startupLayersReady && backgroundSignature === signature) lgRecaptureSoon(0);
+    if (backgroundSignature !== signature) return;
+    if (webDir) { lgSetWebWallpaper(true); return; }
+    if (lgWebCssOnly) lgSetWebWallpaper(false);
+    if (startupLayersReady) lgRecaptureSoon(0);
   });
   const tag = $('#weState');
   if (tag && key && l.bg_kind === 'wallpaper' && !live) {

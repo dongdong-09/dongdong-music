@@ -1,11 +1,15 @@
-# MusicDL 停止后台服务 (被 停止 MusicDL.bat 调用)
-$stopped = $false
+# Stop the running DongDong Music Rust instance through its local shutdown API.
+# ASCII-only for Windows PowerShell 5.1.
+$found = $false
 foreach ($p in 8765..8784) {
     try {
-        Invoke-RestMethod -Method Post -Uri ('http://127.0.0.1:' + $p + '/api/shutdown') -TimeoutSec 2 | Out-Null
-        Write-Host ('已停止 MusicDL 后台服务 (127.0.0.1:' + $p + ')')
-        $stopped = $true
-        break
+        $h = Invoke-RestMethod -Uri ("http://127.0.0.1:$p/api/health") -TimeoutSec 2
+        if ($h.ok -and $h.engine -eq 'rust') {
+            Invoke-RestMethod -Method Post -Uri ("http://127.0.0.1:$p/api/shutdown") -TimeoutSec 3 | Out-Null
+            Write-Host ("Stopped DongDong Music Rust backend on 127.0.0.1:$p")
+            $found = $true
+            break
+        }
     } catch { }
 }
-if (-not $stopped) { Write-Host '没有发现正在运行的 MusicDL 服务。' }
+if (-not $found) { Write-Host 'DongDong Music is not running.' }

@@ -1,0 +1,19 @@
+go-music-dl sidecar binary provenance
+====================================
+Version: v1.1.11
+Repository: https://github.com/guohuiyuan/go-music-dl
+Release URL: https://github.com/guohuiyuan/go-music-dl/releases/tag/v1.1.11
+Release published: 2026-12-19T10:28:54Z (per GitHub API)
+Asset: go-music-dl_windows_amd64.zip (Windows amd64 CLI bundle)
+Download URL: https://github.com/guohuiyuan/go-music-dl/releases/download/v1.1.11/go-music-dl_windows_amd64.zip
+ZIP size: 14054362 bytes
+ZIP SHA256: 5FE2540A6B8FA6C550C00794BE2265AC9B247048C0A968C4ACAE7EF15A761D16
+Checksums URL: https://github.com/guohuiyuan/go-music-dl/releases/download/v1.1.11/go-music-dl_checksums.txt
+Checksums verification: matched the official checksums.txt entry (5fe2540a6b8fa6c550c00794be2265ac9b247048c0a968c4acae7ef15a761d16)
+Extracted CLI: music-dl.exe
+CLI size: 36020224 bytes
+CLI SHA256: 3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE
+Bundled LICENSE SHA256: 20B067F86DE375AAE6DB0F283AB2E65DE24D537733B89BD58432C101259D84CF
+Bundled README.md SHA256: 3C2B9B915782867F1B7A3452B2BA8CCC018A5D9B3B53A98747DC63DCD088BACA
+License: GNU Affero General Public License v3.0 (see LICENSE)
+Downloaded: 2026-12-21 (Asia/Shanghai)

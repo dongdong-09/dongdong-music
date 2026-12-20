@@ -1,0 +1,5 @@
+# 项目路径含中文。Windows GNU 版默认调外部 mingw ld 时会在 Unicode 路径上丢响应文件，
+# 使用 rustup 自带的 rust-lld 可直接链接且无需 Visual Studio Build Tools。
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+

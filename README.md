@@ -1,9 +1,23 @@
 # 冬冬音乐
 
-> Windows 上把自己攒的音乐客户端 —— 一个靠 Edge 当外壳的本地网页播放器，背后是 57 个音源的音乐搜索库。
+> Windows 上把自己攒的音乐客户端 —— 一个靠 Edge 当外壳的本地网页播放器，在线搜索与解析已改为接入 go-music-dl。
 > 搜索、试听、下载、看歌词、收藏歌单；关闭窗口后音乐继续在后台播放，点托盘就把原来的播放器叫回来。
 
-**Windows x64** · **Python 3.10+** · **版本 1.4.1** · **仅限非商业使用** · 需要 Microsoft Edge
+**Windows x64** · **当前默认：Rust 入口 + Python 兼容进程 + go-music-lib 在线引擎** · **版本 1.4.2（2026-12-21）** · **仅限非商业使用** · 需要 Microsoft Edge 与项目已安装的 Python 依赖
+
+> **2026-12-21 · v1.4.2 在线引擎改造。** 桌面快捷方式和「启动 冬冬音乐.bat」仍启动 Rust 主程序：Rust 继续负责 `8765` 公开端口、窗口、托盘、静态页面以及配置/歌单/本地媒体，并把在线请求转给隐藏的 Python 兼容进程。Python 现在默认把**搜索、单曲解析、取流、歌词和下载**交给随项目分发的官方 `go-music-dl v1.1.11` Windows 二进制（本机回环 sidecar，随用随启），下载任务、账号、本地库、桌面歌词仍由 Python 承载。**不是全后端纯 Rust，也不是把 go-music-dl 的桌面界面嵌进来**；旧 `musicdl` 仅在 `online_engine: "legacy_musicdl"` 时作为回滚引擎加载。原生边界见 [Rust 后端说明](rust-backend/README.md)。
+
+## v1.4.2 在线搜索与解析（go 引擎）
+
+- **先元数据、后按需解析**：搜索只取 go sidecar 的歌曲元数据（歌名、歌手、专辑、时长、封面、平台与不透明 id/extra），不再为每一行预先解析直链。列表先显示；点播、下载、收藏/歌单重开或手动选源时才进入受控解析队列；滚动预取只有低优先级，显式点播可插队。
+- **不伪造可用性**：`inspect` 必须 `valid=true`、真实 http(s) 地址且非 `preview_only` 才交付；酷狗无效条目、试听片段或缺失 id 都标成不可用/待重试，不冒充完整音频。只信任侧车返回的格式、大小、码率与实际歌手名，不编原唱/热度。
+- **百余秒短版透明处理**：QQ/网易候选若只标 130–150 秒，可视区预取只标“点播再确认”，不会直接当完整版；用户显式点播/下载时最多查一个替补平台（咪咕→酷我），要求同歌名、同主歌手且显著更长，替补成功会更新为实际来源。没有合适替补时才交付原短版并显示「短版」徽标；不跨歌手、不拿现场或翻唱硬顶。
+- **受控并发与并发去重**：默认 2 个解析 worker，可在 1–3 间配置；同一 `sid` 的重复请求只解析一次；预取队列上限 32，满了丢弃低优先级，不阻塞搜索与点播。
+- **真实取流与完整下载**：播放器仍走本机 `/api/stream`（支持 Range）；下载流式写 `.part`，核对 Content-Length、确认非空且非 HTML/JSON 错误页，成功才原子改名；重名追加编号，不覆盖已有文件。保留旧下载任务进度、速度、失败状态与重试入口。
+- **歌词与手动选源**：歌词走 go `/lyric`，过滤“纯音乐/无歌词”占位，缓存到原会话；手动指定平台只查该平台，不静默跨源。当前若是百余秒短版，允许手动切到同歌同歌手的明显更长版本。
+- **登录态复用**：只把本应用 `runtime/accounts.json` 已有平台 Cookie 转成 sidecar 的 `cookie_entries` 并热重启以生效；不读浏览器、不嵌管理员页、不在日志/API 返回 Cookie。未登录平台保持匿名。
+
+**实测边界（2026-12-21，本机隔离数据）**：咪咕、酷我原曲可匿名解析并真实取流/完整下载；QQ《晴天》周杰伦候选是 116 秒短版，显式解析会替补到咪咕 269 秒完整版；网易候选存在同名翻唱且歌手显示为翻唱者，不会伪装成周杰伦；酷狗周杰伦候选 `inspect` 返回 `invalid/not_found`。带本机已有账号 Cookie 的模块试跑未证明修复 QQ/网易/酷狗的会员或完整版交付，因此不承诺三主源完整原曲；仍可走咪咕/酷我同歌同歌手替补。官方 v1.1.11 旧 QQ/酷我歌单详情入口实测失败，推荐页只保留网易四个已验证榜单，避免展示必败入口。更细说明见 [CHANGELOG.md](CHANGELOG.md) 与 [go 组件说明](build/go/README.md)。
 
 ---
 
@@ -29,19 +43,20 @@
 
 ## 这是什么
 
-一个**单机跑的私人播放器**：Python 起一个本地 HTTP 服务，界面是纯手写的 HTML/CSS/JS，
+一个**单机跑的私人播放器**：Rust 起本地 HTTP 主服务，兼容工作进程提供尚未迁完的旧能力；界面是纯手写的 HTML/CSS/JS，
 再用 `msedge.exe --app` 把它包成一个没有地址栏的桌面窗口。没有 Electron，没有前端构建工具，
-双击一个 `.bat`（或 `.exe`）就能用。
+双击桌面快捷方式或 `.bat` 就能用。
 
 它解决的具体问题是：想在电脑上安安静静听歌，又不想装音乐平台的客户端，
-又希望能在多个音源之间搜到能直接下载的文件。搜索能力来自 [musicdl](https://pypi.org/project/musicdl/)
-（57 个音源），播放器本体是我自己写的。
+  又希望能在多个音源之间搜到能直接下载的文件。v1.4.2 在线搜索/解析来自 [go-music-dl](https://github.com/guohuiyuan/go-music-dl)
+  v1.1.11（经 `go-music-lib` 的 13 个音源适配与官方 sidecar），播放器本体是我自己写的；旧 [musicdl](https://pypi.org/project/musicdl/) 只作显式回滚。
 
 ## 功能特性
 
 **找歌**
 
 - 网易云 / QQ 音乐 / 酷狗 / 酷我 / 咪咕 / 千千 六个常用音源并排显示，一次搜索多路并发；**v1.4.0 起** QQ / 网易 / 酷狗先出歌曲列表，再在点播或下载时按需解析直链，搜到但暂时拿不到地址的歌也会保留并注明状态
+- **v1.4.2** 搜索元数据改走 go-music-lib sidecar，另外提供汽水、B 站音频、5sing、Jamendo、JOOX、Apple Music、Spotify 等扩展源选项；主列表先到元数据，点播/下载才 inspect（见上节）
 - **手动选播放源**（v1.4.0）：当前歌曲可在底栏或全屏歌词切换到另一个平台。切换时原音源继续放，新源就绪后才从原位置续播，失败保留原音源；只匹配同名同歌手的可用版本，不改写原搜索、歌单或喜欢里的条目
 - 按音质筛（无损 / 可试听）、按音源筛、每源结果数可调；列表里直接给出时长和文件大小
 - 推荐页有主题频道（华语热歌 / 古风国风 / 粤语经典 / 动漫游戏 / 欧美精选…）和官方榜单，点一下整张歌单铺到列表里
@@ -80,27 +95,18 @@
 
 ## 快速开始
 
-### 方式一：exe 版（对方连 Python 都不用装）
+### 直接使用（当前默认 Rust 入口）
 
-从 [Releases](https://github.com/dongdong-09/dongdong-music/releases/download/v1.4.1/dongdong-music-1.4.1-x64-exe.zip) 下 `dongdong-music-1.4.1-x64-exe.zip`，解压，
-双击 `冬冬音乐.exe`。整个文件夹是自带的运行库，删掉文件夹就是卸载。
+当前本机已切换，不需要下载或解压：
 
-### 方式二：源码版
+1. 双击桌面 `冬冬音乐`，或项目根目录的 `启动 冬冬音乐.bat`。Rust 无黑框后台启动，等约 2 秒会弹出原来的 Edge 播放器窗口，同时挂上任务栏托盘。
+2. 再次双击快捷方式 / 启动脚本只会唤回已有窗口，不会多开一套进程。
+3. 彻底退出：托盘右键「退出冬冬音乐」，或双击 `停止 冬冬音乐.bat`。Rust 与它自己的兼容工作进程、播放器窗口会一起退出。
+4. 用普通浏览器手动打开时，地址是 **<http://127.0.0.1:8765/>**；`/api/health` 的 `engine` 应为 `rust`。
 
-```bat
-:: 1. 装依赖（或者直接双击「首次运行.bat」，它会自己装）
-pip install -r requirements.txt
+运行需要一个已经装好项目依赖（musicdl、Pillow、pystray 等）的 Python 给内部兼容进程使用；本机沿用已有安装，不需要重装。Rust 站在公开入口，在线搜索/解析仍会经过兼容进程和第三方网络。纯 Rust 本地核心可用 `dd-music-rs.exe --no-worker --no-shell`，但它不含在线音乐能力。
 
-:: 2. 启动
-双击「启动 冬冬音乐.bat」        :: 会开一个播放器窗口 + 一个后台服务
-```
-
-启动之后浏览器窗口就是播放器；默认点窗口右上角的关闭按钮（或按 `Alt+F4` / `Ctrl+W`）只会隐藏窗口，音乐继续在后台播放。
-想彻底退出（关闭后台服务和播放器窗口）：托盘图标右键 → 退出冬冬音乐，或者双击「停止 冬冬音乐.bat」，
-或者命令行 `python app.py --stop`。
-
-需要 Windows + 已装 Python（3.10 以上；开发机用的是 3.15.2）+ 已装 Microsoft Edge。
-Edge 是必需的 —— 窗口外壳就是它。
+Edge 仍是窗口外壳，必需的。旧的独立 Python 版、CLI/自检/首次安装批处理和打包版都不再保留；需要重新构建 Rust 时看 [Rust 后端说明](rust-backend/README.md)。
 
 ## 后台挂起（任务栏托盘）
 
@@ -179,15 +185,18 @@ Edge 是必需的 —— 窗口外壳就是它。
 
 ## 配置 `config.json`
 
-放在程序目录，程序里改也行（设置页），手改也行。改完不用重启，点一下界面的刷新即可。
+放在程序目录，程序里改也行（设置页），手改也行。普通界面/下载设置可热更新；**切换 `online_engine` 或修改 `go_resolve_concurrency` 后要彻底退出并重启**，在线引擎才会按新配置启动。
 
 | 键 | 说明 | 默认 |
 | --- | --- | --- |
 | `save_dir` | 下载目录。写相对路径（如 `下载`）就跟着程序目录走；写死的绝对路径在本机不存在时会自动回退 | `下载` |
-| `music_sources` | 参与搜索的音源类名列表 | 六个常用源 |
+| `music_sources` | 参与搜索的音源类名列表（go 模式仍沿用旧类名映射到新音源） | 六个常用源 |
 | `search_size_per_source` | 每个音源取多少条 | `5` |
 | `search_keep_unplayable` | 保留搜到但暂未拿到直链的歌曲并标注状态；`false` 回到只显示已解析条目（v1.4.0） | `true` |
 | `search_fast_meta` | QQ / 网易 / 酷狗主搜索优先取平台元数据，直链稍后按需解析（v1.4.0） | `true` |
+| `online_engine` | 在线引擎；默认 `go`（go-music-lib sidecar）；只有显式写 `legacy_musicdl` 才回滚旧引擎（v1.4.2，需重启） | `go` |
+| `go_resolve_concurrency` | go 显式/预取解析 worker 上限，自动夹在 1–3；不是下载并发（v1.4.2，需重启） | `2` |
+| `go_auto_fallback` | 显式点播/下载遇到无效、试听或百余秒短版时，是否至多查一个同歌同歌手替补平台；`false` 只认原平台且拒绝试听（v1.4.2，需重启） | `true` |
 | `download_concurrency` | 同时下载几个 | `3` |
 | `source_subfolder` | 下载时按音源分子文件夹 | `false` |
 | `suspend_to_tray` | 关窗后留在托盘，隐藏窗口并继续后台播放（v1.2.0；v1.4.1 起播放不停） | `true` |
@@ -200,22 +209,26 @@ Edge 是必需的 —— 窗口外壳就是它。
 
 ## 命令行
 
-源码版 `python app.py …`，exe 版 `冬冬音乐.exe …`：
+当前主程序是 `build\rust\dd-music-rs.exe`（桌面快捷方式和启动脚本会自动带好参数）：
 
 | 开关 | 作用 |
 | --- | --- |
-| `--stop` | 停掉正在跑的实例（托盘图标一起消失） |
-| `--status` | 查实例状态：端口 / 有没有托盘 / 是不是驻留 / 窗口开没开 / 正在放什么 |
-| `--no-window` | 只起后台服务，不开窗口 |
-| `--no-tray` | 不挂托盘 |
-| `--idle-seconds=N` | 空闲多少秒后退出（默认 1800） |
-| `--port=8766` | 指定端口（默认 8765，被占用时自动往后找） |
+| `--port=N` | 公开端口，默认 `8765`；被占用时自动向后找。日常不用传 |
+| `--no-worker` | 独立纯 Rust 核心，不启动内部兼容进程，仅本地能力 |
+| `--no-shell` | 无界面自动化模式，不打开窗口、不挂托盘 |
+| `--help` | 查看全部参数 |
+
+停止用托盘右键「退出冬冬音乐」、`停止 冬冬音乐.bat`，或对本机公开端口 `POST /api/shutdown`。`app.py --stop/--status` 是旧 Python 宿主工具，不再是主程序入口；`app.py` 只由 Rust 以内部工作进程方式启动。
 
 ## 目录结构
 
 ```
 冬冬音乐/
-├─ app.py                 后台服务 + 全部接口 + 窗口启动器（单文件，约 7600 行）
+├─ build/rust/dd-music-rs.exe  Rust 主程序（无黑框，默认公开入口）
+├─ build/go/music-dl.exe   官方 go-music-dl v1.1.11（AGPL-3.0，本机回环在线 sidecar）
+├─ rust-backend/          Rust 主后端源码、构建脚本、说明
+├─ app.py                 内部兼容工作进程：go 适配、解析调度、下载、账号、桌面歌词等
+├─ online_go.py           纯标准库 sidecar 管理、HTML 元数据解析、inspect/流/歌词/账号 Cookie 适配
 ├─ desktop_lyrics.py      桌面歌词管理器 + 原生置顶歌词窗 worker
 ├─ window_guard.py         Windows 原生关闭按钮 / Alt+F4 / Ctrl+W → 后台隐藏保护
 ├─ web/                   前端：index.html / style.css / app.js（无构建步骤）
@@ -224,9 +237,9 @@ Edge 是必需的 —— 窗口外壳就是它。
 ├─ config.json            配置
 ├─ icon.ico               图标
 ├─ requirements.txt       依赖
-├─ 启动/停止/自检/首次运行.bat   给不写命令行的人用的入口
-├─ legacy/                最早那版 Tk 界面（留个念想，不在 exe 里）
-└─ tools/                 打包与验收脚本
+├─ 启动 冬冬音乐.bat       启动 Rust 主程序并弹出播放器窗口
+├─ 停止 冬冬音乐.bat       停止 Rust、其内部工作进程和窗口
+└─ tools/                 测试与维护脚本
 ```
 
 运行时会自己建：`下载/`（歌）、`cache/search/`（搜索缓存）、`runtime/`（日志、歌单、队列、浏览器配置）。
@@ -237,23 +250,21 @@ Edge 是必需的 —— 窗口外壳就是它。
   窗口观感一样，包体只带 Python 运行时与音频依赖，内存占用也低。
 - **为什么界面不用框架**：前端只有原生 HTML / CSS / JS，直接操作 DOM 足够，
   省掉 node_modules 和构建步骤，改一行 CSS 刷新就见效。
-- **为什么用 Python 起 HTTP 服务而不是直接读本地文件**：音源那边的直链基本都带 Referer / Cookie 限制，
-  浏览器直接播会被拦。服务端做同源代理、按 Range 转发 206，才能拖进度条、才能边下边听。
-- **为什么 exe 是「文件夹 + exe」**：依赖里有 `av`、`curl_cffi`、`cryptography` 这些二进制，
-  单文件模式每次启动都要把整包解压到 `%TEMP%`，冷启动更慢，也更容易被杀软误报。
+- **为什么还要本地 HTTP 主服务而不是直接读文件**：音源直链往往带 Referer / Cookie 限制，同源代理才能边下边听、按 Range 拖动。静态前端、配置、歌单和本地媒体由 Rust 直接处理；未迁移的在线能力仍由隐藏的兼容进程代劳。
+- **当前怎样切换**：公开 `8765` 只由 Rust 监听；它在回环的内部端口拉起兼容进程，播放器窗口和托盘指向 Rust 的公开入口。关闭 Rust 时系统 Job Object 会回收自己的工作进程（即使 Rust 被强杀）；托盘退出兼容进程时，Rust 也会随之退出。
 
-## 打包
+## 构建与打包
 
-```bat
-python tools\make_release.py        :: 源码分享版（46 个文件，约 1.1 MB）
-python tools\make_exe.py            :: exe 版（解压后约 185 MB，压缩包约 84 MB）
+当前默认版不是 PyInstaller Python EXE，而是 Rust 可执行文件：
+
+```powershell
+$env:Path="$env:USERPROFILE\.cargo\bin;$env:Path"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\rust-backend\build.ps1
 ```
 
-`make_exe.py` 走 PyInstaller 的 onedir 模式，已排除 `matplotlib`，保留拆贴图用的 `numpy` 和桌面歌词用的 `tkinter`，
-并显式收集 `musicdl` / `curl_cffi` / `pystray`，同时带上 `desktop_lyrics.py` 与 `vendor\haze\haze.dll`。
-exe 版和源码版用的是同一份 `app.py`；桌面歌词在 exe 里由同一个入口以专用参数拉起独立 worker，不依赖本机 Python。
-两个 ZIP 都使用标准的正斜杠路径。源码包额外带上 `desktop_lyrics.py`、`vendor\haze\`（含 MIT 许可证）和桌面歌词验收脚本；
-打包时会移除本机 `appearance`（主题色、壁纸路径等）并清空 cookie / token，接收方从内置默认外观开始。
+输出 `build\rust\dd-music-rs.exe`。go 组件是随项目保存的官方发布二进制：`build\go\music-dl.exe`（v1.1.11，SHA-256 `3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE`，官方 zip `5FE2540A6B8FA6C550C00794BE2265AC9B247048C0A968C4ACAE7EF15A761D16`）；同目录的 `LICENSE`（AGPL-3.0）及来源说明必须随二进制保留。只有回滚 `legacy_musicdl` 才需要本机原有旧 Python 依赖。`tools\make_exe.py`、`make_release.py` 是历史维护脚本，不是默认入口。
+
+**源码仓库说明**：Git 跟踪 Rust / Python / 前端源码、测试、构建脚本以及 `build\go` 下的 AGPL 许可和来源文本；`/build/` 下的可执行文件与 `rust-backend\target` 是本地构建产物，按 `.gitignore` 不提交到仓库。克隆源码后需运行上面的脚本构建 Rust，并把官方 go-music-dl v1.1.11 发布包中的 `music-dl.exe`、`LICENSE`、`README.md`、版本记录放入 `build\go`；本机发布目录已经具备这些文件，不需要重新下载。
 
 ## 验收脚本
 
@@ -261,29 +272,25 @@ exe 版和源码版用的是同一份 `app.py`；桌面歌词在 exe 里由同�
 
 | 脚本 | 查什么 |
 | --- | --- |
-| `python tools\test_exe.py` | 28 项：exe 在干净环境下启动、搜索、缓存接口、托盘挂起、关窗驻留、叫回窗口、`--stop` |
-| `python tools\test_exe_lyrics.py` | 13 项：exe 内桌面歌词 worker、Tk 原生窗、歌词同步渲染、毛玻璃样式、包内 Haze 实际加载、关闭清理 |
-| `python tools\test_background_audio.py` | 17 项：真实 Edge 播放本地 WAV，真实鼠标点原生 X、真实 `Alt+F4` / `Ctrl+W` 后隐藏窗而音频进度继续、叫回原页面不重复开窗、软件内隐藏路径、彻底退出清理隐藏窗口（开发验收需要 Playwright） |
-| `python tools\test_tray.py` | 20 项：托盘状态、关窗/叫回、驻留开关、`--idle-seconds` 行为、`--no-tray` 退化成老行为 |
-| `node tools\test_settings_ui.mjs` | 27 项：真实点击设置页（缓存卡片 + 挂起卡片），读回 DOM 校验，出截图 |
-| 双击「自检.bat」 | 8 项：环境、音源、搜索、下载目录、接口连通 |
+| `python -X utf8 tools\test_rust_backend.py` | 当前主后端：纯 Rust 本地核心、歌单双向兼容、真实 Edge、兼容进程清理、强杀后的 Job 回收 |
+| `python -X utf8 tools\test_go_engine.py` | go 引擎隔离验收：元搜索零 inspect、并发去重/上限、preview 拒绝、短版 defer+替补、Range、完整下载与 mutagen、歌词、手动换源、sidecar 退出 |
+| `python -X utf8 tools\test_go_rust_entry.py` | 从默认 Rust 入口走三层真实链路：health/about、搜索→解析→Range→下载、正常退出与强杀后嵌套 sidecar 回收 |
+| `python -X utf8 tools\bench_rust_backend.py` | 同机隔离性能对比并刷新 `build\rust-backend-bench.json` |
+| 其余 `tools\test_*.py` / `.mjs` | 历史前端、歌词和旧 Python 宿主的开发验收脚本，未作为当前发行入口 |
 
 ## 常见问题
 
-**杀软报毒 / SmartScreen 拦截？**
-PyInstaller 打的包没签名，第一次运行可能被拦，选「仍要运行」即可；不放心就用源码版。
-
-**双击 exe 没反应？**
-程序是 `--windowed` 的，没有控制台。看 `runtime\app.log` 最后几行。
+**双击快捷方式没反应或没有窗口？**
+先看 `http://127.0.0.1:8765/api/health` 的 `engine` 是否为 `rust`、`worker` 是否 `ready`；看 `runtime\app.log` 与 `runtime\rust-backend-python.log` 尾部。必要时再运行一次启动脚本，它只唤醒已有实例，不会重复开。
 
 **窗口关不掉 / 想彻底退出？**
-托盘右键 → 退出冬冬音乐；或 `冬冬音乐.exe --stop`；或设置页「彻底退出」。
+托盘右键 → 退出冬冬音乐；或双击 `停止 冬冬音乐.bat`；或设置页「彻底退出」。都会关闭 Rust、内部兼容工作进程和播放器窗口。
 
 **端口被占？**
-默认 8765，被占用会自动往后找。想同时开两份，用 `--port=8766`。
+默认 8765。旧 Python 主服务已经停用，端口只应由 Rust 监听。启动脚本已固定指向 8765，不建议同时运行第二份，因为会共用同一套歌单和配置。
 
-**搜索没结果？**
-换个音源试试，个别音源偶尔抽风。部分音源在 `config.json` 里填 cookie 能搜到更多。
+**搜索没结果 / 点播说没有完整音频？**
+先换同名同歌手的其他源；go 模式点播/下载只对指定候选做 inspect。QQ/网易的百余秒短版会点播时尝试同歌同歌手完整替补，替补不到会明确标「短版」；酷狗部分条目 inspect 失败会标无直链，不会偷偷播放试听。平台上游波动、会员限制与匿名可用性属于实际边界；`runtime\app.log` 可看脱敏后的解析来源与失败原因。
 
 **下载目录里没有歌？**
 看下载页的状态列；失败的会写明原因，多半是直链过期，重试一下。
@@ -293,7 +300,7 @@ Windows 默认把新图标塞进 `^` 折叠区（设置页的说明里也写了�
 
 ## 声明与许可
 
-本项目按 **PolyForm Noncommercial License 1.0.0** 授权：
+本项目自写代码按 **PolyForm Noncommercial License 1.0.0** 授权：
 
 - 完整条款（英文原文，有法律效力）→ [LICENSE](LICENSE)
 - 中文导读（一句话版 + 能做什么/不能做什么）→ [LICENSE-中文说明.md](LICENSE-中文说明.md)
@@ -307,9 +314,9 @@ Windows 默认把新图标塞进 `^` 折叠区（设置页的说明里也写了�
 [`vendor/haze/LICENSE`](vendor/haze/LICENSE)（Haze 来源与构建信息见 [`vendor/haze/README.md`](vendor/haze/README.md)）——
 MIT 与本项目的非商业许可是兼容的（MIT 部分照旧允许商用，改动只在自己的那一份文件里）。
 
-- **为什么只能是非商业**：搜索能力依赖 [musicdl](https://pypi.org/project/musicdl/)，
-  它本身就是 **PolyForm Noncommercial 1.0.0** 许可 —— 上游这么授权，这个项目只能跟着一致。
-  想商用得同时拿到 musicdl 作者和本项目作者的商业授权。
+v1.4.2 起默认在线组件分发 [go-music-dl / go-music-lib](https://github.com/guohuiyuan/go-music-dl) v1.1.11（上游以 **GNU AGPL-3.0** 授权）：许可证原文、版本记录与来源说明在 [`build/go`](build/go)；它通过网络与主程序交互的适配代码及对它的修改（如有）按 AGPL-3.0 要求可取得对应源码并保持同样许可。该组件不改变本项目自写代码的 PolyForm 非商业授权，也不是把上游桌面 UI 或旧 musicdl 冒充成新引擎。
+
+- **为什么自写部分只能是非商业**：本项目的自写代码采用 **PolyForm Noncommercial 1.0.0**；显式回滚时使用的旧 [musicdl](https://pypi.org/project/musicdl/) 同样是该许可。默认 go sidecar 则遵循其 AGPL-3.0，两者义务分别遵守；商业使用需自行取得相应授权并履行 AGPL 义务。
 - 音源都来自第三方公开接口，本程序只做本地检索、播放和下载，不存储、不分发任何音频文件。
   下载下来的内容请自己注意版权，别传播、别商用。
 - 代码是给自己用的，不保证在别人的机器上都顺；出问题看日志，或者自己改。
@@ -318,6 +325,7 @@ MIT 与本项目的非商业许可是兼容的（MIT 部分照旧允许商用，
 
 完整版（每个版本、每个分组）在 [CHANGELOG.md](CHANGELOG.md)，软件「关于」页里也能直接看。
 
+- **1.4.2（2026-12-21）** —— 默认入口切到 Rust 主程序并保留隐藏 Python 兼容进程；修复网页壁纸实时磨砂；在线搜索/解析改用本机 go-music-lib v1.1.11 sidecar：元数据优先、受控解析、并发去重、试听拒绝、百余秒短版透明替补、真实 Range 取流与完整下载、go 歌词与 Cookie 热同步；默认不再导入 musicdl，显式回滚保留。完整更新见 [CHANGELOG.md](CHANGELOG.md)。
 - **1.4.0** —— 独立置顶桌面歌词（四种材质、四套配色、实时模糊 / Haze、快捷设置）+ 界面「Aa 调字」+ 手动切换播放源；
   搜索改为元数据优先、先在界面列出再按需解析直链，各源结果分别保留；修了酷狗试听冒充整首、搜到却拿不到直链的歌被丢掉。
 - **1.4.1** —— 修复关闭播放器页面后音乐停止：原生标题栏 X、`Alt+F4`、`Ctrl+W` 改为隐藏原窗口，页面、队列、音频和桌面歌词同步继续运行；托盘叫回原窗口与原进度，彻底退出时清理隐藏窗口。
@@ -333,7 +341,8 @@ MIT 与本项目的非商业许可是兼容的（MIT 部分照旧允许商用，
 
 ## 致谢
 
-[musicdl](https://pypi.org/project/musicdl/)（音源搜索）·
+[go-music-dl / go-music-lib](https://github.com/guohuiyuan/go-music-dl)（默认在线搜索/解析/取流/歌词，AGPL-3.0）·
+[musicdl](https://pypi.org/project/musicdl/)（仅显式回滚的旧音源引擎）·
 [liquidGL](https://github.com/naughtyduk/liquidGL)（玻璃材质：折射 / 斜面 / 高斯模糊）·
 [Haze](https://github.com/spectrvm1337/Haze-blur)（桌面歌词实时模糊）·
 [Pillow](https://python-pillow.org/)（托盘图标）·

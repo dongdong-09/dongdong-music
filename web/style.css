@@ -141,9 +141,8 @@ body.beat .b3 { opacity: calc(.30 + var(--bass) * .5); }
 .lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
 /* ---------------- liquidGL 接管之后: 上面那四层要让位 ----------------
-   真折射由上游库(github.com/naughtyduk/liquidGL)渲染在元素背后; 模糊也交给镜片内部做
-   (先糊采样再折射), 两者叠加才像玻璃 —— 外面再套 CSS 模糊会把折射画布糊平,
-   边缘不再被掰弯。没镜片的地方(歌词面板/右键菜单/歌单行)才由 CSS backdrop-filter 出模糊。
+   真折射/斜面高光由上游库(github.com/naughtyduk/liquidGL)的画布渲染在元素背后;
+   高斯模糊仍由元素的 CSS backdrop-filter 出。没有镜片的控件和网页壁纸也走同一条 CSS 模糊。
    投影也留着 CSS 补 —— 库自带的投影对十几个镜片太贵, 初始化时 shadow: false。 */
 body.liquid-on .glass {
   /* 玻璃是四层(见上面 .glass 的配方): 库只顶了"光学"那一层的折射,
@@ -159,6 +158,9 @@ body.liquid-on .glass {
 /* 罩色(那团散开的柔光)同样要回来; --frost-glow 已钉成常量, 不随磨砂度变 */
 body.liquid-on .glass::before { opacity: var(--frost-glow); }
 body.liquid-on .glass > .frost { opacity: 0; }
+/* 网页壁纸的 iframe 不在 GPU 镜片的快照里；这类背景由 app.js 卸掉镜片，直接用原生
+   backdrop-filter 采样实时网页。这里再加一层防护：即使卸载中残留输出画布也绝不盖住 iframe。 */
+body.web-wallpaper canvas[data-liquid-ignore] { display: none !important; }
 
 /* 注意: 库会在镜片目标上内联写 backdrop-filter: none(liquidGL.js:7943),
    普通内联声明压不过样式表里的 !important —— 所以下面这几条都带 !important,
@@ -1167,7 +1169,7 @@ input.pick::-webkit-color-swatch { border: 0; border-radius: 5px; }
 
 /* ---- 背景：网页壁纸整页搬进来 / 静态预览图慢慢推 ---- */
 .bg-pic > iframe { position: relative; z-index: 1; width: 100%; height: 100%; border: 0; display: block; background: #05060a; }
-/* [本地补丁] 网页壁纸底下那张静帧: 只供液态玻璃取样, 被 iframe 完全盖住 */
+/* [本地补丁] 网页壁纸的预览静帧只当加载海报；加载完被 iframe 盖住，不供玻璃取样。 */
 .bg-pic > img.bg-still { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .bg-pic.fit-contain > img.bg-still { object-fit: contain; }
 .bg-pic.drift > img { animation: bgDrift 42s ease-in-out infinite alternate; will-change: transform; }
