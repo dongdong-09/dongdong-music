@@ -9,7 +9,7 @@ Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路�
 ## 已交付
 
 - 原生 Rust 后端源码：[rust-backend/src](src/)，约 2,000 行（含格式化换行）；依赖 axum / tokio / hyper / serde 等纯 Rust crate 与 Windows 自带 Job API，无 C/TLS 交叉编译依赖。
-- 默认主程序：[build/rust/dd-music-rs.exe](../build/rust/dd-music-rs.exe)。v1.4.2 重建为 **1,647,104 字节**，SHA-256 `10A9566A4BD44E1CC1D6B995DDAC594EFD1E147BE080BD12F0FE8CCB403AA944`（Release GUI 子系统，无黑框；增加在线引擎真实状态与许可汇总）。
+- 默认主程序：[build/rust/dd-music-rs.exe](../build/rust/dd-music-rs.exe)。v1.4.2 重建为 **1,670,144 字节**，SHA-256 `F239F4591D2965F505EDD403E141B36555EA2116EDC2D3EFA1347406EBA1D182`（Release GUI 子系统，无黑框；包含在线引擎状态汇总与启动探测修复）。
 - 默认启动脚本：[启动 冬冬音乐.bat](../启动%20冬冬音乐.bat)；停止脚本：[停止 冬冬音乐.bat](../停止%20冬冬音乐.bat)。桌面快捷方式已由 [tools/make_shortcut.ps1](../tools/make_shortcut.ps1) 重定向到 Rust 可执行文件。
 - 源码构建脚本：[rust-backend/build.ps1](build.ps1)；锁定依赖见 [Cargo.lock](Cargo.lock)。
 - 隔离验收：[tools/test_rust_backend.py](../tools/test_rust_backend.py)；基准：[tools/bench_rust_backend.py](../tools/bench_rust_backend.py)。
@@ -58,7 +58,7 @@ Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路�
 | 能力 | 当前实现 | 说明 |
 |---|---|---|
 | `/`、`/index.html`、`/favicon.ico`、`/web/*` | **Rust 原生** | `tokio::fs` 打开后分块流式发送，规范化路径并检查仍在 web 根内；MIME 按扩展设置 |
-| `/api/health`、`/api/about`、`/api/changelog`、`/api/assetver` | **Rust 原生** | health/about 明示 `engine: rust`；通过本机回环读取 Python 工作进程真实 health，汇总 `onlineEngine`、go 版本、在线源数、许可证与回滚状态；不冒充纯 Rust，也不把新引擎标成旧 musicdl |
+| `/api/ping`、`/api/health`、`/api/about`、`/api/changelog`、`/api/assetver` | **Rust 原生** | `/api/ping` 只用于启动器识别已有 Rust 实例，纯内存应答、不碰 Python；health/about 明示 `engine: rust`，以有界等待读取兼容进程真实 health，汇总 `onlineEngine`、go 版本、在线源数、许可证与回滚状态；不冒充纯 Rust，也不把新引擎标成旧 musicdl |
 | `GET/POST /api/config` | **Rust 原生** | 兼容 UTF-8 BOM 读取；白名单字段更新；appearance 浅合并；保存到临时文件再替换；混合模式将更新同步给兼容进程 |
 | `/api/pl`、`/api/pl/songs`、`/api/pl/export` | **Rust 原生** | 喜欢/自建歌单读取、去重键、封面/时长展示、JSON/M3U8 导出 |
 | `/api/pl/new`、`rename`、`delete`、`like`、`add`、`remove`、`reorder`、`import` | **Rust 原生** | 自建上限、喜欢顶置/取消、批量加入移除、排序、本程序 JSON / M3U 导入；写临时文件、保留 `.bak` 后替换 |

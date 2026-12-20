@@ -305,51 +305,86 @@ async fn main() {
 async fn reveal_existing_rust(port: u16) -> bool {
     use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
     use http_body_util::BodyExt;
+    use tokio::task::JoinSet;
+    use tokio::time::{Duration, Instant, timeout, timeout_at};
+
+    // 实例探测只看身份，不取会顺带访问 Python 的完整 health。探测与 POST 都必须有总时限。
+    async fn is_rust_instance(addr: &str, path: &str) -> bool {
+        let read = async {
+            let response = proxy::call(
+                addr,
+                Method::GET,
+                path,
+                &HeaderMap::new(),
+                hyper::body::Bytes::new(),
+            )
+            .await
+            .ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            let body = response.into_body().collect().await.ok()?.to_bytes();
+            let value = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
+            (value.get("engine").and_then(|v| v.as_str()) == Some("rust")).then_some(())
+        };
+        matches!(
+            timeout(Duration::from_millis(300), read).await,
+            Ok(Some(()))
+        )
+    }
+    async fn probe(addr: &str) -> bool {
+        if is_rust_instance(addr, "/api/ping").await {
+            return true;
+        }
+        // 过渡兼容尚在运行的旧版 Rust（只有 /api/health）；新版正常路径只走上面的纯原生 ping。
+        is_rust_instance(addr, "/api/health").await
+    }
+
+    // Windows 上关闭/受防火墙丢弃的回环端口不会立刻 RST，会 SYN 重试数秒。
+    // 以前按端口串行 connect（每个 3 秒），冷启动甚至要空等约 40 秒。所有候选并发且统一限时，
+    // 本机 drop 的端口最多只让冷启动多等这一小段预算。
+    let mut probes = JoinSet::new();
+    for candidate in port..=port.saturating_add(19) {
+        let addr = format!("127.0.0.1:{candidate}");
+        probes.spawn(async move { if probe(&addr).await { Some(addr) } else { None } });
+    }
+    let deadline = Instant::now() + Duration::from_millis(650);
+    let mut existing = None;
+    loop {
+        match timeout_at(deadline, probes.join_next()).await {
+            Ok(Some(Ok(Some(addr)))) => {
+                // 响应可能不是按端口顺序回来；保留真正答复的地址，后续 POST 限时送达。
+                existing = Some(addr);
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    probes.abort_all();
+    let Some(addr) = existing else {
+        return false;
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    for candidate in port..=port.saturating_add(19) {
-        let addr = format!("127.0.0.1:{candidate}");
-        let Ok(response) = proxy::call(
+    let _ = timeout(Duration::from_millis(1200), async {
+        if let Ok(response) = proxy::call(
             &addr,
-            Method::GET,
-            "/api/health",
-            &HeaderMap::new(),
-            hyper::body::Bytes::new(),
+            Method::POST,
+            "/api/tray/action",
+            &headers,
+            hyper::body::Bytes::from_static(br#"{"action":"open"}"#),
         )
         .await
-        else {
-            continue;
-        };
-        if response.status() != StatusCode::OK {
-            continue;
+        {
+            let _ = response.into_body().collect().await;
         }
-        let Ok(body) = response.into_body().collect().await else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body.to_bytes()) else {
-            continue;
-        };
-        if value.get("engine").and_then(|v| v.as_str()) != Some("rust") {
-            continue;
-        }
-        // 工作进程可能尚在启动；此时已由它负责开窗，直接让本次启动退出即可。
-        let ready = value.get("worker").and_then(|v| v.as_str()) == Some("ready");
-        if ready {
-            let _ = proxy::call(
-                &addr,
-                Method::POST,
-                "/api/tray/action",
-                &headers,
-                hyper::body::Bytes::from_static(br#"{"action":"open"}"#),
-            )
-            .await;
-        }
-        return true;
-    }
-    false
+    })
+    .await;
+    true
 }
 
 async fn run() -> Result<(), String> {
@@ -459,6 +494,7 @@ async fn run() -> Result<(), String> {
         .route("/index.html", get(web::index))
         .route("/favicon.ico", get(web::favicon))
         .route("/web/{*rel}", get(web::asset))
+        .route("/api/ping", get(web::instance_ping))
         .route("/api/health", get(web::health))
         .route("/api/about", get(web::about))
         .route("/api/changelog", get(web::changelog))

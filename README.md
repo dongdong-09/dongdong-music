@@ -275,6 +275,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\rust-backend\build.ps1
 | `python -X utf8 tools\test_rust_backend.py` | 当前主后端：纯 Rust 本地核心、歌单双向兼容、真实 Edge、兼容进程清理、强杀后的 Job 回收 |
 | `python -X utf8 tools\test_go_engine.py` | go 引擎隔离验收：元搜索零 inspect、并发去重/上限、preview 拒绝、短版 defer+替补、Range、完整下载与 mutagen、歌词、手动换源、sidecar 退出 |
 | `python -X utf8 tools\test_go_rust_entry.py` | 从默认 Rust 入口走三层真实链路：health/about、搜索→解析→Range→下载、正常退出与强杀后嵌套 sidecar 回收 |
+| `python -X utf8 tools\test_startup_latency.py` | 正常 shell 模式冷启动与再次打开：静默回环端口不拖住启动、原生 `/api/ping` 轻量应答、第二次启动只唤回唯一实例并快速退出 |
 | `python -X utf8 tools\bench_rust_backend.py` | 同机隔离性能对比并刷新 `build\rust-backend-bench.json` |
 | 其余 `tools\test_*.py` / `.mjs` | 历史前端、歌词和旧 Python 宿主的开发验收脚本，未作为当前发行入口 |
 

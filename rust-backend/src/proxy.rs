@@ -75,7 +75,16 @@ pub async fn call(
 }
 
 pub async fn ping(addr: &str) -> bool {
-    matches!(call(addr, Method::GET, "/api/health", &HeaderMap::new(), Bytes::new()).await, Ok(r) if r.status() == StatusCode::OK)
+    // connect 超时不等于“收到响应”的超时：工作进程可能接受连接后尚未就绪或卡住。
+    // 就绪探测必须有整体上限，否则 worker_state 永远停在 0，前端一直显示启动中。
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            call(addr, Method::GET, "/api/health", &HeaderMap::new(), Bytes::new()),
+        )
+        .await,
+        Ok(Ok(r)) if r.status() == StatusCode::OK
+    )
 }
 
 /// Rust 路由没有接管的请求统一落到这里，保持原前端对旧能力的兼容。

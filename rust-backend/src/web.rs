@@ -28,14 +28,35 @@ async fn worker_health(state: &AppState) -> Option<Value> {
         return None;
     }
     let addr = state.worker_addr.as_deref()?;
-    let response = proxy::call(addr, Method::GET, "/api/health", &HeaderMap::new(), Bytes::new())
+    // health/about 是启动时轮询的轻量接口，不能被忙碌或半关闭的兼容进程无限拖住。
+    let read = async {
+        let response = proxy::call(
+            addr,
+            Method::GET,
+            "/api/health",
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
         .await
         .ok()?;
-    if response.status() != StatusCode::OK {
-        return None;
-    }
-    let body = response.into_body().collect().await.ok()?.to_bytes();
-    serde_json::from_slice(&body).ok()
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        let body = response.into_body().collect().await.ok()?.to_bytes();
+        serde_json::from_slice(&body).ok()
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(900), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// 单实例探测专用：纯 Rust 内存响应，不读取配置、不访问 Python，也不受兼容进程忙碌影响。
+pub async fn instance_ping() -> Response {
+    json_with(
+        StatusCode::OK,
+        json!({"ok": true, "engine": "rust", "pid": std::process::id()}),
+    )
 }
 
 fn mime(path: &std::path::Path) -> &'static str {
@@ -197,11 +218,21 @@ pub async fn health(State(state): State<AppState>) -> Response {
     };
     let cfg = state.config.get();
     let details = worker_health(&state).await;
-    let online_engine = details.as_ref().and_then(|d| d.get("engine")).and_then(Value::as_str).unwrap_or("");
+    let online_engine = details
+        .as_ref()
+        .and_then(|d| d.get("engine"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let legacy = online_engine == "musicdl-legacy";
-    let online_sources = details.as_ref().and_then(|d| d.get("sources")).and_then(Value::as_u64)
+    let online_sources = details
+        .as_ref()
+        .and_then(|d| d.get("sources"))
+        .and_then(Value::as_u64)
         .unwrap_or(if legacy { 57 } else { 0 });
-    let go_version = details.as_ref().and_then(|d| d.get("goVersion")).and_then(Value::as_str)
+    let go_version = details
+        .as_ref()
+        .and_then(|d| d.get("goVersion"))
+        .and_then(Value::as_str)
         .unwrap_or("v1.1.11");
     json_with(
         StatusCode::OK,
@@ -227,11 +258,21 @@ pub async fn about(State(state): State<AppState>) -> Response {
     let cfg = state.config.get();
     let ready = state.worker_state.load(Ordering::Relaxed) == 1;
     let details = worker_health(&state).await;
-    let online_engine = details.as_ref().and_then(|d| d.get("engine")).and_then(Value::as_str).unwrap_or("");
+    let online_engine = details
+        .as_ref()
+        .and_then(|d| d.get("engine"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let legacy = online_engine == "musicdl-legacy";
-    let go_version = details.as_ref().and_then(|d| d.get("goVersion")).and_then(Value::as_str)
+    let go_version = details
+        .as_ref()
+        .and_then(|d| d.get("goVersion"))
+        .and_then(Value::as_str)
         .unwrap_or("v1.1.11");
-    let online_sources = details.as_ref().and_then(|d| d.get("sources")).and_then(Value::as_u64)
+    let online_sources = details
+        .as_ref()
+        .and_then(|d| d.get("sources"))
+        .and_then(Value::as_u64)
         .unwrap_or(if legacy && ready { 57 } else { 0 });
     let online_license = if legacy {
         json!({"name": "musicdl（旧版在线引擎）", "version": "2.14.2", "license": "PolyForm Noncommercial 1.0.0", "url": "https://github.com/CharlesPikachu/musicdl", "note": "仅在显式回滚配置时使用；本机旧引擎依赖不随新适配器重新分发"})
