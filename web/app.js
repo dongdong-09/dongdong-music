@@ -603,6 +603,8 @@ const MINE_FM_N = 20;        // 私人FM 一批多少首
 const MINE_FM_LOW = 3;       // 队列里剩这么少就悄悄续一批
 const mineResolving = new Set();   // 正在解析的曲目（key 用 mineSig）
 const mineRetried = new Set();     // 已经换过一次源还找不到的曲目
+const mineDownloading = new Set(); // 正在准备下载的曲目（平台 + 行内 key，防重复点击）
+const mineDlKey = (m, t) => (m ? m.key : '') + '\u0000' + mineSig(t);
 /* QQ 给不出稳定 sid（mid 才是曲目 id）时用 歌名|歌手 当行内 key，和 Python 端 item_key 一致 */
 const mineSig = t => t.sig || t.mid || t.songId || plKey(t.name, t.singer);
 function minePoolAdd(m, list) {
@@ -1485,6 +1487,7 @@ function mineRow(t) {
     <div class="col-dur">${t.durationS ? fmtTime(t.durationS) : '—'}</div>
     <div class="row-act">
       ${heartHtml({ name: t.name, singer: t.singer })}
+      <button class="icon sm" data-act="dl" title="${mineDownloading.has(mineDlKey(S.mine, t)) ? '正在准备下载…' : '下载这一首'}" ${mineDownloading.has(mineDlKey(S.mine, t)) ? 'disabled' : ''}><svg viewBox="0 0 24 24"><path d="M12 4v10"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg></button>
       <button class="icon sm" data-act="play" title="播放"><svg viewBox="0 0 24 24" class="solid"><path d="${PLAY_PATH}"/></svg></button>
     </div>`;
   if (cover) el.querySelector('.thumb').style.backgroundImage = `url("${cover}")`;
@@ -1492,6 +1495,8 @@ function mineRow(t) {
   el.querySelector('[data-heart]').onclick = e => { e.stopPropagation(); toggleLike(song, null, e.currentTarget); };
   const pb = el.querySelector('[data-act=play]');
   pb.onclick = e => { e.stopPropagation(); playMineTrack(t, el); };
+  const db = el.querySelector('[data-act=dl]');
+  db.onclick = e => { e.stopPropagation(); downloadMineTrack(t, el); };
   el.ondblclick = () => playMineTrack(t, el);
   el.onclick = () => { if (mineNoRes(t)) toast('这首没找到，点它换源重试'); };
   return el;
@@ -1511,6 +1516,12 @@ function mineFillRow(el, t) {
     el.querySelector('.name').insertAdjacentHTML('beforeend', '<i class="tag warn">没找到</i>');
   } else if (state !== 'nores' && tag) {
     tag.remove();
+  }
+  const db = el.querySelector('[data-act=dl]');
+  if (db) {
+    const busy = mineDownloading.has(mineDlKey(S.mine, t));
+    db.disabled = busy;
+    db.title = busy ? '正在准备下载…' : '下载这一首';
   }
 }
 function renderMineRows(box, list) {
@@ -3067,19 +3078,63 @@ $('#playAll').onclick = () => {
 $('#dlSel').onclick = () => downloadSids([...S.checked], '勾选的歌曲');
 
 /* ---------------------------------------------------------------- 下载 */
-async function downloadSids(sids, label) {
-  if (!sids || !sids.length) { toast('没有可下载的条目'); return; }
+async function enqueueDownloads(sids, label) {
+  if (!sids || !sids.length) { toast('没有可下载的条目'); return null; }
   try {
     const d = await post('/api/download', { sids });
-    toast(`已加入 ${ (d.tasks || []).length } 个下载任务${label ? '：' + label : ''}`);
+    const tasks = (d && Array.isArray(d.tasks)) ? d.tasks : [];
+    if (!tasks.length) { toast('这首歌暂时无法加入下载队列，请换一首或稍后重试'); return null; }
+    toast(`已加入 ${tasks.length} 个下载任务${label ? '：' + label : ''}`);
     showView('tasks');
     pollTasks(true);
-  } catch (err) { toast('下载失败: ' + err.message); }
+    return tasks;
+  } catch (err) { toast('下载失败: ' + err.message); return null; }
+}
+async function downloadSids(sids, label) {
+  return enqueueDownloads(sids, label);
+}
+/* 平台歌单 / 喜欢 / 每日推荐 / FM 的曲目只有歌名、歌手等元数据，没有搜索列表的 sid。
+   下载时先用 /api/reopen 取回这首歌的在线会话，再把 sid 交给同一个下载队列。
+   已预取到会话的直接复用；播放/预取标记为 unavailable 的会话没有待解析元数据，重新开一次再试。 */
+async function downloadMineTrack(t, el) {
+  const m = S.mine;
+  if (!m || !t || !t.name) { toast('这首歌缺少可下载的歌名'); return; }
+  const key = mineSig(t);
+  const lock = mineDlKey(m, t);
+  if (mineDownloading.has(lock)) return toast('这首正在准备下载…');
+  const btn = el && el.querySelector('[data-act=dl]');
+  mineDownloading.add(lock);
+  if (btn) { btn.disabled = true; btn.title = '正在准备下载…'; }
+  try {
+    let hit = m.pool.get(key);
+    if (!hit || !hit.sid || hit.unavailable) {
+      const r = await post('/api/reopen', {
+        name: t.name, singer: t.singer || '', durationS: t.durationS || 0, cover: t.cover || '',
+      });
+      if (r && r.kind === 'local') {
+        toast(`「${t.name}」已经在本地曲库，不用重复下载`);
+        return;
+      }
+      const it = r && r.item;
+      if (!it || !it.sid) throw new Error((r && r.error) || '音源里没找到这首，可能下架了');
+      hit = Object.assign({}, it, { sig: key });
+      m.pool.set(key, hit);
+      if (m === S.mine) refreshMineRows();
+    }
+    await enqueueDownloads([hit.sid], t.name);
+  } catch (err) {
+    toast(`「${t.name}」下载失败: ${(err && err.message) || '没有找到可下载的音源'}`);
+  } finally {
+    mineDownloading.delete(lock);
+    if (btn) { btn.disabled = false; btn.title = '下载这一首'; }
+    if (m === S.mine) refreshMineRows();   // 期间若重画过行，也要把新按钮恢复可点
+  }
 }
 const pctOf = t => Math.max(0, Math.min(100, +(t && t.pct) || 0));
 function taskRow(t, i) {
   const el = document.createElement('div');
   el.className = 'row task';
+  el.dataset.state = t.state || '';
   el.innerHTML = `
     <div class="thumb">${t.state === 'done' ? '✓' : t.state === 'failed' ? '!' : '↓'}</div>
     <div class="col-main">
@@ -3103,12 +3158,23 @@ async function pollTasks(now) {
     try {
       const d = await api('/api/tasks');
       S.tasks = d.tasks || [];
-      const act = S.tasks.filter(t => t.state === 'queued' || t.state === 'downloading').length;
+      // 下载线程会经过“解析中”（parsing），它同样是进行中的任务；以前只数 queued/downloading，
+      // 恰好停在 parsing 的那次轮询会让定时器直接停掉，页面看起来一直卡在“解析中”。
+      const act = S.tasks.filter(t => t.state !== 'done' && t.state !== 'failed').length;
       const done = S.tasks.filter(t => t.state === 'done').length;
       $('#taskBadge').textContent = act ? String(act) : '';
       $('#taskSummary').textContent = S.tasks.length ? `${S.tasks.length} 个任务 · 进行中 ${act} · 完成 ${done}` : '暂无下载任务';
       $('#taskEmpty').classList.toggle('hidden', S.tasks.length > 0);
       syncList($('#taskList'), S.tasks, { key: t => t.tid, render: taskRow, update: (el, t) => {
+        // 进度数字变了只需改进度条；状态变了必须重画整行，否则“解析中”会一直挂到手动刷新。
+        const state = t.state || '';
+        if (el.dataset.state !== state) {
+          const next = taskRow(t);
+          next.dataset.k = el.dataset.k;
+          next.style.setProperty('--i', el.style.getPropertyValue('--i') || '0');
+          el.replaceWith(next);
+          return;
+        }
         const bar = el.querySelector('.bar i'); if (bar) bar.style.width = pctOf(t) + '%';
       } });
       if (act) { S.taskTimer = setTimeout(run, 700); pollLibrarySoon(); }

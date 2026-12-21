@@ -1428,7 +1428,7 @@ body.no-motion .bg-pic.drift > img { animation: none; }
    一级页（#view-mine）里还剩每日推荐 / 私人FM 两个列表，二级页（#view-mineone）是歌单曲目，
    两边是同一套行样式，所以选择器一起写。 */
 #view-mine .list.mine-tracks, #view-mineone .list.mine-tracks { transform: none !important; will-change: auto !important; }
-#view-mine .row.mine-track, #view-mineone .row.mine-track { grid-template-columns: 44px minmax(0, 1fr) 58px 84px; cursor: pointer; }
+#view-mine .row.mine-track, #view-mineone .row.mine-track { grid-template-columns: 44px minmax(0, 1fr) 58px 112px; cursor: pointer; }
 #view-mine .row.mine-track.nores, #view-mineone .row.mine-track.nores { opacity: .45; }
 #view-mine .row.mine-track.nores .name, #view-mineone .row.mine-track.nores .name { color: var(--ink-dim); }
 #view-mine .row.mine-track.pending, #view-mineone .row.mine-track.pending { opacity: .72; }
