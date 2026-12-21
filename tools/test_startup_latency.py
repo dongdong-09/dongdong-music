@@ -61,7 +61,7 @@ held_conns = []
 thread = None
 try:
     assert EXE.is_file(), f'缺少 {EXE}'
-    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md'):
+    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py', 'icon.ico', 'CHANGELOG.md'):
         shutil.copy2(ROOT / name, TMP / name)
     for name in ('web', 'vendor'):
         shutil.copytree(ROOT / name, TMP / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))

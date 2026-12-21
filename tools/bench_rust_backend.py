@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / 'build' / 'rust' / 'dd-music-rs.exe'
 OUT = ROOT / 'build' / 'rust-backend-bench.json'
-COPY = ('app.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md')
+COPY = ('app.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py', 'icon.ico', 'CHANGELOG.md')
 
 
 def free_port():

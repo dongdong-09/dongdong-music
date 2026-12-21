@@ -36,6 +36,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import desktop_lyrics as _desktop_lyrics
 import window_guard
 import online_go as _online_go
+import performance_probe
 
 def _dir_writable(path):
     try:
@@ -486,6 +487,7 @@ def load_config():
             'viz_h': 16,                  # 律动条高度 px
             'viz_gain': 120,              # 灵敏度 40-260
             'viz_alpha': 85,              # 不透明度 15-100
+            'low_perf': 'auto',           # 低性能模式: auto(核显/其他应用全屏时自动) / on / off
         },
     }
     bom = False
@@ -6489,6 +6491,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._bytes(b'', 'image/x-icon')
             if route == '/api/tray':
                 return self._json(tray_info())
+            if route == '/api/performance':
+                return self._json(performance_probe.status())
             if route == '/api/desktop-lyrics/status':
                 return self._json(DESKTOP_LYRICS.status())
             if route == '/api/desktop-lyrics/state':

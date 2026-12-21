@@ -92,8 +92,174 @@ function initAudioGraph() {
 }
 function bandAvg(a, from, to) { let s = 0, n = 0; for (let i = from; i < to && i < a.length; i++) { s += a[i]; n++; } return n ? s / n / 255 : 0; }
 
+/* [本地补丁·常驻动效帧预算] 背景漂浮、壁纸缓移、选中项呼吸都是几秒到几十秒的慢动作。
+   它们原来交给合成器每个显示刷新都出一帧，在 300Hz 屏上等于每秒 300 次全屏合成。
+   这里沿用动画自己的关键帧、曲线和真实时间，只把取样降到合适的帧率（暂停/降低取样，
+   不改路径、幅度、周期）。Web Animations 的 currentTime 仍然走原来的 CSS 动画，
+   所以外观和原来一样，切到别的页面/改窗口大小时也不需重新计算关键帧。 */
+const AMBIENT_CSS_FPS = {
+  float1: 15, float2: 15, float3: 15, grain: 2, bgDrift: 15, navGlowRest: 30, navGlowWarm: 30,
+  // 播放时也常驻的慢装饰：封面轻摆/泛光、歌名流光、全屏封面浮动、当前歌词呼吸。
+  // 它们原本在 300Hz 屏上每帧合成/重画；时间仍按真实经过推进，只降低取样次数。
+  coverBreath: 30, titleFlow: 30, fsFloat: 30, activeLine: 30, coverSpin: 30,
+};
+const AMBIENT_TICK_FPS = 30;
+/* 低性能模式（只有核显 / 别的应用正在全屏 / 用户手动开启）：
+   关闭模糊与动画，而不是降帧继续渲染。样式的静态覆盖在 style.css 的 body.low-perf；
+   这里负责停掉 JS 绘制循环、玻璃镜片和动态壁纸，离开低档时按正常档原样恢复。 */
+const LOW_PERF = {
+  pref: 'auto', active: false, reasons: [], info: null, error: '',
+  fetching: false, watchStarted: false, changedAt: 0,
+};
+function normalizeLowPerf(v) { return v === 'on' || v === 'off' ? v : 'auto'; }
+function lowPerfAdapterName(info, kind) {
+  const a = info && Array.isArray(info.adapters) ? info.adapters.find(x => x && x.kind === kind) : null;
+  return a && a.name ? a.name : '';
+}
+function lowPerfStatusText() {
+  const p = LOW_PERF;
+  if (p.pref === 'on') return '已开启 · 已关闭模糊与动画（手动）';
+  if (p.pref === 'off') return '已关闭 · 保留模糊与动画';
+  if (p.active) {
+    const out = [];
+    if (p.reasons.includes('integrated')) {
+      const name = lowPerfAdapterName(p.info, 'integrated');
+      out.push('检测到集成显卡' + (name ? '（' + name + '）' : ''));
+    }
+    if (p.reasons.includes('fullscreen')) out.push('检测到其他应用全屏');
+    return '已自动开启 · 已关闭模糊与动画 · ' + out.join(' · ');
+  }
+  if (!p.info) return p.error ? '检测服务暂不可用 · 自动模式未触发，可手动开启' : '正在检测显卡与全屏状态…';
+  if (p.info.supported === false) return '当前系统不支持自动检测 · 仍可手动开启';
+  if (p.info.probe_error) return '显卡检测异常 · 自动模式暂不触发，可手动开启';
+  const parts = [];
+  if (p.info.has_integrated && p.info.has_discrete) parts.push('检测到独立显卡与集成显卡');
+  else if (p.info.has_discrete) parts.push('检测到独立显卡');
+  else if (!p.info.has_integrated) parts.push('未检测到集成显卡');
+  parts.push('没有其他应用全屏');
+  return '自动待命 · ' + parts.join('，');
+}
+function renderLowPerfStatus() {
+  const el = $('#lowPerfState');
+  if (!el) return;
+  const text = lowPerfStatusText();
+  if (el.textContent !== text) el.textContent = text;
+  el.dataset.mode = LOW_PERF.active ? 'on' : (LOW_PERF.pref === 'off' ? 'off' : 'standby');
+}
+function syncLowPerf() {
+  LOW_PERF.pref = normalizeLowPerf(S.look && S.look.low_perf);
+  const info = LOW_PERF.info;
+  const reasons = [];
+  if (LOW_PERF.pref === 'on') reasons.push('manual');
+  else if (LOW_PERF.pref === 'auto' && info && info.ok) {
+    if (info.integrated_only === true) reasons.push('integrated');
+    if (info.other_fullscreen === true) reasons.push('fullscreen');
+  }
+  const active = reasons.length > 0;
+  if (active !== LOW_PERF.active) LOW_PERF.changedAt = performance.now();
+  const changed = active !== LOW_PERF.active;
+  LOW_PERF.active = active;
+  LOW_PERF.reasons = reasons;
+  document.body.classList.toggle('low-perf', active);
+  if (changed) applyLowPerfRuntime(active);
+  renderLowPerfStatus();
+  return active;
+}
+function applyLowPerfRuntime(enter) {
+  if (enter) {
+    // 不留下任何图形式的持续推进：频谱/律动、进度补帧、镜片动画和动态壁纸全部停下。
+    stopVisLoop();
+    if (seekRaf) { cancelAnimationFrame(seekRaf); seekRaf = 0; }
+    lgSuspendForLowPerf();
+    pauseLowPerfWallpaper();
+    syncProgress();
+    syncLyrics(audio.currentTime);
+    return;
+  }
+  // 正常档恢复：重建刚刚卸掉的镜片，再启动正常档的持续绘制和壁纸。
+  if (!lgWebCssOnly) {
+    lgRes = lgWantRes();
+    if (startupLayersReady) {
+      lgSync();
+      if (lgMap.size) lgReveal();
+    }
+  }
+  resumeLowPerfWallpaper();
+  startVisLoop();
+  if (!audio.paused && !audio.ended) {
+    syncProgress();
+    syncLyrics(audio.currentTime);
+    kickProgress();
+  }
+}
+async function refreshLowPerf() {
+  if (LOW_PERF.fetching) return;
+  LOW_PERF.fetching = true;
+  let ctrl = null, timer = 0;
+  try {
+    if (typeof AbortController === 'function') {
+      ctrl = new AbortController();
+      timer = setTimeout(() => ctrl.abort(), 1800);
+    }
+    const r = await fetch('/api/performance', { cache: 'no-store', signal: ctrl && ctrl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const info = await r.json();
+    if (!info || info.ok !== true) throw new Error((info && info.error) || '检测服务返回异常');
+    LOW_PERF.info = info;
+    LOW_PERF.error = '';
+  } catch (err) {
+    LOW_PERF.error = err && err.name === 'AbortError' ? '检测超时' : String((err && err.message) || err);
+    // 已有硬件信息继续用于自动档；全屏状态可能已变化，不能沿用旧的 true。
+    if (LOW_PERF.info) LOW_PERF.info = { ...LOW_PERF.info, other_fullscreen: false };
+  } finally {
+    clearTimeout(timer);
+    LOW_PERF.fetching = false;
+    syncLowPerf();
+  }
+}
+function startLowPerfWatch() {
+  if (LOW_PERF.watchStarted) return;
+  LOW_PERF.watchStarted = true;
+  refreshLowPerf();
+  setInterval(() => {
+    if (!document.hidden && LOW_PERF.pref === 'auto') refreshLowPerf();
+  }, 1000);
+  window.addEventListener('focus', () => { if (LOW_PERF.pref === 'auto') refreshLowPerf(); });
+  window.addEventListener('pointerenter', () => { if (LOW_PERF.pref === 'auto') refreshLowPerf(); }, { passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && LOW_PERF.pref === 'auto') refreshLowPerf();
+  });
+}
+const ambientAnimClock = new WeakMap();
+let ambientAnimAt = -1e9;
+function tickAmbientMotion(ts) {
+  if (ts - ambientAnimAt < 1000 / AMBIENT_TICK_FPS - .6) return;
+  ambientAnimAt = ts;
+  if (typeof document.getAnimations !== 'function') return;
+  for (const anim of document.getAnimations()) {
+    const fps = AMBIENT_CSS_FPS[anim.animationName];
+    if (!fps) continue;
+    let rec = ambientAnimClock.get(anim);
+    if (!rec) {
+      const ct = Number(anim.currentTime);
+      rec = { baseCt: isFinite(ct) ? ct : 0, baseAt: ts, lastAt: -1e9 };
+      ambientAnimClock.set(anim, rec);
+      try { anim.pause(); } catch (e) { }
+    }
+    // 动画元素的样式被别的规则重播时会重新 running；仍按同一个时钟取样。
+    if (anim.playState === 'running') { try { anim.pause(); } catch (e) { } }
+    // 不透明壁纸已经把 .bg 整层盖住（见 setOpaqueBackdrop），看不见的光斑/颗粒不必取样。
+    const target = anim.effect && anim.effect.target;
+    if (opaqueBackdrop && target && target.closest && target.closest('.bg')) continue;
+    if (ts - rec.lastAt < 1000 / fps - .6) continue;
+    rec.lastAt = ts;
+    try { anim.currentTime = rec.baseCt + (ts - rec.baseAt); } catch (e) { }
+  }
+}
+
 function fitCanvas(cv, ctx) {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  // 低性能模式的全屏频谱画布用 1×；正常档保持设备像素比上限 2×。
+  const dpr = LOW_PERF.active ? 1 : Math.min(2, window.devicePixelRatio || 1);
   const w = cv.clientWidth || window.innerWidth, h = cv.clientHeight || window.innerHeight;
   if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
     cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
@@ -135,7 +301,8 @@ function drawSpectrum(cv, ctx, playing, hk) {
     ctx.fill();
   }
 }
-let lastVis = 0;
+let lastVis = 0, lastVisPaint = 0, visRaf = 0;
+const VIS_FPS_PLAYING = 60, VIS_FPS_RESTING = 24;
 /* ---------------- 音乐律动条: 单独一层, 跟背景模式无关 ---------------- */
 const vizCv = $('#vizBar'), vizCtx = vizCv ? vizCv.getContext('2d') : null;
 const vizPeak = new Float32Array(220);      // 每一格的慢落峰值, 用来算"这一下有多响"
@@ -143,7 +310,8 @@ const vizLive = new Float32Array(220);      // [本地补丁] 最后一帧的真
 let vizMix = 1;                             // [本地补丁] 0=跟音乐 1=静息; 缓动变化 ⇒ 暂停不再瞬切
 function drawVizBar(ts, playing, peakDecay) {
   if (!vizCtx || !S.look || !S.look.viz_on) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  // 低档隐藏律动条且不进入本函数；保留 1× 分支，防止切档瞬间的尺寸重排分配大画布。
+  const dpr = LOW_PERF.active ? 1 : Math.min(2, window.devicePixelRatio || 1);
   const w = vizCv.clientWidth || window.innerWidth;
   const h = vizCv.clientHeight || 16;
   if (!w) return;
@@ -188,9 +356,27 @@ function drawVizBar(ts, playing, peakDecay) {
     vizCtx.fillRect(x + bw * .18, h - bh, Math.max(1, bw * .64), bh);
   }
 }
+function startVisLoop() {
+  if (LOW_PERF.active || visRaf) return;
+  visRaf = requestAnimationFrame(visLoop);
+}
+function stopVisLoop() {
+  if (visRaf) cancelAnimationFrame(visRaf);
+  visRaf = 0;
+  // 下次恢复按全新时间起点取样，不补画停掉期间的起伏。
+  lastVis = 0; lastVisPaint = 0; ambientAnimAt = -1e9;
+}
 function visLoop(ts) {
-  requestAnimationFrame(visLoop);
+  visRaf = 0;
+  if (LOW_PERF.active) return;              // 低档不排下一帧：不是低帧率，而是零动画绘制。
+  visRaf = requestAnimationFrame(visLoop);
+  tickAmbientMotion(ts);
   const playing = !audio.paused && !audio.ended && audio.currentTime > 0;
+  // 有音乐时 60 帧足够表达每一拍；静息波形本身是约 7 秒的慢呼吸，24 帧已很细。
+  // 缓动按真实 dt 计算。浏览器不可见时 rAF 自动停，回来时 lastVis 的 dt 被钳制，不会瞬移。
+  const fps = playing ? VIS_FPS_PLAYING : VIS_FPS_RESTING;
+  if (lastVisPaint && ts - lastVisPaint < 1000 / fps - .6) return;
+  lastVisPaint = ts;
   let bT, mT, hT, rT;
   if (analyser && playing) {
     analyser.getByteFrequencyData(freqData);
@@ -219,7 +405,8 @@ function visLoop(ts) {
   st.setProperty('--rms', V.rms.toFixed(3));
   drawVizBar(ts, playing, Math.pow(.90, frames));
   if (!document.body.classList.contains('no-wave')) {
-    drawSpectrum(cvMain, ctxMain, playing, .46);
+    // 不透明铺满的壁纸后面的频谱完全看不见，连画布上传都可以省掉。
+    if (!opaqueBackdrop) drawSpectrum(cvMain, ctxMain, playing, .46);
     if (S.fs) drawSpectrum(cvFs, ctxFs, playing, .58);
   }
   syncLyrics(audio.currentTime);
@@ -3430,18 +3617,27 @@ function syncProgress() {
   }
 }
 function tickProgress() {
+  seekRaf = 0;
   syncProgress();
+  if (LOW_PERF.active) { syncLyrics(audio.currentTime); return; } // 低档由音频事件推进，不持续补帧
   seekRaf = audio.paused ? 0 : requestAnimationFrame(tickProgress);
 }
-function kickProgress() { if (!seekRaf && !audio.paused && !audio.ended) seekRaf = requestAnimationFrame(tickProgress); }
-audio.ontimeupdate = syncProgress;
-audio.onseeked = syncProgress;
-audio.ondurationchange = syncProgress;
+function syncTransport() {
+  syncProgress();
+  if (LOW_PERF.active) syncLyrics(audio.currentTime);
+}
+function kickProgress() {
+  if (LOW_PERF.active) { syncTransport(); return; }
+  if (!seekRaf && !audio.paused && !audio.ended) seekRaf = requestAnimationFrame(tickProgress);
+}
+audio.ontimeupdate = syncTransport;        // 正常档逐帧补进度；低档只用 timeupdate/seek 等音频事件
+audio.onseeked = syncTransport;
+audio.ondurationchange = syncTransport;
 audio.addEventListener('play', kickProgress);
 audio.addEventListener('playing', kickProgress);
 addEventListener('resize', () => { syncProgress(); paintRange(vol, audio.volume); });  // dd: repaintRanges
-audio.addEventListener('pause', () => { syncProgress(); });
-audio.addEventListener('ended', () => { syncProgress(); });
+audio.addEventListener('pause', syncTransport);
+audio.addEventListener('ended', syncTransport);
 function bindSeek(el) {
   el.oninput = () => {
     paintRange(el, el.value / 1000);                        // 拖动时填充跟着手指
@@ -4263,6 +4459,11 @@ $('#setGlass').oninput = e => applyLook({ glass: +e.target.value });
 $('#setFrost').oninput = e => { applyLook({ frost: +e.target.value }); };
 $('#setWave').onchange = e => applyLook({ wave: e.target.checked });
 $('#setMotion').onchange = e => applyLook({ motion: e.target.checked });
+$('#setLowPerf').onchange = e => {
+  const pref = normalizeLowPerf(e.target.value);
+  applyLook({ low_perf: pref });
+  if (pref === 'auto') refreshLowPerf();
+};
 /* ---------------------------------------------------------------- 缓存清理 */
 const cachePicked = new Set();
 function fmtBytes(n) {
@@ -5687,7 +5888,7 @@ async function init() {
   const appearanceReady = Promise.all([prepareAppearance(), loadWindowInfo()]);
   watchFrost();
   showWhenReady(appearanceReady);
-  requestAnimationFrame(visLoop);
+  startVisLoop();
   window.addEventListener('resize', () => { fitCanvas(cvMain, ctxMain); if (S.fs) fitCanvas(cvFs, ctxFs); });
   $('#audio').volume = .85;
   restorePrefs();
@@ -5745,7 +5946,7 @@ const LOOK_DEFAULT = {
   bg_kind: 'none', bg_image: '', bg_dim: 45, bg_blur: 0, bg_fit: 'cover',
   we_mode: 'current', we_pick: '',
   viz_on: true, viz_color: 'theme', viz_c1: '#ff5c8a', viz_c2: '#8b5cf6',
-  viz_h: 16, viz_gain: 120, viz_alpha: 85,
+  viz_h: 16, viz_gain: 120, viz_alpha: 85, low_perf: 'auto',
 };
 const ACCENT_PRESETS = [265, 330, 200, 160, 45, 15, 0];
 S.look = Object.assign({}, LOOK_DEFAULT);
@@ -5925,7 +6126,7 @@ window.addEventListener('resize', () => lgNavPill(true));
 
 /* 同步镜片: 只加新的、只拆真没了的, 别的原地不动 —— 所以切页面是瞬时的, 看不到重载 */
 function lgSync() {
-  if (!startupLayersReady || lgWebCssOnly || typeof window.liquidGL !== 'function') return false;
+  if (LOW_PERF.active || !startupLayersReady || lgWebCssOnly || typeof window.liquidGL !== 'function') return false;
   if (!lgMap.size) lgRes = lgWantRes();
   for (const [el, lens] of lgMap) {
     if (el.isConnected) continue;
@@ -5976,7 +6177,7 @@ function lgAdd(elements, edge) {
 }
 /* 背景换档(动态↔静态)会改快照分辨率, 那是建渲染器时定死的, 只有这种时候才真的重建 */
 function lgEnsureRes() {
-  if (lgWebCssOnly) return false;
+  if (LOW_PERF.active || lgWebCssOnly) return false;
   const want = lgWantRes();
   if (want === lgRes) return false;
   const old = lgMap.size;
@@ -5988,8 +6189,9 @@ function lgEnsureRes() {
 let lgCapTimer = 0;
 function lgRecaptureSoon(delay = 120) {
   clearTimeout(lgCapTimer);
-  if (lgWebCssOnly) return;
+  if (LOW_PERF.active || lgWebCssOnly) return;
   lgCapTimer = setTimeout(() => {
+    if (LOW_PERF.active) return;
     try { if (!lgEnsureRes()) window.liquidGL?.recapture?.(); } catch (e) { }
   }, delay);
 }
@@ -5999,7 +6201,7 @@ function lgRecaptureSoon(delay = 120) {
    后果: 回到前台时玻璃整块不显示, 卡片还停在 opacity 0(整张卡看不见)。
    窗口重新可见或获得焦点时先重放，700ms 后恢复绘制状态。 */
 function lgHealReveal() {
-  if (lgWebCssOnly || document.documentElement.classList.contains('dd-boot')) return;
+  if (LOW_PERF.active || lgWebCssOnly || document.documentElement.classList.contains('dd-boot')) return;
   try {
     const L = window.liquidGL;
     if (!L || !L.healReveal) return;
@@ -6010,9 +6212,28 @@ function lgHealReveal() {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) lgHealReveal(); });
 window.addEventListener('focus', lgHealReveal);
 function lgStop() {                      // 只在彻底关掉时用
+  clearTimeout(lgCapTimer);
+  lgCapTimer = 0;
+  for (const el of lgMap.keys()) el.classList.remove('lensed');
   for (const lens of lgMap.values()) { try { lens.destroy(); } catch (e) { } }
   lgMap.clear();
   document.body.classList.remove('liquid-on');
+}
+/* 低档不是给镜片降帧，而是卸掉全部镜片：销毁库的 WebGL/WebGPU 后端、画布、观察器和循环。
+   正在走的外壳过渡先落到终态；正常档再次进入时由 lgSync 用原正常参数重新建镜片。 */
+function lgSuspendForLowPerf() {
+  clearTimeout(lgCapTimer);
+  lgCapTimer = 0;
+  if (lgFallbackRaf) { cancelAnimationFrame(lgFallbackRaf); lgFallbackRaf = 0; }
+  for (const [el] of [...lgAnims]) {
+    const a = lgAnims.get(el);
+    lgCancelAnim(el);
+    // 关闭中的抽屉/歌词栏不能停在半路；正常收尾回调把终态（hidden）落实。
+    if (a && a.onDone) { try { a.onDone(); } catch (e) { } }
+  }
+  try { lgStop(); } catch (err) { console.warn('低性能模式卸载玻璃失败', err); }
+  lgHookedLoop = 0;
+  lgActiveUntil = 0; lgLastAmbientAt = -1e9; lgBudgetAt = -1e9; lgLastTickAt = -1e9;
 }
 
 /* 网页壁纸走 CSS 光学层。
@@ -6068,6 +6289,14 @@ let lgLastTickAt = -1e9;                   // 上一次推进动画的真实时�
 let lgHookedLoop = 0;                      // 已接入库渲染循环的渲染器数
 let lgFallbackRaf = 0;                     // 无 GPU 时的降级循环
 let lgFrames = 0;                          // 库渲染循环跑过的帧数(自建, 供探针比对)
+/* [本地补丁·环境帧预算] 镜片里的慢速镜面高光靠 u_time 连续变化，库因此把
+   specular 当成"永远在动"，在 300Hz 屏上每帧都重画全部可见镜片。静止时降到
+   24fps 只减少取样；真实时间仍传给着色器，高光路径/速度/形状原样保留。
+   外壳入场、切页/弹层、悬停、按下、滚轮/滚动、键盘与窗口变化期间不降——
+   这些帧走满显示刷新，保持跟手。显式首帧（lgReveal/兜底）也不受节流。 */
+const LG_AMBIENT_FPS = 24;
+const LG_INTERACTION_HOLD = 200;
+let lgActiveUntil = 0, lgLastAmbientAt = -1e9, lgBudgetAt = -1e9;
 
 /* ---- 动画参数表(要调手感只改这里, 数字对应用户给的规格) --------------------
    §1 页面切换 300ms / 16px→0 / easeOutCubic
@@ -6101,7 +6330,7 @@ const LG_SCROLL_HOST = '.view, .list, #fsLines, .lyrics-body';
 
 /* 「动效」开关 + 系统级 prefers-reduced-motion: 两条都算关动画, 一律直接给终态 */
 function lgMotionOff() {
-  if (document.body.classList.contains('no-motion')) return true;
+  if (LOW_PERF.active || document.body.classList.contains('no-motion')) return true;
   try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }
   catch (e) { return false; }
 }
@@ -6139,6 +6368,7 @@ function lgWriteTransform(el, x, y, s) {
      所以快速连点/反复切页不会突然跳回初始位置。
    · 每个元素一个状态, 不可能有两个动画同时写同一个 transform。 */
 function lgAnimate(el, cfg) {
+  if (LOW_PERF.active) return null;
   const prev = lgAnims.get(el);
   const fromCurrent = cfg.fromCurrent !== false;      // 默认续跑
   const cx = prev && isFinite(prev.curX) ? prev.curX : null;
@@ -6271,12 +6501,19 @@ function lgTick(now) {
 function lgHookRenderer(renderer) {
   if (!renderer || renderer._lgHooked || typeof renderer.render !== 'function') return;
   renderer._lgHooked = true;
+  // 启动玻璃出场、首屏自适应和库自己的 reveal 给足满帧时间，之后才进入省帧待机。
+  lgActiveUntil = Math.max(lgActiveUntil, performance.now() + 1500);
   const orig = renderer.render;
-  renderer.render = function () {
+  renderer.render = function (force) {
     // 节流只看**真实时间**, 绝不用 document.timeline.currentTime 当判据 ——
     // 实测它会在某些合成器/无头状态下停住不动, 一旦拿它判断"是不是新一帧",
     // lgTick 就只在第一帧跑一次: 动画停在起始位, 而且永远不释放。
     const now = performance.now();
+    const fullRate = force === true || lgAnims.size > 0 || now < lgActiveUntil;
+    if (!fullRate) {
+      if (now - lgLastAmbientAt < 1000 / LG_AMBIENT_FPS - .6) return;
+      lgLastAmbientAt = now;
+    }
     if (now - lgLastTickAt >= 2) {
       lgLastTickAt = now;
       lgScrollRectCache.clear();                 // 每帧重取滚动容器 rect(数量很少)
@@ -6291,6 +6528,16 @@ function lgHookRenderer(renderer) {
   };
   lgHookedLoop++;
 }
+
+/* 这些输入都可能让 CSS 过渡、悬停抬升、滚动或镜片背景发生变化：从最后一次输入
+   起留 200ms 满帧窗口（足够 0.22~0.32s 的界面过渡收尾）；输入连续发生时窗口续期。 */
+function lgMarkActive() { lgActiveUntil = Math.max(lgActiveUntil, performance.now() + LG_INTERACTION_HOLD); }
+for (const ev of ['pointermove', 'pointerover', 'pointerout', 'pointerdown', 'pointerup',
+                  'pointercancel', 'wheel', 'touchstart', 'touchmove', 'touchend', 'keydown', 'scroll']) {
+  window.addEventListener(ev, lgMarkActive, { capture: true, passive: true });
+}
+window.addEventListener('resize', () => { lgActiveUntil = Math.max(lgActiveUntil, performance.now() + 300); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) lgMarkActive(); });
 
 function lgProbeLag() {
   let worst = 0, n = 0;
@@ -6340,7 +6587,7 @@ function lgEnsureLoop() {
       lgTick(now);
       try {
         const r = window.__liquidGLRenderer__;
-        if (r && !r._destroyed) r.render();       // 库没喂帧, 这一帧得自己补上
+        if (r && !r._destroyed) r.render(true);   // 库没喂帧, 这一帧得自己补上(绕过环境节流)
       } catch (e) { }
     }
     if (lgAnims.size) lgFallbackRaf = requestAnimationFrame(step);
@@ -6418,7 +6665,7 @@ function lgWrapLens(lens) {
 
 /* ⑤ 首帧: 建/复用镜片 → 同一任务里同步几何 → 立刻画一帧。不排队、不 setTimeout。 */
 function lgReveal(root) {
-  if (!startupLayersReady || lgWebCssOnly || typeof window.liquidGL !== 'function') return false;
+  if (LOW_PERF.active || !startupLayersReady || lgWebCssOnly || typeof window.liquidGL !== 'function') return false;
   lgSync();
   // 几何逐镜片同步, 但**整幅只画一次** —— 一个镜片一次全屏绘制的话,
   // 18 张卡片会在同一个任务里画 18 帧, 直接把这一帧拖到几百毫秒, rAF 跟着掉。
@@ -6432,7 +6679,7 @@ function lgReveal(root) {
   const primary = (window.__liquidGLRenderer__ && !window.__liquidGLRenderer__._destroyed)
     ? window.__liquidGLRenderer__ : any;
   if (!primary) return false;
-  try { primary.render(); return true; } catch (e) { return false; }
+  try { primary.render(true); return true; } catch (e) { return false; }
 }
 
 /* §1 页面切换: 整页从下方 16px 滑到位, 300ms easeOutCubic。
@@ -6931,6 +7178,9 @@ function applyLook(patch, save = true) {
   document.body.classList.toggle('no-wave', !l.wave);
   document.body.classList.toggle('no-motion', !l.motion);
   document.body.classList.toggle('no-viz', !l.viz_on);
+  l.low_perf = normalizeLowPerf(l.low_perf);
+  if ($('#setLowPerf')) $('#setLowPerf').value = l.low_perf;
+  syncLowPerf();
   st.setProperty('--viz-h', Math.max(4, Math.min(44, +l.viz_h || 16)) + 'px');
   st.setProperty('--viz-alpha', (Math.max(15, Math.min(100, +l.viz_alpha || 85)) / 100).toFixed(2));
   const [vc1, vc2] = vizColors();
@@ -6993,10 +7243,41 @@ function pickWallpaper() {
 let backgroundReady = Promise.resolve();
 let backgroundSignature = '';
 let wallpaperVideo = null;
+let wallpaperFrame = null;
+/* [本地补丁] 只有确认最上层壁纸铺满且完全不透明，才把其后的光斑/颗粒/背景频谱
+   标成不可见并停掉它们的绘制。带透明通道的 PNG 继续保留原来的叠色，不凭扩展名猜。 */
+let opaqueBackdrop = false, bgOpaque = false, bgOpaqueSig = '';
+function setOpaqueBackdrop(on) {
+  on = !!on;
+  if (opaqueBackdrop === on) return;
+  opaqueBackdrop = on;
+  document.body.classList.toggle('opaque-bg', on);
+}
+function inspectOpaqueStill(im, signature) {
+  if (backgroundSignature !== signature || !im.isConnected) return;
+  let c = null;
+  try {
+    const w = im.naturalWidth, h = im.naturalHeight;
+    if (!w || !h) return;
+    c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const x = c.getContext('2d', { willReadFrequently: true });
+    if (!x) return;
+    x.drawImage(im, 0, 0);
+    const px = x.getImageData(0, 0, w, h).data;
+    for (let i = 3; i < px.length; i += 4) if (px[i] !== 255) return;
+    bgOpaque = true; bgOpaqueSig = signature;
+    if (backgroundSignature === signature && bgPic.classList.contains('fit-cover')) setOpaqueBackdrop(true);
+  } catch (e) {
+    // 画布不可读/内存不足时退回原样，不把未验证的图片当作不透明。
+  } finally {
+    if (c) { c.width = 0; c.height = 0; }
+  }
+}
 
 function resumeWallpaper() {
   const video = wallpaperVideo;
-  if (!video || !video.paused || video.error || document.hidden) return;
+  if (LOW_PERF.active || !video || !video.paused || video.error || document.hidden) return;
   video.play().catch(err => {
     if (video !== wallpaperVideo || err.name === 'AbortError') return;
     // 有些桌面 WebView 要等第一次点击或按键才允许自动播放。
@@ -7013,11 +7294,39 @@ window.addEventListener('keydown', resumeWallpaper, true);
 
 function stopWallpaper() {
   const video = wallpaperVideo;
-  if (!video) return;
+  const frame = wallpaperFrame;
   wallpaperVideo = null;
-  video.pause();
-  video.removeAttribute('src');
-  video.load();
+  wallpaperFrame = null;
+  if (video) {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
+  if (frame) frame.remove();
+}
+/* 动态壁纸也属于动画：低档暂停视频解码；网页壁纸卸载到 about:blank，不能只藏起来让
+   iframe 里的 rAF / 视频 / CSS 动画继续空转。静态封面留在底下；正常档再从原地址恢复。 */
+function pauseLowPerfWallpaper() {
+  const video = wallpaperVideo;
+  if (video && !video.paused) video.pause();
+  const fr = wallpaperFrame;
+  if (fr && fr.isConnected && fr.dataset.ddSrc) {
+    fr.style.visibility = 'hidden';
+    fr.src = 'about:blank';
+  }
+}
+function resumeLowPerfWallpaper() {
+  if (LOW_PERF.active) return;
+  resumeWallpaper();
+  const fr = wallpaperFrame, want = fr && fr.dataset.ddSrc;
+  if (!fr || !fr.isConnected || !want) return;
+  fr.style.visibility = 'hidden';
+  fr.addEventListener('load', () => {
+    if (fr !== wallpaperFrame || !fr.isConnected || LOW_PERF.active) return;
+    fr.style.visibility = '';
+    if (startupLayersReady) lgRecaptureSoon(0);
+  }, { once: true });
+  fr.src = want;
 }
 
 // 某些解码器在循环时会反复跳回第 0 秒。只有检测到这种情况才改用重新加载循环。
@@ -7081,6 +7390,7 @@ function applyBackground(retryVideo = false) {
   // 退出网页壁纸时不在这里恢复：等下面新背景解码/出帧后再重建，免得镜片先露出旧快照。
   if (webDir) lgSetWebWallpaper(true);
   const signature = JSON.stringify([key, src, video, webDir, stillSrc]);
+  setOpaqueBackdrop(!!key && !video && !webDir && fit === 'cover' && bgOpaque && bgOpaqueSig === signature);
   bgPic.classList.toggle('drift', !!key && !live && !video && !webDir);
   wallText.apply(signature !== backgroundSignature || !!retryVideo, fit, blur);
   if (signature === backgroundSignature && !retryVideo) {
@@ -7091,6 +7401,7 @@ function applyBackground(retryVideo = false) {
     return;
   }
   backgroundSignature = signature;
+  if (bgOpaqueSig !== signature) { bgOpaque = false; bgOpaqueSig = ''; }
   stopWallpaper();
   bgPic.replaceChildren();
   backgroundReady = Promise.resolve();
@@ -7121,13 +7432,15 @@ function applyBackground(retryVideo = false) {
     fr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
     fr.allow = 'autoplay; fullscreen';
     const frameReady = waitForMedia(fr, 'load').then(loaded => {
-      if (loaded && fr.isConnected) {
+      if (loaded && fr.isConnected && !LOW_PERF.active) {
         fr.style.visibility = '';
         if (startupLayersReady) lgRecaptureSoon(0);
       }
       return loaded;
     });
-    fr.src = wewebUrl(webDir);
+    wallpaperFrame = fr;
+    fr.dataset.ddSrc = wewebUrl(webDir);
+    fr.src = LOW_PERF.active ? 'about:blank' : fr.dataset.ddSrc;
     bgPic.appendChild(fr);
     backgroundReady = Promise.race([
       previewReady.then(loaded => loaded || frameReady),
@@ -7176,6 +7489,7 @@ function applyBackground(retryVideo = false) {
     bgPic.appendChild(im);
     backgroundReady = im.decode().then(() => {
       if (live && backgroundSignature === signature) wallText.decoded(im, key);
+      if (backgroundSignature === signature) inspectOpaqueStill(im, signature);
     }).catch(() => {
       if (im.isConnected) toast('背景读不出来：' + key);
     });
@@ -7299,7 +7613,7 @@ $('#weListBtn').onclick = async () => {
   list.classList.toggle('hidden');
   if (!list.classList.contains('hidden')) {
     weSetFold(false);            // 点「换一张」时如果列表是收起的, 先展开(见下面的收缩按钮)
-    list.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    list.scrollIntoView({ block: 'nearest', behavior: LOW_PERF.active ? 'auto' : 'smooth' });
   }
 };
 $('#weTheme').onclick = () => {
@@ -7330,7 +7644,7 @@ $('#weFoldBtn').onclick = () => {
   weSetFold(!collapsed, true);                              // 翻过来, 并记住
   if (collapsed) {                                          // 刚展开: 滚到看得见
     const list = $('#weList');
-    if (list && !list.classList.contains('hidden')) list.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (list && !list.classList.contains('hidden')) list.scrollIntoView({ block: 'nearest', behavior: LOW_PERF.active ? 'auto' : 'smooth' });
   }
 };
 (function () {
@@ -7459,6 +7773,7 @@ async function prepareAppearance() {
   } catch (e) { }
   applyLook({}, false);
   await loadConfig();
+  startLowPerfWatch();
   if (S.look.bg_kind === 'wallpaper') await loadWe();
   await backgroundReady;
 }

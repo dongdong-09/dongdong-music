@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build'
-COPY = ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md')
+COPY = ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py', 'icon.ico', 'CHANGELOG.md')
 LOOK = {
     'accent': 265, 'glass': 31, 'frost': 22, 'wave': True, 'motion': True,
     'bg_kind': 'wallpaper', 'bg_image': '', 'bg_dim': 0, 'bg_blur': 0, 'bg_fit': 'cover',

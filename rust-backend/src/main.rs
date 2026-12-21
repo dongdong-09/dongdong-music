@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod config;
 mod http_util;
+mod performance;
 mod playlists;
 mod proxy;
 mod web;
@@ -500,6 +501,7 @@ async fn run() -> Result<(), String> {
         .route("/api/changelog", get(web::changelog))
         .route("/api/assetver", get(web::assetver))
         .route("/api/config", get(web::get_config).post(web::update_config))
+        .route("/api/performance", get(performance::status))
         .route("/api/pl", get(playlists::overview))
         .route("/api/pl/songs", get(playlists::songs))
         .route("/api/pl/export", get(playlists::export))

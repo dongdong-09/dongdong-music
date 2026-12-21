@@ -9,6 +9,8 @@
 
 > **2026-12-21 · v1.4.2 窗口外壳升级。** 默认窗口外壳由 Microsoft Edge 改为 Chromium 内核的 Google Chrome `--app` 窗口，使用独立 `runtime\chromium-profile`，关闭隔离窗口用不到的扩展、同步和后台服务并合并同站渲染进程。实测进程数和私有内存明显低于 Edge；托盘隐藏/叫回、原生标题栏染色、X / Alt+F4 / Ctrl+W 后台续播、液态玻璃与在线引擎保持。只有机器上没有 Chromium / Chrome 时才回退 Edge，也可用环境变量 `DD_BROWSER` 显式指定 Chromium 内核可执行文件。同版还优化了推荐页悬停性能并去掉了卡片外投影。
 
+> **2026-12-21 · v1.4.2 低性能模式。** 设置里新增 `低性能模式`（默认自动，可手动开启或关闭）。自动档仅在检测到仅集成显卡或**其他应用进入全屏**时开启，条件消失自动恢复；手动开启不依赖检测结果。开启后直接关闭播放器主界面的高斯/背景模糊、玻璃折射、动画、过渡和逐帧重绘：液态玻璃渲染器卸载、频谱与进度补帧停止、动态视频壁纸暂停、网页壁纸 iframe 卸载；播放、暂停、拖动、歌词和正常档的毛玻璃外观均保留。独立原生桌面歌词窗与普通动态 GIF/WebP 图片自身循环不随该开关改变。实测见 [CHANGELOG.md](CHANGELOG.md) 的「低性能模式：直接关闭模糊与动画」。
+
 ## v1.4.2 在线搜索与解析（go 引擎）
 
 - **先元数据、后按需解析**：搜索只取 go sidecar 的歌曲元数据（歌名、歌手、专辑、时长、封面、平台与不透明 id/extra），不再为每一行预先解析直链。列表先显示；点播、下载、收藏/歌单重开或手动选源时才进入受控解析队列；滚动预取只有低优先级，显式点播可插队。
@@ -96,6 +98,12 @@
 - 液态玻璃外观 + 背景跟歌律动，玻璃强度/模糊度/律动/动画都能在设置里关掉（省电或者嫌晃眼）
 
 ## 快速开始
+
+### 下载发行版（Windows x64）
+
+到 [GitHub Releases v1.4.2](https://github.com/dongdong-09/dongdong-music/releases/tag/v1.4.2) 下载 `dongdong-music-1.4.2-x64-exe.zip`。整个压缩包解压后，双击文件夹里的 `冬冬音乐.exe`（或 `启动 冬冬音乐.bat`）；停止时用 `停止 冬冬音乐.bat` 或托盘菜单的退出。发行包已带 Rust 主程序、内部 Python 兼容进程源码及官方 go-music-dl，首次运行会创建自己的 `runtime` 和下载目录。
+
+发行包是当前混合架构的 Windows x64 程序，**不是免依赖的 PyInstaller 单文件**：目标电脑仍需自备 `python`（可加入 PATH，或用 `DD_PYTHON` 指向解释器）和 `requirements.txt` 里的依赖，以及 Chromium / Google Chrome（缺失时回退 Edge）。只下载单独的 `dongdong-music-1.4.2-x64.exe` 可用于查看或更新 Rust 主程序，单独拿走它不会构成可运行的完整包。
 
 ### 直接使用（当前默认 Rust 入口）
 
@@ -265,6 +273,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\rust-backend\build.ps1
 
 输出 `build\rust\dd-music-rs.exe`。go 组件是随项目保存的官方发布二进制：`build\go\music-dl.exe`（v1.1.11，SHA-256 `3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE`，官方 zip `5FE2540A6B8FA6C550C00794BE2265AC9B247048C0A968C4ACAE7EF15A761D16`）；同目录的 `LICENSE`（AGPL-3.0）及来源说明必须随二进制保留。只有回滚 `legacy_musicdl` 才需要本机原有旧 Python 依赖。`tools\make_exe.py`、`make_release.py` 是历史维护脚本，不是默认入口。
 
+当前 Windows x64 发行包由下面的脚本暂存并压缩；脚本不读取本机配置，而是从全新的最小配置开始，由程序自动补默认值。输出到被 Git 忽略的 `dist\`，同时生成完整包、独立 Rust exe 和校验清单：
+
+```powershell
+python -X utf8 tools\make_windows_release.py
+```
+
+脚本只接受已构建的 `build\rust\dd-music-rs.exe` 并核对 `build\go\music-dl.exe` 的官方哈希，不会把 `runtime`、`cache`、下载内容、用户歌单、Cookie 或截图装进压缩包。发行包保留 AGPL-3.0 许可和来源文件。
+
 **源码仓库说明**：Git 跟踪 Rust / Python / 前端源码、测试、构建脚本以及 `build\go` 下的 AGPL 许可和来源文本；`/build/` 下的可执行文件与 `rust-backend\target` 是本地构建产物，按 `.gitignore` 不提交到仓库。克隆源码后需运行上面的脚本构建 Rust，并把官方 go-music-dl v1.1.11 发布包中的 `music-dl.exe`、`LICENSE`、`README.md`、版本记录放入 `build\go`；本机发布目录已经具备这些文件，不需要重新下载。
 
 ## 验收脚本
@@ -329,7 +345,7 @@ v1.4.2 起默认在线组件分发 [go-music-dl / go-music-lib](https://github.c
 
 完整版（每个版本、每个分组）在 [CHANGELOG.md](CHANGELOG.md)，软件「关于」页里也能直接看。
 
-- **1.4.2（2026-12-21）** —— 默认入口切到 Rust 主程序并保留隐藏 Python 兼容进程，修复冷启动探测空等；在线搜索/解析改用本机 go-music-lib v1.1.11 sidecar：元数据优先、受控解析、并发去重、试听拒绝、百余秒短版透明替补、真实 Range 取流与完整下载、go 歌词与 Cookie 热同步，默认不再导入 musicdl，显式回滚保留；默认窗口升级为独立配置、精简后台的 Chromium / Google Chrome `--app`，修复网页壁纸实时磨砂；推荐页卡片悬停减少掉帧与首次卡顿尖峰，并去掉悬停外投影，保留弹簧抬升、粉光和液态折射。完整更新见 [CHANGELOG.md](CHANGELOG.md)。
+- **1.4.2（2026-12-21）** —— 默认入口切到 Rust 主程序并保留隐藏 Python 兼容进程，修复冷启动探测空等；在线搜索/解析改用本机 go-music-lib v1.1.11 sidecar：元数据优先、受控解析、并发去重、试听拒绝、百余秒短版透明替补、真实 Range 取流与完整下载、go 歌词与 Cookie 热同步，默认不再导入 musicdl，显式回滚保留；默认窗口升级为独立配置、精简后台的 Chromium / Google Chrome `--app`，修复网页壁纸实时磨砂；新增自动/手动低性能模式，直接关闭主窗口的模糊、玻璃折射和动画并停止逐帧重绘，保留播放与歌词同步；推荐页卡片悬停减少掉帧与首次卡顿尖峰，并去掉悬停外投影，保留弹簧抬升、粉光和液态折射。完整更新见 [CHANGELOG.md](CHANGELOG.md)。
 - **1.4.0** —— 独立置顶桌面歌词（四种材质、四套配色、实时模糊 / Haze、快捷设置）+ 界面「Aa 调字」+ 手动切换播放源；
   搜索改为元数据优先、先在界面列出再按需解析直链，各源结果分别保留；修了酷狗试听冒充整首、搜到却拿不到直链的歌被丢掉。
 - **1.4.1** —— 修复关闭播放器页面后音乐停止：原生标题栏 X、`Alt+F4`、`Ctrl+W` 改为隐藏原窗口，页面、队列、音频和桌面歌词同步继续运行；托盘叫回原窗口与原进度，彻底退出时清理隐藏窗口。

@@ -23,7 +23,9 @@ pub fn defaults(root: &Path) -> Value {
             "accent": 265, "glass": 100, "wave": true, "motion": true,
             "bg_kind": "none", "bg_image": "", "bg_dim": 45, "bg_blur": 0, "bg_fit": "cover",
             "we_mode": "current", "we_pick": "", "viz_on": true, "viz_color": "theme",
-            "viz_c1": "#ff5c8a", "viz_c2": "#8b5cf6", "viz_h": 16, "viz_gain": 120, "viz_alpha": 85
+            "viz_c1": "#ff5c8a", "viz_c2": "#8b5cf6", "viz_h": 16, "viz_gain": 120, "viz_alpha": 85,
+            // 低性能模式：auto=核显或别的应用全屏时自动启用；on/off=用户明确选择。
+            "low_perf": "auto"
         }
     })
 }

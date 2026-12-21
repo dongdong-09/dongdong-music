@@ -420,6 +420,17 @@
             <label class="field"><input id="setWave" type="checkbox" checked> 背景随音乐律动</label>
             <label class="field"><input id="setMotion" type="checkbox" checked> 界面过渡动画</label>
           </div>
+          <div class="row low-perf-row">
+            <label class="field" for="setLowPerf"><b>低性能模式</b>
+              <select id="setLowPerf" class="num">
+                <option value="auto">自动（推荐）</option>
+                <option value="on">始终开启</option>
+                <option value="off">关闭</option>
+              </select>
+            </label>
+            <span id="lowPerfState" class="low-perf-state" role="status" aria-live="polite" data-mode="standby">正在检测显卡与全屏状态…</span>
+          </div>
+<div class="muted low-perf-help">自动档在电脑只有集成显卡，或检测到其他应用正在全屏运行时启用；带独立显卡的混合显卡电脑不会仅因有核显而自动降档。开启后直接关闭模糊与动画：玻璃、弹窗和装饰不再模糊，液态玻璃与动态壁纸停止渲染，频谱、律动、转场和装饰动画全部停下，不持续重绘。主题、歌曲播放、歌词与进度同步及全部操作保留；切回正常档后恢复原有模糊和动画。选择“关闭”可覆盖自动检测，选择“始终开启”可随时手动切换。</div>
           <div class="muted" style="margin:2px 0 6px">音乐律动条是单独一层，不管用哪种背景（默认 / 自定义 / Wallpaper Engine）都能显示，颜色也能自己调。</div>
           <div class="row">
             <label class="field"><input id="setViz" type="checkbox"> 显示律动条</label>

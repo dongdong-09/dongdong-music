@@ -63,6 +63,41 @@ button { cursor: pointer; border: 0; background: none; }
 svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .hidden { display: none !important; }
 .muted { color: var(--ink-mute); font-size: 12.5px; }
+/* 设置 · 低性能模式：自动检测结果直接显示在选择器旁，无需保存后再找状态。 */
+.low-perf-row {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 8px 0 6px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .035);
+}
+.low-perf-row .field { color: var(--ink); }
+.low-perf-row .field b { font-weight: 600; letter-spacing: .02em; }
+.low-perf-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-dim);
+  overflow-wrap: anywhere;
+}
+.low-perf-state::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-mute);
+}
+.low-perf-state[data-mode="on"] { color: #b8f5de; }
+.low-perf-state[data-mode="on"]::before { background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, .55); }
+.low-perf-state[data-mode="off"]::before { background: var(--ink-mute); }
+.low-perf-help { margin: 0 0 10px; line-height: 1.65; }
 .pad { padding: 16px; }
 .grow { flex: 1 1 auto; }
 .wide { width: 100%; }
@@ -334,7 +369,10 @@ body.liquid-on .topic,
 .icon.big svg { width: 21px; height: 21px; }
 .icon.big:hover { transform: scale(1.07); box-shadow: 0 14px 30px rgba(139, 92, 246, .5); }
 .icon.big:active { transform: scale(.93); }
-body.playing .icon.big { transition: transform .2s var(--spring), box-shadow .12s linear, background .28s var(--ease), color .2s; box-shadow: 0 10px 26px rgba(139, 92, 246, .38), 0 0 0 calc(2px + var(--bass, 0) * 14px) rgba(139, 92, 246, .14); }
+ /* [本地补丁] 低频脉冲已经由 JS 平滑(V.bass), 不再给由 --bass 驱动的光晕挂 CSS 过渡:
+    否则每帧目标都在变, 0.12s 的过渡永远跑不完(实测会持续重画整块 box-shadow)。
+    0 0 0 光晕本身仍实时跟低频, 悬停/按压的 transform/背景/文字颜色过渡不变。 */
+ body.playing .icon.big { transition: transform .2s var(--spring), background .28s var(--ease), color .2s; box-shadow: 0 10px 26px rgba(139, 92, 246, .38), 0 0 0 calc(2px + var(--bass, 0) * 14px) rgba(139, 92, 246, .14); }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; }
 
 .srcbar { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
@@ -657,6 +695,39 @@ body.no-motion *, body.no-motion *::before, body.no-motion *::after {
 }
 body.no-wave #vis { display: none; }
 
+/* ---------------- 低性能模式：关掉模糊与动画，不是降帧继续画 ----------------
+   body.low-perf 由系统检测/手动设置切换，和用户的「动效」偏好相互独立。
+   覆盖所有元素和伪元素（含内联样式和库产生的节点）；正常档没有这个类，全部保持原样。 */
+body.low-perf,
+body.low-perf *,
+body.low-perf *::before,
+body.low-perf *::after,
+body.low-perf *::backdrop {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+  filter: none !important;
+  -webkit-filter: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* 上面三条面板的规则用 ID + !important 单独加厚过玻璃，特异性高于通用覆盖；这里同级压回 0。 */
+body.low-perf #lyricsPane.glass,
+body.low-perf #qDrawer.glass,
+body.low-perf #ctxMenu {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* 不再绘制的装饰层一起撤掉：频谱/底部律动由 JS 停循环，这里保证连旧帧也不显示；
+   磨砂颗粒是模糊玻璃的材质层，全屏泛光则只是一层高斯模糊封面。 */
+body.low-perf #vis,
+body.low-perf #fsVis,
+body.low-perf .viz-wrap,
+body.low-perf .fs-glow,
+body.low-perf .glass > .frost { display: none !important; }
+/* 暂停/卸载中的网页壁纸不能露成黑块：保留底下的静态封面，正常档加载完才显示 iframe。 */
+body.low-perf .bg-pic > iframe { visibility: hidden !important; }
+
 /* ============================================================
    动画增强: 实心图标 / 微交互 / 律动联动
    ============================================================ */
@@ -716,14 +787,27 @@ svg.pop { animation: iconPop .34s var(--spring) both; }
 .nav-item svg { transition: transform .3s var(--spring), color .25s var(--ease); }
 .nav-item:hover svg { transform: translateX(2px) scale(1.08); }
 .nav-item.active svg { transform: scale(1.06); filter: drop-shadow(0 3px 8px rgba(139, 92, 246, .5)); }
-.nav-item.active { animation: navGlow 3.6s var(--ease-soft) infinite; }
-@keyframes navGlow {
-  0%, 100% { box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 8px 22px rgba(139, 92, 246, .22); }
-  50% { box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), 0 10px 28px rgba(236, 72, 153, .30); }
-}
+ /* [本地补丁·呼吸泛光] 原来逐帧插值 box-shadow，每帧都要重画整块阴影。
+    拆成两片固定的光晕（起始紫 / 中点粉），只交叉淡化 opacity，颜色、半径、偏移
+    和 3.6s 呼吸曲线仍是原来两端值；GPU 只合成图层，不再逐帧重新光栅化阴影。 */
+ .nav-pill::after, .nav-item.active::after {
+   content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+   will-change: opacity;
+ }
+ .nav-pill::after {
+   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 8px 22px rgba(139, 92, 246, .22);
+   animation: navGlowRest 3.6s var(--ease-soft) infinite;
+ }
+ .nav-item.active::after {
+   z-index: -1; border-radius: 13px;
+   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), 0 10px 28px rgba(236, 72, 153, .30);
+   opacity: 0; animation: navGlowWarm 3.6s var(--ease-soft) infinite;
+ }
+ @keyframes navGlowRest { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+ @keyframes navGlowWarm { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
 
 /* 播放条封面: 不再是整张图转圈, 改成随低频呼吸 + 泛光 */
-.player .cover { transition: transform .5s var(--spring), box-shadow .2s linear; }
+ .player .cover { transition: transform .5s var(--spring); }
 body.playing .player .cover { animation: coverBreath 4.6s var(--ease-soft) infinite; box-shadow: 0 8px 20px rgba(0, 0, 0, .35), 0 0 calc(10px + var(--bass, 0) * 34px) rgba(139, 92, 246, .55); }
 @keyframes coverBreath { 0%, 100% { transform: scale(1) rotate(0deg); } 50% { transform: scale(1.045) rotate(-1.5deg); } }
 body.playing .player .meta .t { background: linear-gradient(100deg, #fff 30%, #d9d3ff 50%, #fff 70%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; background-size: 220% 100%; animation: titleFlow 6s linear infinite; }
@@ -1022,10 +1106,12 @@ body.no-motion .lyric-track.swap { animation: none; }
 .bg-pic.fit-tile > img { object-fit: none; width: auto; height: auto; min-width: 100%; min-height: 100%; }
 .bg-pic::after { content: ''; position: absolute; inset: 0; background: #06060c; opacity: var(--bg-dim, .45); }
 body.bg-blur .bg-pic { filter: blur(var(--bg-blur, 6px)) saturate(1.06); transform: scale(1.07); }
-body.has-bg .bg .blob { opacity: .26; }
-body.has-bg .grain { opacity: .32; }
+  body.has-bg .bg .blob { opacity: .26; }
+  body.has-bg .grain { opacity: .32; }
+  /* 不透明铺满壁纸后面的装饰层完全不可见；保留节点/动画时钟，切回透明图或渐变时照常出现。 */
+  body.opaque-bg .bg { visibility: hidden; }
 
-/* ---- Wallpaper Engine 列表 ---- */
+  /* ---- Wallpaper Engine 列表 ---- */
 /* [本地补丁] 壁纸选择界面: 收缩 / 展开(伸缩动画)
    用 grid-template-rows 0fr<->1fr 做真正的"高度伸缩", 不用 max-height 魔法数;
    overflow 放在内层, 收起时高度真的归零, 动画两端都自然。 */

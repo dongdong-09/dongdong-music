@@ -181,7 +181,7 @@ def press_hotkey(hwnd, modifier, key):
 
 def copy_source(dst):
     dst.mkdir()
-    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md'):
+    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py', 'icon.ico', 'CHANGELOG.md'):
         shutil.copy2(ROOT / name, dst / name)
     for name in ('web', 'vendor'):
         shutil.copytree(ROOT / name, dst / name,

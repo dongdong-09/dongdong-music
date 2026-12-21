@@ -98,7 +98,7 @@ try:
     ok('Rust 发布入口存在', EXE.is_file(), f'{EXE.stat().st_size} bytes')
     digest = hashlib.sha256(EXE.read_bytes()).hexdigest().upper()
     print(f'[INFO] entry SHA256 {digest}', flush=True)
-    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md'):
+    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py', 'icon.ico', 'CHANGELOG.md'):
         shutil.copy2(ROOT / name, TMP / name)
     for name in ('web', 'vendor'):
         shutil.copytree(ROOT / name, TMP / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
