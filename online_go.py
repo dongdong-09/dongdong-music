@@ -252,6 +252,8 @@ class GoBackend:
         self._started_at = 0.0
         self._starts = 0
         self._inspect_cache = {}
+        self._vip_probe_cache = {}
+        self._vip_probe_lock = threading.Lock()
         self._stats = {
             'search_calls': 0, 'inspect_calls': 0, 'lyric_calls': 0,
             'stream_url_calls': 0, 'restarts': 0, 'errors': 0, 'last_error': '',
@@ -503,6 +505,11 @@ class GoBackend:
         extra = _extra_obj(meta.get('extra'))
         if extra:
             p['extra'] = json.dumps(extra, ensure_ascii=False, separators=(',', ':'))
+        # 仅会员优先路由会显式写 auto：官方引擎在同一次请求里按账号权益选最高
+        # 实际可用档位，逐单曲向下兼容；普通请求不改变原来的默认音质。
+        # 此参数也会经 _song_params 带给取流/下载，保证解析与交付的是同一档。
+        if str(meta.get('quality') or '').strip() == 'auto':
+            p['quality'] = 'auto'
         return p
 
     def inspect(self, meta, timeout=8.0, use_cache=True):
@@ -550,6 +557,62 @@ class GoBackend:
                 for k in [k for k, v in self._inspect_cache.items() if v[0] <= now][:150]:
                     self._inspect_cache.pop(k, None)
         return result
+
+    @staticmethod
+    def _vip_sources_from_settings(payload):
+        """只读官方引擎实际探测到的音质权益，不从昵称/历史 vipType 推断。
+
+        仅本应用支持登录且带会员音质的三个来源参与。其它来源即使把某个音质
+        标成 VIP（例如未登录的咪咕也可能有无损档），也不代表本应用用户的会员身份。
+        返回来源 id，不保存或返回任何设置正文、Cookie、账号资料。
+        """
+        options = payload.get('audioQualityOptions') if isinstance(payload, dict) else None
+        if not isinstance(options, dict):
+            return ()
+        result = []
+        for vendor, source in (('qq', 'QQMusicClient'), ('netease', 'NeteaseMusicClient'),
+                               ('kugou', 'KugouMusicClient')):
+            choices = options.get(vendor)
+            if not isinstance(choices, list):
+                continue
+            if any(isinstance(opt, dict) and opt.get('vip') is True and str(opt.get('value') or '').strip()
+                   for opt in choices):
+                result.append(source)
+        return tuple(result)
+
+    def vip_sources(self, refresh=False, max_age=120.0, timeout=8.0):
+        """返回当前引擎账号**实测可用**的会员音源（稳定顺序：QQ、网易云、酷狗）。
+
+        go-music-lib 的 /settings 会用已同步的登录态逐档探测真实可取的音质。
+        这里只解析 audioQualityOptions 中带 vip=true 的档位，不使用账号记录里的
+        旧 vipType。探测失败会抛异常，由路由层保守地按普通账号处理并回退。
+        缓存绑定 sidecar 本次启动；登录/退出导致 cookie 同步重启后自动失效。
+        """
+        self.ensure_started()
+        with self._lock:
+            stamp = (int(self._port or 0), float(self._started_at or 0))
+        now = time.monotonic()
+        with self._vip_probe_lock:
+            hit = self._vip_probe_cache.get('entry')
+            if (not refresh and hit and hit[0] == stamp and now - hit[1] < float(max_age)):
+                return tuple(hit[2])
+            try:
+                _, _, body = self._request('/settings', timeout=timeout)
+                payload = json.loads(body.decode('utf-8'))
+                if not isinstance(payload, dict):
+                    raise ValueError('settings payload is not an object')
+                sources = self._vip_sources_from_settings(payload)
+            except GoBackendError:
+                raise
+            except Exception as err:
+                self._bump('errors')
+                self._stat('last_error', f'vip-probe {type(err).__name__}')
+                raise GoBackendError(f'Vip probe failed: {type(err).__name__}') from err
+            # 探测期间 sidecar 可能重载了登录态，旧进程的结论不能写进新一代缓存。
+            with self._lock:
+                if stamp == (int(self._port or 0), float(self._started_at or 0)):
+                    self._vip_probe_cache['entry'] = (stamp, now, sources)
+            return sources
 
     @staticmethod
     def _song_params(meta):

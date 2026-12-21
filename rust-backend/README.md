@@ -4,6 +4,8 @@
 
 Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路径、窗口启动、托盘宿主及退出回收。**没有把整个 Python 项目重写为纯 Rust**：在线音源/下载/账号/桌面歌词等旧能力仍由 Rust 自己拉起的隐藏 Python 兼容工作进程承载。`app.py` 现在只是内部依赖；系统安装的 Python 也没有被卸载。
 
+> **v1.5.0（2026-12-22）版本标识同步**：会员音源优先逻辑在 Python 兼容进程和官方 sidecar 中，Rust 的请求转发与生命周期职责未变。本次同步 `src/web.rs` 的版本/构建日期为 `1.5.0 / 2026-12-22`，让公开 `/api/health`、`/api/about` 与更新检查不再显示旧的 `1.4.2`；重建后的 GUI 入口为 **1,691,136 字节**，SHA-256 `D3D37F20B0C04E07F2E2366572AC940776B7B91BAC42DE2AFA7200783A1BCD49`。历史数字保留为当时记录。
+
 > **v1.4.2（2026-12-21）补充**：Rust 入口与上述生命周期职责不变；隐藏 Python 兼容进程的在线搜索/解析已默认改接本机回环 `go-music-lib` / 官方 go-music-dl v1.1.11 sidecar，默认不再导入旧 `musicdl`。`/api/health` 的 `engine:"rust"` 仍表示公开入口，新增 `onlineEngine:"go-music-lib"`、`goVersion`、13 个在线源及 `backend` 状态；`/api/about` 同步列出实际 go 版本、AGPL-3.0 许可与回滚说明。完整返回结构及实测边界以根目录 README / CHANGELOG 为准，下文部分历史性能记录是 1.4.2 的基线。
 
 > **v1.4.2 窗口外壳升级**：公开入口和 Rust 二进制不变。窗口仍由 Python 宿主通过 Chromium 内核浏览器的 `--app` 与 `--user-data-dir=<项目>\runtime\chromium-profile` 启动，默认选 Google Chrome，真正独立的 Chromium 优先，Edge 仅作兼容回退；`/api/tray` 新增 `browser / browserPath / browserProfile` 便于核对实际引擎。窗口仍有原来的托盘隐藏、叫回和原生关窗保护。下文提到的 Edge 窗口截图、进程和验收数字是改造前的历史记录。

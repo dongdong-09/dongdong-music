@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""冬冬音乐 v1.4.2 · Windows x64 当前架构发行打包。
+"""冬冬音乐 v1.5.0 · Windows x64 当前架构发行打包。
 
 把已构建的 Rust 主程序、内部 Python 兼容进程所需源码、Web 前端和随项目的
 go-music-dl sidecar 放进干净目录，输出完整 zip、独立 Rust exe 与 SHA-256 清单。
@@ -61,7 +61,7 @@ start "" /D "%ROOT%" "%EXE%" --root="%ROOT%." --port=8765 %*
 exit /b 0
 """
 
-QUICKSTART = """冬冬音乐 v1.4.2 · Windows x64
+QUICKSTART = """冬冬音乐 v1.5.0 · Windows x64
 ================================
 
 怎么启动
@@ -78,25 +78,22 @@ QUICKSTART = """冬冬音乐 v1.4.2 · Windows x64
   - Rust 主程序负责窗口、托盘、本地接口和兼容进程托管；在线解析、下载、
     账号与桌面歌词等仍由包内 Python 兼容进程和 go-music-dl 完成。
 
-v1.4.2 更新摘要（相较 v1.4.1）
-  - Rust 成为默认入口；修复冷启动实例探测串行等待；保留后台托盘和续播。
-  - 窗口升级为 Chromium/Google Chrome 独立配置，修复网页壁纸实时磨砂，
-    推荐页卡片悬停减少掉帧并去掉外投影。
-  - 在线搜索与解析迁移到随包的 go-music-dl v1.1.11：元数据优先、受控解析、
-    并发去重、百余秒短版透明替补、Range 取流、完整下载、歌词与 Cookie 热同步。
-  - 新增低性能模式（默认自动、可手动开关）：核显主机或其他应用全屏时直接关闭
-    播放器主界面的模糊、玻璃折射、动画和逐帧重绘，保留播放、拖动与歌词同步；
-    条件消失自动恢复。独立原生桌面歌词窗不跟随该开关。
-  - 平台音乐歌单每首歌新增独立下载按钮；下载复用现有在线引擎，准备/失败有明确
-    提示，下载页持续刷新解析与下载进度。不是提取登录账号的会员原文件。
-  - 推荐页上下滚动期间冻结卡片的悬停装饰动画，停止后照常恢复；正常画质、点击、
-    液体玻璃和低性能模式保留。同版前端补丁需使用新的完整发行包，单独 exe 不含。
+v1.5.0 更新摘要（相较 v1.4.2）
+  - 已登录平台账号的会员权益由官方引擎按当前 Cookie 实测，不再只信历史 vipType。
+    实测有 QQ/网易云/酷狗会员时，原始会员源自动请求该账号实际可用的最高音质；
+    点播/下载非会员源的歌曲会先直接找时长相容的会员平台，再按 QQ→网易云→酷狗
+    的稳定顺序选择，歌单/收藏重开同样优先。普通账号与原回退链保持不变。
+  - 歌名、歌手、真实时长、完整非试听仍是硬条件；会员候选不合格不会拿来顶替。
+    手动指定播放源不会被自动换走，但手动切到会员平台时同样使用会员档。
+    下载复用解析后的真实来源与同一音质参数；退出/切号后随 sidecar 重载失效。
+  - 设置新增 vip_source_priority（默认开启）；关闭或探测失败时保守按普通账号。
+    /api/vip-source 只返回经实测的启用平台标签，不含账号资料或 Cookie。
 
 隐私与校验
   - 包内 config.json 是全新的最小配置，不含原机外观、歌单、账号或 Cookie；
     runtime、cache、下载目录和截图均未带入。
   - 发行包附带 go-music-dl 的 AGPL-3.0 许可、README 和版本记录，请保留。
-  - 校验值与完整更新见 GitHub Release v1.4.2；更多说明见 README.md、CHANGELOG.md。
+  - 校验值与完整更新见 GitHub Release v1.5.0；更多说明见 README.md、CHANGELOG.md。
 """
 
 
@@ -128,8 +125,8 @@ def main(argv=None) -> int:
     if not match:
         raise SystemExit('无法从 app.py 读取 APP_VERSION')
     ver = match.group(1)
-    if ver != '1.4.2':
-        raise SystemExit(f'此发行脚本针对 1.4.2，当前源码版本为 {ver}')
+    if ver != '1.5.0':
+        raise SystemExit(f'此发行脚本针对 1.5.0，当前源码版本为 {ver}')
     rust_exe = ROOT / 'build' / 'rust' / 'dd-music-rs.exe'
     if not rust_exe.is_file() or rust_exe.read_bytes()[:2] != b'MZ':
         raise SystemExit('缺少有效的 Rust 构建产物，请先运行 rust-backend/build.ps1')

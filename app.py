@@ -416,7 +416,7 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.4.2'
+APP_VERSION = '1.5.0'
 APP_AUTHOR = '大冬冬红色帝国'
 APP_BUILD = '2026-12-21'
 APP_UPSTREAM = 'https://github.com/guohuiyuan/go-music-dl'
@@ -462,6 +462,7 @@ def load_config():
         'online_engine': 'go',
         'go_resolve_concurrency': 2,      # 全局同时解析的曲目数，建议 1-3
         'go_auto_fallback': True,         # 指定源失败/只给短试听时，至多再查一个完整替补源
+        'vip_source_priority': True,      # 本应用已登录账号实测有会员权益时，优先用该平台的认证 VIP 音源
         # 音源搜到、但拿不到可用直链的歌: 保留成"明确不可用"的真实行(只带元数据, 不伪造地址)。
         # 关掉(false)就回到旧行为: 只有拿到直链的歌才出现在结果里
         'search_keep_unplayable': True,
@@ -625,6 +626,34 @@ GO_BOOT_LOCK = threading.RLock()
 GO_BACKEND = None
 GO_BOOTSTRAPPED = [False]
 GO_FALLBACK_SOURCES = ('MiguMusicClient', 'KuwoMusicClient', 'QianqianMusicClient')
+VIP_SOURCE_ORDER = ('QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient')
+VIP_QUALITY = 'auto'
+
+
+def _go_vip_active():
+    """返回当前确有会员音质权益的来源；关闭开关、探测失败或旧引擎一律按空处理。"""
+    if not GO_ENABLED or not bool(CONFIG.get('vip_source_priority', True)):
+        return ()
+    try:
+        be = _go_backend()
+        probe = getattr(be, 'vip_sources', None)
+        if probe is None:
+            return ()
+        found = set(probe() or ())
+        return tuple(s for s in VIP_SOURCE_ORDER if s in found)
+    except Exception as err:
+        # 不打印响应正文、Cookie 或账号信息；检测失败只回退普通选源，不影响播放。
+        log(f'  vip-source probe skipped: {type(err).__name__}')
+        return ()
+
+
+def _go_with_vip_quality(meta, source, active_vip):
+    """给真实会员来源的请求打上自动最高音质标记；不修改来源里原有的其它元数据。"""
+    if source not in (active_vip or ()):
+        return meta
+    out = dict(meta or {})
+    out['quality'] = VIP_QUALITY
+    return out
 
 
 def _go_exe_path():
@@ -2895,7 +2924,7 @@ _GO_Q_LOCK = threading.RLock()
 _GO_SCHED = {
     'cv': threading.Condition(_GO_Q_LOCK), 'heap': [], 'seq': 0,
     'queued': set(), 'inflight': set(), 'explicit': set(), 'workers': False,
-    'dropped': 0, 'resolved': 0, 'failed': 0, 'fallback_hits': 0, 'short_fallbacks': 0,
+    'dropped': 0, 'resolved': 0, 'failed': 0, 'fallback_hits': 0, 'short_fallbacks': 0, 'vip_hits': 0,
     'last': '',
 }
 _GO_MAX_QUEUE = 32
@@ -3051,14 +3080,15 @@ def _go_candidate_matches(candidate, name, singer):
     return len(shorter) >= 2 and shorter in longer
 
 
-def _go_find_fallback(name, singer, primary_duration, primary_source, short_primary=False):
+def _go_find_fallback(name, singer, primary_duration, primary_source, short_primary=False,
+                      sources=None, active_vip=()):
     """仅在用户点播/下载或短版替换时，用一次搜索 + 至多两个 inspect 找一个同歌同歌手的完整替补。"""
     lead = re.split(r'[、,，/&;；]', singer or '')[0].strip()
     query = f'{name} {lead}'.strip()
     if not query:
         return None
     dur = float(primary_duration or 0)
-    for source in GO_FALLBACK_SOURCES:
+    for source in (sources or GO_FALLBACK_SOURCES):
         if source == primary_source:
             continue
         try:
@@ -3076,6 +3106,7 @@ def _go_find_fallback(name, singer, primary_duration, primary_source, short_prim
                     continue
             elif dur > 0 and got_dur > 0 and abs(got_dur - dur) > 12:
                 continue
+            cand = _go_with_vip_quality(cand, source, active_vip)
             try:
                 res = _go_backend().inspect(cand)
             except Exception as err:
@@ -3122,35 +3153,79 @@ def _go_resolve_one(sid, explicit=False):
     if not meta:
         _go_mark_failed(sid, explicit, '这条缺少可解析的歌曲标识')
         return None
-    label = SOURCE_LABELS.get(source, source)
-    try:
-        be = _go_backend()
-        result = be.inspect(meta)
-    except Exception as err:
-        log(f'  go inspect {sid} failed: {type(err).__name__}: {str(err)[:160]}')
-        _go_mark_failed(sid, explicit, f'{label} 解析失败，请稍后重试')
-        return None
-    valid = bool(result.get('valid') and not result.get('preview_only'))
-    dur = int(meta.get('durationS') or 0)
-    short_susp = valid and dur > 0 and dur <= 150 and source in ('QQMusicClient', 'NeteaseMusicClient')
+    # 会员权益来自引擎对当前登录态的真实音质探测；账号退出/切换会重启 sidecar，
+    # 缓存随之失效。只有探测明确通过的来源才使用 auto（按权益选最高实际可取档）。
+    active_vip = _go_vip_active()
+    vip_primary = source in active_vip
     auto_fallback = bool(CONFIG.get('go_auto_fallback', True)) and explicit
+    vip_route = bool(active_vip and CONFIG.get('go_auto_fallback', True))
+    if not explicit and vip_route and not vip_primary:
+        # 非会员源的预取不抢先固化普通音质；留给点播/下载时直接走会员源。
+        _go_mark_failed(sid, False, '点播时优先尝试已登录的会员音源')
+        return None
+    meta = _go_with_vip_quality(meta, source, active_vip)
+    label = SOURCE_LABELS.get(source, source)
+    dur = int(meta.get('durationS') or 0)
     song = None
     hit_source = source
+    pre_vip_attempted = False
+    # 非会员源点播/下载：先直接找已确认有会员权益的平台，成功就不去解析普通源。
+    # 手动选源走 _go_manual_playback_song，不受这段自动优先逻辑覆盖。
+    if vip_route and not vip_primary:
+        pre_vip_attempted = True
+        alt = _go_find_fallback(meta.get('name'), meta.get('singer'), dur, source,
+                                short_primary=(dur > 0 and dur <= 150
+                                               and source in ('QQMusicClient', 'NeteaseMusicClient')),
+                                sources=active_vip, active_vip=active_vip)
+        if alt is not None:
+            song, hit_source = alt, alt.source
+    result = None
+    valid = False
+    short_susp = False
+    if song is None:
+        try:
+            be = _go_backend()
+            result = be.inspect(meta)
+        except Exception as err:
+            log(f'  go inspect {sid} failed: {type(err).__name__}: {str(err)[:160]}')
+            _go_mark_failed(sid, explicit, f'{label} 解析失败，请稍后重试')
+            return None
+        valid = bool(result.get('valid') and not result.get('preview_only'))
+        short_susp = valid and dur > 0 and dur <= 150 and source in ('QQMusicClient', 'NeteaseMusicClient')
     if valid and not short_susp:
         song = GoTrack(meta, source, result)
-    else:
+    elif song is None:
         # 指定平台无效/只给试听，或明确是 QQ/网易的百余秒短版：至多找一次完整替补。
         if auto_fallback:
-            alt = _go_find_fallback(meta.get('name'), meta.get('singer'), dur, source, short_primary=short_susp)
+            alt = None
+            # 原始会员源不可用时先试其它会员源；原始非会员源若已在前面试过会员源，
+            # 这里不再重复搜索，转而走原来的普通替补。
+            if active_vip and not pre_vip_attempted:
+                alt = _go_find_fallback(meta.get('name'), meta.get('singer'), dur, source,
+                                        short_primary=short_susp, sources=active_vip,
+                                        active_vip=active_vip)
             if alt is not None:
                 song, hit_source = alt, alt.source
                 with _GO_Q_LOCK:
                     _GO_SCHED['fallback_hits'] += 1
                     if short_susp:
                         _GO_SCHED['short_fallbacks'] += 1
+            if song is None:
+                alt = _go_find_fallback(meta.get('name'), meta.get('singer'), dur, source,
+                                        short_primary=short_susp)
+                if alt is not None:
+                    song, hit_source = alt, alt.source
+                    with _GO_Q_LOCK:
+                        _GO_SCHED['fallback_hits'] += 1
+                        if short_susp:
+                            _GO_SCHED['short_fallbacks'] += 1
         if song is None and valid and explicit:
             # 替补没找到时，完整的短版仍可播放，但明确标 shortVersion；不谎称完整原曲。
             song = GoTrack(meta, source, result)
+    else:
+        # 非会员源直接命中会员替补时，计入既有替补命中诊断。
+        with _GO_Q_LOCK:
+            _GO_SCHED['fallback_hits'] += 1
     if song is None:
         reason = '平台只返回较短版本，点播时再确认完整音频' if (valid and not explicit) else _go_reason_text(result, label)
         _go_mark_failed(sid, explicit, reason)
@@ -3167,8 +3242,12 @@ def _go_resolve_one(sid, explicit=False):
             out = dict(item)
         with _GO_Q_LOCK:
             _GO_SCHED['resolved'] += 1
+            if hit_source in active_vip:
+                _GO_SCHED['vip_hits'] = int(_GO_SCHED.get('vip_hits') or 0) + 1
             _GO_SCHED['last'] = f'{sid}: {hit_source} {song.ext}'
-        log(f'  go resolved {sid}: {SOURCE_LABELS.get(hit_source, hit_source)} {song.ext} {song.file_size}' + (' [fallback]' if hit_source != source else ''))
+        log(f'  go resolved {sid}: {SOURCE_LABELS.get(hit_source, hit_source)} {song.ext} {song.file_size}'
+            + (' [fallback]' if hit_source != source else '')
+            + (' [vip-source]' if hit_source in active_vip else ''))
         return out
     except Exception as err:
         log(f'  go apply resolution {sid} failed: {type(err).__name__}: {str(err)[:160]}')
@@ -3773,7 +3852,11 @@ def _go_manual_playback_song(source, name, singer, duration_s=0, log_result=True
     except Exception:
         dur = 0.0
     key = item_key(name, singer)
-    cache_key = (source, key, int(round(dur / 3.0)) if dur else 0)
+    # 手动指定平台仍然只在本平台内选源，但若该平台已确认有会员权益，同一次
+    # inspect/取流要请求账号实际可用的最高档，不能继续固化到普通默认音质缓存。
+    active_vip = _go_vip_active()
+    quality_tag = VIP_QUALITY if source in active_vip else ''
+    cache_key = (source, key, int(round(dur / 3.0)) if dur else 0, quality_tag)
     with MANUAL_SOURCE_LOCK:
         hit = MANUAL_SOURCE_CACHE.get(cache_key)
         if hit and time.time() - hit[0] < MANUAL_SOURCE_CACHE_TTL:
@@ -3806,6 +3889,7 @@ def _go_manual_playback_song(source, name, singer, duration_s=0, log_result=True
             elif abs(dur - got_dur) > 12:
                 continue
         try:
+            cand = _go_with_vip_quality(cand, source, active_vip)
             res = _go_backend().inspect(cand)
         except Exception as err:
             log(f'  playback-source {label}: 解析失败 {type(err).__name__}')
@@ -4326,6 +4410,7 @@ def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
     lead = re.split(r'[、,，/&;；]', singer or '')[0].strip()
     query = f'{name} {lead}'.strip()
     sources = ('MiguMusicClient', 'KuwoMusicClient', 'NeteaseMusicClient', 'QQMusicClient', 'KugouMusicClient')
+    active_vip = _go_vip_active()
 
     def one(src):
         try:
@@ -4352,8 +4437,28 @@ def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
         distance = abs(dur - got) if dur and got else 1e9
         return (distance, sources.index(src), row.get('rank') or 0)
 
-    candidates.sort(key=score)
-    src, row = candidates[0]
+    chosen = None
+    if active_vip:
+        # 会员平台优先只限时长相容的真实录音；没有合适的会员候选才回归原来的
+        # 最接近时长排序，避免为了“用会员”播成现场版、翻唱或另一段录音。
+        def vip_ok(pair):
+            cs, cr = pair
+            if cs not in active_vip:
+                return False
+            got = float(cr.get('durationS') or 0)
+            return not (dur and got and abs(dur - got) > 12)
+
+        usable_vip = [p for p in candidates if vip_ok(p)]
+        if usable_vip:
+            usable_vip.sort(key=lambda p: (abs(dur - float(p[1].get('durationS') or 0))
+                                           if dur and p[1].get('durationS') else 1e9,
+                                           active_vip.index(p[0]), p[1].get('rank') or 0))
+            chosen = usable_vip[0]
+    if chosen is None:
+        candidates.sort(key=score)
+        chosen = candidates[0]
+    src, row = chosen
+    row = _go_with_vip_quality(row, src, active_vip)
     sid = nextid('s')
     if origin_cover:
         _remember_cover(sid, origin_cover)
@@ -4361,7 +4466,8 @@ def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
     item = song_to_item(track, src, sid)
     # reopen 本身是用户动作：直接以显式优先级进入队列，不预解析无关候选。
     _go_enqueue_resolve([sid], explicit=True)
-    log(f'  reopen {name!r} -> go {SOURCE_LABELS.get(src, src)} metadata {sid}')
+    log(f'  reopen {name!r} -> go {SOURCE_LABELS.get(src, src)} metadata {sid}'
+        + (' [vip-priority]' if src in active_vip else ''))
     with ST.lock:
         return 'net', dict(ST.items.get(sid) or item)
 
@@ -6510,6 +6616,15 @@ class Handler(BaseHTTPRequestHandler):
                                    'engine': eng.get('engine', 'go-music-lib'), 'engineLabel': eng.get('engineLabel', ''),
                                    'goVersion': _online_go.BACKEND_VERSION if GO_ENABLED else '',
                                    'backend': eng})
+            if route == '/api/vip-source':
+                # 只报告是否有经引擎实测的会员音源与平台标签，不返回账号、Cookie、
+                # 昵称或设置正文。未确认时不推断；前端无需依赖此接口即可自动生效。
+                enabled = bool(CONFIG.get('vip_source_priority', True))
+                active = _go_vip_active()
+                return self._json({
+                    'ok': True, 'enabled': enabled, 'active': bool(active),
+                    'sources': [{'id': s, 'label': SOURCE_LABELS.get(s, s)} for s in active],
+                })
             if route == '/api/sources':
                 return self._json({'sources': source_catalog(), 'picked': CONFIG.get('music_sources') or COMMON_SOURCES,
                                    'size': CONFIG.get('search_size_per_source', 5)})
