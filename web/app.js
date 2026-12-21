@@ -7634,6 +7634,46 @@ function rgbHue(rgb) {
   return Math.round((h * 60 + 360) % 360);
 }
 
+/* ---------------- 推荐页：滚动期间冻结悬停动画 ----------------
+   指针停在推荐卡片上滚动时，卡片会逐张从指针下经过。若此时让 :hover 生效，
+   每换一张就同时启动外壳上浮/放大、emoji 旋转和伪元素泛光；卡片离开指针时
+   又开始反向回弹，于是卡片跟着滚动的同时还要追一段正在过渡的 CSS 状态，出现
+   “卡顿/延迟”的拖尾观感。液体玻璃的逐帧几何由 lgTick/liquidGL 负责，不在
+   这里动它；这里只维护一个视图级状态，CSS 在状态期间冻结装饰性的悬停动画。
+   滚轮先于滚动发生，所以 wheel 阶段就加类，避免第一张卡片先卡一下；边界上
+   根本没有位移的滚轮不触发。滚动停止（含惯性）后再留 140ms 静止期才解冻，
+   解冻后指针下的卡片可以完整、正常地展示悬停效果，点击功能全程不受影响。 */
+const RECO_SCROLL_REST_MS = 140;
+let recoScrollTimer = 0;
+function recoViewForEvent(e) {
+  const t = e && e.target;
+  const el = t && t.nodeType === 1 ? t : t && t.parentElement;
+  const view = el && el.closest ? el.closest('#view-reco') : null;
+  return view || null;
+}
+function holdRecoScrollMotion(view) {
+  if (!view) return;
+  view.classList.add('is-scrolling');
+  clearTimeout(recoScrollTimer);
+  recoScrollTimer = setTimeout(() => {
+    recoScrollTimer = 0;
+    view.classList.remove('is-scrolling');
+  }, RECO_SCROLL_REST_MS);
+}
+document.addEventListener('wheel', e => {
+  if (e.ctrlKey || e.defaultPrevented || !e.deltaY) return;
+  const view = recoViewForEvent(e);
+  if (!view) return;
+  const max = view.scrollHeight - view.clientHeight;
+  // 已经在顶/底又继续往外滚：没有位移，不应关掉原本正常的悬停反馈。
+  if (max <= 1 || (e.deltaY < 0 && view.scrollTop <= .5) || (e.deltaY > 0 && view.scrollTop >= max - .5)) return;
+  holdRecoScrollMotion(view);
+}, { capture: true, passive: true });
+document.addEventListener('scroll', e => {
+  // scroll 不冒泡，但会在捕获阶段经过 document；拖动滚动条/键盘/程序滚动也走这里。
+  if (e.target && e.target.id === 'view-reco') holdRecoScrollMotion(e.target);
+}, { capture: true, passive: true });
+
 /* ---------------- 设置页绑定 ---------------- */
 $('#accentSwatches').innerHTML = ACCENT_PRESETS.map(h =>
   `<i class="swatch" data-h="${h}" title="${h}°" style="background:linear-gradient(135deg,hsl(${h} 72% 62%),hsl(${(h + 62) % 360} 78% 60%))"></i>`).join('');

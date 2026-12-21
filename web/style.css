@@ -783,6 +783,28 @@ svg.pop { animation: iconPop .34s var(--spring) both; }
 .topic:hover::before { will-change: transform, opacity; }
 .topic:hover .tq { opacity: 1; }
 
+/* [本地补丁·滚动时冻结悬停动画] 滚轮/触控板滑动时指针停在原地，卡片会从指针下面
+   经过：浏览器逐张触发 :hover，卡片上浮/缩放、emoji 旋转、::before 泛光同时起步，
+   滚动期间又反复打断、反向过渡。卡片一边跟列表走，一边还在追上一帧的悬停曲线，
+   看起来就是卡片发黏、慢半拍。液体玻璃的折射仍由 lgTick / liquidGL 跟随每一帧，
+   这里只冻结装饰性的悬停过渡（不动点击、布局或滚动）。滚动静止后下一帧恢复，
+   此时指针下那张卡片会照常完整播一遍悬停效果。 */
+#view-reco.is-scrolling .topic,
+#view-reco.is-scrolling .topic::before,
+#view-reco.is-scrolling .topic .emoji { transition: none !important; }
+#view-reco.is-scrolling .topic:hover {
+  transform: none; will-change: auto;
+}
+#view-reco.is-scrolling .topic:hover::before {
+  opacity: .75; transform: none; will-change: auto;
+}
+#view-reco.is-scrolling .topic:hover .emoji {
+  transform: none; filter: none; will-change: auto;
+}
+#view-reco.is-scrolling .topic:hover .tq { opacity: .85; }
+/* 滚动尚未静止时已经按下卡片：保留按压缩放，不被上面的悬停冻结盖掉。 */
+#view-reco.is-scrolling .topic:active { transform: scale(.975); }
+
 /* 侧栏: 悬停时图标轻推 + 激活项呼吸 */
 .nav-item svg { transition: transform .3s var(--spring), color .25s var(--ease); }
 .nav-item:hover svg { transform: translateX(2px) scale(1.08); }
