@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""网页壁纸下的液态玻璃：真实安装壁纸 + 隔离副本 + 真实 Edge 验收。
+"""网页壁纸下的液态玻璃：真实安装壁纸 + 隔离副本 + 真实 Chromium 窗口验收。
 
     python -X utf8 tools\\test_web_glass.py
     python -X utf8 tools\\test_web_glass.py --exe   # 验收刚打出来的 build\\dist 本地 EXE
@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build'
-COPY = ('app.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md')
+COPY = ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md')
 LOOK = {
     'accent': 265, 'glass': 31, 'frost': 22, 'wave': True, 'motion': True,
     'bg_kind': 'wallpaper', 'bg_image': '', 'bg_dim': 0, 'bg_blur': 0, 'bg_fit': 'cover',
@@ -36,9 +36,15 @@ LOOK = {
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
+    # 避开系统动态端口段：这台机器上个别动态回环端口会被防火墙静默丢包，绑定成功≠能连。
+    for port in range(43000, 45000):
+        with socket.socket() as s:
+            try:
+                s.bind(('127.0.0.1', port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError('找不到空闲的固定测试端口')
 
 
 def request_json(port, path, body=None):
@@ -104,10 +110,13 @@ def main():
     try:
         for _ in range(120):
             try:
-                if request_json(port, '/api/health').get('ok'):
-                    break
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=0.8) as r:
+                    if json.loads(r.read().decode('utf-8')).get('ok') and proc.poll() is None:
+                        break
             except Exception:
-                time.sleep(.25)
+                if proc.poll() is not None:
+                    raise RuntimeError(f'隔离服务已退出（exit {proc.returncode}）')
+            time.sleep(.25)
         else:
             raise RuntimeError('隔离服务没有启动')
         info = request_json(port, '/api/wallpaper')
@@ -125,12 +134,17 @@ def main():
             assert b'body.web-wallpaper canvas[data-liquid-ignore]' in urllib.request.urlopen(f'http://127.0.0.1:{port}/web/style.css', timeout=15).read()
             print('EXE 版本与内置前端：', about.get('version'), '含网页壁纸 CSS-only 修复', flush=True)
 
-        edge = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe'
+        chromium = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Google/Chrome/Application/chrome.exe'
         pw = sync_playwright().start()
-        ctx = pw.chromium.launch_persistent_context(str(tmp / 'profile'), headless=False, executable_path=str(edge),
+        ctx = pw.chromium.launch_persistent_context(str(tmp / 'profile'), headless=False,
+            executable_path=str(chromium) if chromium.is_file() else None,
             args=[f'--app=http://127.0.0.1:{port}/', '--window-size=1440,1000', '--window-position=40,40',
                   '--no-first-run', '--no-default-browser-check', '--disable-features=Translate,CalculateNativeWinOcclusion',
-                  '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'])
+                  '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+                  '--disable-extensions', '--disable-component-extensions-with-background-pages',
+                  '--disable-default-apps', '--disable-sync', '--disable-background-networking',
+                  '--disable-component-update', '--no-service-autorun', '--metrics-recording-only',
+                  '--no-pings', '--disable-domain-reliability', '--disable-breakpad', '--process-per-site'])
         page = next((p for p in ctx.pages if p.url.startswith(f'http://127.0.0.1:{port}')), ctx.pages[0])
         page.on('pageerror', lambda e: errors.append('pageerror: ' + str(e)[:300]))
         page.on('console', lambda m: errors.append('console.error: ' + m.text[:300]) if m.type == 'error' else None)

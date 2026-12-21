@@ -444,14 +444,14 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--frost-sat)) !important;
   /* [本地补丁·二阶段] 同 .plcard: 悬停 200ms 上移 4px / 1.012, 释放 280ms 带轻微回弹 */
-  transition: transform 280ms var(--spring-soft), box-shadow 240ms var(--ease), border-color .2s;
+  transition: transform 280ms var(--spring-soft), border-color .2s;
 }
 .topic::before {
   content: ''; position: absolute; inset: -40% -10% auto -10%; height: 150%;
   background: radial-gradient(circle at 30% 0%, hsl(var(--hue, 268) 90% 62% / .55), transparent 62%);
   opacity: .75; transition: opacity .3s, transform .5s var(--ease);
 }
-.topic:hover { transform: translateY(-4px) scale(1.012); box-shadow: 0 18px 40px rgba(0, 0, 0, .4), 0 0 0 1px rgba(255, 255, 255, .14); transition-duration: 200ms, 240ms, 200ms; }
+.topic:hover { transform: translateY(-4px) scale(1.012); transition-duration: 200ms, 200ms; will-change: transform; backface-visibility: hidden; }
 .topic:hover::before { opacity: 1; transform: scale(1.1); }
 .topic .emoji { position: relative; font-size: 22px; }
 .topic .tt { position: relative; font-size: 15px; font-weight: 600; margin-top: 6px; color: #fff; }
@@ -701,8 +701,15 @@ svg.pop { animation: iconPop .34s var(--spring) both; }
   transform: translateX(-40%); transition: opacity .3s var(--ease), transform .7s var(--ease);
 }
 .card:hover::after { opacity: 1; transform: translateX(40%); }
-.topic .emoji { transition: transform .4s var(--spring), filter .4s var(--ease); }
-.topic:hover .emoji { transform: translateY(-3px) scale(1.16) rotate(-4deg); filter: drop-shadow(0 6px 14px rgba(0, 0, 0, .4)); }
+/* [本地补丁·悬停性能] 只对 emoji 做 transform 动画。旧写法还逐帧插值 filter: drop-shadow,
+   会在弹簧缩放/旋转的每一帧重做字形滤镜与图层；推荐页十几张磨砂卡片同时叠着 liquidGL
+   的逐帧折射，高刷下就表现为鼠标扫过卡片时掉帧。投影仍是同一个最终值，只是随悬停直接
+   出现，不再单独做 400ms 的模糊半径/位移插值；上浮、缩放、旋转与回弹曲线原样保留。
+   仅给当前悬停的一张 emoji 提层，粉光的过渡及最终玻璃观感都不动。
+   卡片外投影按用户要求去掉：悬停与点按打开前只上浮/放大和亮起粉光，不再浮起黑影。 */
+.topic .emoji { transition: transform .4s var(--spring); }
+.topic:hover .emoji { transform: translateY(-3px) scale(1.16) rotate(-4deg); filter: drop-shadow(0 6px 14px rgba(0, 0, 0, .4)); will-change: transform; }
+.topic:hover::before { will-change: transform, opacity; }
 .topic:hover .tq { opacity: 1; }
 
 /* 侧栏: 悬停时图标轻推 + 激活项呼吸 */

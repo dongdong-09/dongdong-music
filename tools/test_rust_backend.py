@@ -313,12 +313,13 @@ def test_hybrid(tmp, port, expected_total):
             assert worker_cfg['config']['appearance']['we_pick'] == web_path, '配置没有同步到兼容工作进程'
             print(f"  /api/sources 代理 {len(sources['sources'])} 个音源；真实网页壁纸 {web.get('title') or Path(web['dir']).name}", flush=True)
             from playwright.sync_api import sync_playwright
-            edge = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe'
+            chromium = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Google/Chrome/Application/chrome.exe'
             pw = ctx = None
             errors = []
             try:
                 pw = sync_playwright().start()
-                ctx = pw.chromium.launch_persistent_context(str(tmp / 'profile'), headless=False, executable_path=str(edge),
+                ctx = pw.chromium.launch_persistent_context(str(tmp / 'profile'), headless=False,
+                    executable_path=str(chromium) if chromium.is_file() else None,
                     args=[f'--app=http://127.0.0.1:{port}/', '--window-size=1440,1000', '--window-position=40,40', '--no-first-run',
                           '--no-default-browser-check', '--disable-features=Translate,CalculateNativeWinOcclusion',
                           '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'])
@@ -337,7 +338,7 @@ def test_hybrid(tmp, port, expected_total):
                     topics:document.querySelectorAll('.view:not(.hidden) .topic').length,
                     playlists:document.querySelectorAll('.sidebar-nav button,.side-item,.nav-item').length};
                 })()""")
-                print('  真实 Edge 渲染状态:', {k: v for k, v in view.items() if k != 'iframeSrc'}, flush=True)
+                print('  真实 Chromium 窗口渲染状态:', {k: v for k, v in view.items() if k != 'iframeSrc'}, flush=True)
                 assert view['topics'] >= 12 and view['lenses'] == 0 and not view['renderer'] and not view['liquidOn'], view
                 assert view['cardFrost'].startswith('blur(5.6') and view['iframeSrc'].startswith(f'http://127.0.0.1:{port}/weweb/'), view
                 assert view['iframeLoaded'] == 'complete'

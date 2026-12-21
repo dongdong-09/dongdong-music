@@ -151,10 +151,10 @@ if os.path.exists(log_path):
     check('日志里有 serving on / 窗口已开', 'serving on' in tail and 'opened app window' in tail,
           [x for x in tail.splitlines() if 'serving on' in x or 'opened app window' in x][-2:])
 
-edge = subprocess.run(['powershell', '-NoProfile', '-Command',
-                       "(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*--app=http://127.0.0.1*' } | Measure-Object).Count"],
-                      capture_output=True, text=True, env=env)
-check('播放器窗口已打开(Edge --app)', edge.stdout.strip().isdigit() and int(edge.stdout.strip()) > 0, f'edge app 进程 {edge.stdout.strip()}')
+browser = subprocess.run(['powershell', '-NoProfile', '-Command',
+                          "(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*--app=http://127.0.0.1*' -and $_.CommandLine -notlike '*--type=*' } | Measure-Object).Count"],
+                         capture_output=True, text=True, env=env)
+check('播放器窗口已打开(Chromium --app)', browser.stdout.strip().isdigit() and int(browser.stdout.strip()) > 0, f'app 根进程 {browser.stdout.strip()}')
 
 check('没有悄悄用系统的 Python', not os.path.exists(os.path.join(DEST, 'python.exe')) and 'pythoncore' not in env['PATH'])
 

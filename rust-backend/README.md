@@ -2,9 +2,11 @@
 
 这是**本机当前默认运行的后端**，不是仅停在实验目录里的原型。2026-12-20 已完成切换：桌面快捷方式和根目录启动脚本启动它，原 Python 公开入口与打包版已移除，不再保留可切回的旧运行副本。
 
-Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路径、Edge 窗口启动、托盘宿主及退出回收。**没有把整个 Python 项目重写为纯 Rust**：在线音源/下载/账号/桌面歌词等旧能力仍由 Rust 自己拉起的隐藏 Python 兼容工作进程承载。`app.py` 现在只是内部依赖；系统安装的 Python 也没有被卸载。
+Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路径、窗口启动、托盘宿主及退出回收。**没有把整个 Python 项目重写为纯 Rust**：在线音源/下载/账号/桌面歌词等旧能力仍由 Rust 自己拉起的隐藏 Python 兼容工作进程承载。`app.py` 现在只是内部依赖；系统安装的 Python 也没有被卸载。
 
 > **v1.4.2（2026-12-21）补充**：Rust 入口与上述生命周期职责不变；隐藏 Python 兼容进程的在线搜索/解析已默认改接本机回环 `go-music-lib` / 官方 go-music-dl v1.1.11 sidecar，默认不再导入旧 `musicdl`。`/api/health` 的 `engine:"rust"` 仍表示公开入口，新增 `onlineEngine:"go-music-lib"`、`goVersion`、13 个在线源及 `backend` 状态；`/api/about` 同步列出实际 go 版本、AGPL-3.0 许可与回滚说明。完整返回结构及实测边界以根目录 README / CHANGELOG 为准，下文部分历史性能记录是 1.4.2 的基线。
+
+> **v1.4.2 窗口外壳升级**：公开入口和 Rust 二进制不变。窗口仍由 Python 宿主通过 Chromium 内核浏览器的 `--app` 与 `--user-data-dir=<项目>\runtime\chromium-profile` 启动，默认选 Google Chrome，真正独立的 Chromium 优先，Edge 仅作兼容回退；`/api/tray` 新增 `browser / browserPath / browserProfile` 便于核对实际引擎。窗口仍有原来的托盘隐藏、叫回和原生关窗保护。下文提到的 Edge 窗口截图、进程和验收数字是改造前的历史记录。
 
 ## 已交付
 
@@ -13,18 +15,18 @@ Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路�
 - 默认启动脚本：[启动 冬冬音乐.bat](../启动%20冬冬音乐.bat)；停止脚本：[停止 冬冬音乐.bat](../停止%20冬冬音乐.bat)。桌面快捷方式已由 [tools/make_shortcut.ps1](../tools/make_shortcut.ps1) 重定向到 Rust 可执行文件。
 - 源码构建脚本：[rust-backend/build.ps1](build.ps1)；锁定依赖见 [Cargo.lock](Cargo.lock)。
 - 隔离验收：[tools/test_rust_backend.py](../tools/test_rust_backend.py)；基准：[tools/bench_rust_backend.py](../tools/bench_rust_backend.py)。
-- 原始实测数据：[build/rust-backend-bench.json](../build/rust-backend-bench.json)；真实 Edge 运行截图：[build/rust-backend-live.png](../build/rust-backend-live.png)。
+- 原始实测数据：[build/rust-backend-bench.json](../build/rust-backend-bench.json)；窗口改造前真实 Edge 运行截图：[build/rust-backend-live.png](../build/rust-backend-live.png)。
 
-没有 commit、tag、push、上传 GitHub 或发布压缩包。所有自动测试和基准都在 `%TEMP%` 的副本目录运行；真实切换只启动新主程序并以正常退出接口停掉旧进程。切回不存在：旧 Python 启动器、PyInstaller 打包/发布/回滚副本、CLI/自检/首次安装批处理、Tk 备用界面均已删除。
+所有自动测试和基准都在 `%TEMP%` 的副本目录运行；真实切换只启动新主程序并以正常退出接口停掉旧进程。切回不存在：旧 Python 启动器、PyInstaller 打包/发布/回滚副本、CLI/自检/首次安装批处理、Tk 备用界面均已删除。仓库不跟踪 `build/` 下的可执行文件，克隆后按下方说明构建；运行所需的 Python 依赖、官方 go-music-dl v1.1.11 组件和 Chromium 内核浏览器请按根目录 README 准备。
 
 ## 怎么运行
 
 ### 1. 默认混合模式：保留原来的全部能力
 
-双击桌面 `冬冬音乐` 或根目录 `启动 冬冬音乐.bat`。无需守着一个控制台、也无需手开网址：Release 是无黑框 GUI 程序，自动在后台启动兼容工作进程，约 2 秒打开 Edge 播放器窗口并挂上托盘。
+双击桌面 `冬冬音乐` 或根目录 `启动 冬冬音乐.bat`。无需守着一个控制台、也无需手开网址：Release 是无黑框 GUI 程序，自动在后台启动兼容工作进程，约 2 秒打开 Chromium 内核（默认 Google Chrome）播放器窗口并挂上托盘。
 
 - Rust 是唯一对外 HTTP 入口；默认公开端口 **8765**。`GET /api/health` 返回 `engine=rust`、`worker=ready`、`onlineEngine=go-music-lib`、`goVersion=v1.1.11`、13 个在线源；需要显式回滚时显示 `onlineEngine=musicdl-legacy` 和 `musicdl=2.14.2`。
-- Rust 自动用当前 Python 启动 `app.py --port=<内部空闲端口> --ui-port=<公开端口>`；默认尝试 `18765`，被占用向后找空闲端口，只绑定 `127.0.0.1`。桌面模式下工作进程不传 `--no-window --no-tray`，而是把托盘、原生关窗隐藏守卫和 Edge 窗口指向 Rust 公开端口，所以原有关窗续播、歌词、托盘功能继续可用。
+- Rust 自动用当前 Python 启动 `app.py --port=<内部空闲端口> --ui-port=<公开端口>`；默认尝试 `18765`，被占用向后找空闲端口，只绑定 `127.0.0.1`。桌面模式下工作进程不传 `--no-window --no-tray`，而是把托盘、原生关窗隐藏守卫和 Chromium 窗口指向 Rust 公开端口，所以原有关窗续播、歌词、托盘功能继续可用。
 - 兼容工作进程只承接未迁移的接口，Rust 正向转发并流式返回响应，不把音频/大响应读进内存。浏览器、API 客户端和桌面歌词都连接公开的 Rust 端口。
 - 再次启动会先探测本机已有 Rust 实例（`engine=rust`），只通过本地 `/api/tray/action` 唤回窗口后退出；不会拉起第二套进程。若已有实例的兼容进程尚在启动，新进程也直接退出而不再绑定第二个端口。
 - 退出：托盘右键「退出冬冬音乐」、双击 `停止 冬冬音乐.bat`，或 `POST http://127.0.0.1:8765/api/shutdown`。Rust 等兼容进程执行关窗/收托盘后结束；若从托盘退出的是兼容宿主，Rust 监听自己 `Child` 的退出并随之关闭，不留下只监听的空壳。
@@ -128,7 +130,7 @@ python -X utf8 .\tools\bench_rust_backend.py
 - 当前是默认运行版，但不是全后端纯 Rust 的生产级替代；歌单导入只声称覆盖本程序导出格式的常见 JSON、`songs/liked/lists[0].songs` 与 M3U8 EXTINF 子集，不保证任意第三方歌单格式。歌单 RPC 的边角响应形状也未逐字段断言与 Python 完全相同（核心 CRUD、导出数据、Python 双向读取已验证）。
 - `/api/changelog` 是原生 Markdown 简易解析；`/api/about` 的许可证/运行时是面向运行版的整理，不逐字复制原 Python 数组。前端真实加载通过。
 - 混合模式不会热重启兼容工作进程；其就绪前旧 API 可能返回代理 502/暂时失败，health 的 `worker` 会从 starting 到 ready/unavailable。只有已在 Rust 内存/落盘的数据由 Rust 保证；旧能力仍用 Python 自己的存储。
-- 已完成本机默认切换：桌面快捷方式与启动/停止入口改为 Rust，旧 Python 可执行版、发布/回滚副本、备用界面和旧批处理已删除，未生成新发布包或上传。历史上 `.git` 的已提交记录没有被重写；本机工作目录没有保留可直接启动的旧 Python 运行副本。`tools/make_exe.py` 等历史脚本不是现行入口，推荐只用 Rust 构建脚本。
+- 已完成本机默认切换：桌面快捷方式与启动/停止入口改为 Rust，旧 Python 可执行版、发布/回滚副本、备用界面和旧批处理已删除。v1.4.2 源码与说明随版本标签发布，不附旧式单文件 EXE 包；历史上 `.git` 的已提交记录没有被重写，本机工作目录没有保留可直接启动的旧 Python 运行副本。`tools/make_exe.py` 等旧打包脚本不是现行入口，推荐只用 Rust 构建脚本。
 
 ## 从源码构建
 

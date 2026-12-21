@@ -1,4 +1,4 @@
-"""验收「关闭页面后音乐继续播放」：真实 Edge、本地 WAV、真实鼠标点原生 X / 真实 Alt+F4、Ctrl+W、SW_HIDE，再叫回原页面。
+"""验收「关闭页面后音乐继续播放」：真实 Chromium 窗口、本地 WAV、真实鼠标点原生 X / 真实 Alt+F4、Ctrl+W、SW_HIDE，再叫回原页面。
 
 用法：python tools\\test_background_audio.py
 依赖开发机上的 Playwright（仅验收脚本需要，播放器本身不依赖它）。
@@ -67,7 +67,8 @@ def wait_for(fn, timeout=15, step=.15):
         except Exception as err:
             last = err
         time.sleep(step)
-    return last
+    # 最后一次连接失败是异常对象，不能当“可用”返回（否则后端退出也会误报健康）。
+    return last if last and not isinstance(last, BaseException) else None
 
 
 def make_fixture_wave(path, seconds=24):
@@ -140,7 +141,7 @@ def bring_to_front(hwnd):
 
 
 def click_native_close(hwnd):
-    """真实系统鼠标输入：点 Edge 自己画的标题栏 X，经底层钩子后应变成隐藏。
+    """真实系统鼠标输入：点 Chromium 自己画的标题栏 X，经底层钩子后应变成隐藏。
 
     点之前先用 WM_NCHITTEST 确认该像素确实返回 HTCLOSE(20)，不靠猜坐标；
     点完立即把用户的鼠标指针位置恢复，测试窗口位于独立的位置。
@@ -165,7 +166,7 @@ def click_native_close(hwnd):
 
 
 def press_hotkey(hwnd, modifier, key):
-    """真实系统按键，覆盖 Alt+F4 / Ctrl+W 这类由 Edge 处理的关闭手势。"""
+    """真实系统按键，覆盖 Alt+F4 / Ctrl+W 这类由 Chromium 处理的关闭手势。"""
     u = ctypes.windll.user32
     if not bring_to_front(int(hwnd)):
         raise RuntimeError('没把测试窗口带到前台，不发送真实快捷键')
@@ -180,7 +181,7 @@ def press_hotkey(hwnd, modifier, key):
 
 def copy_source(dst):
     dst.mkdir()
-    for name in ('app.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md'):
+    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'icon.ico', 'CHANGELOG.md'):
         shutil.copy2(ROOT / name, dst / name)
     for name in ('web', 'vendor'):
         shutil.copytree(ROOT / name, dst / name,
@@ -216,9 +217,10 @@ def main():
     env['PYTHONUTF8'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
     # 复制目录后 --no-window 只起服务/托盘；页面由 Playwright 的 Chromium 以 --app 打开。
+    worker_err = open(TMP / 'worker.stderr.log', 'wb')
     proc = subprocess.Popen(
         [sys.executable, '-X', 'utf8', str(TMP / 'app.py'), '--no-window', f'--port={PORT}'],
-        cwd=TMP, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=TMP, env=env, stdout=subprocess.DEVNULL, stderr=worker_err,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     ctx = None
     pw = None
@@ -228,27 +230,61 @@ def main():
         if not health:
             return 1
         tray = wait_for(lambda: (get('/api/tray') or {}).get('available'), 15)
-        check('隔离实例托盘可用（测试不显示到用户托盘以外）', bool(tray), get('/api/tray').get('error', ''))
+        if not tray:
+            try:
+                err = get('/api/tray').get('error', '')
+            except Exception as e:
+                err = f'worker exited={proc.poll()} / tray endpoint: {e}'
+            try:
+                tail = (TMP / 'runtime' / 'app.log').read_text(encoding='utf-8', errors='replace')[-1400:]
+            except Exception:
+                tail = ''
+            check('隔离实例托盘可用（测试不显示到用户托盘以外）', False, err + '\n' + tail)
+            return 1
+        check('隔离实例托盘可用（测试不显示到用户托盘以外）', True)
         if not tray:
             return 1
 
         pw = sync_playwright().start()
         profile = TMP / 'browser-profile'
-        # 与正式程序一致优先用 Edge；没装的机器退回 Playwright 自带 Chromium。
-        edge = (Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'))
-                / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe')
+        # 与正式程序一致优先用已安装的 Chromium 内核（Google Chrome），不选 Edge。
+        chromium = (Path(os.environ.get('ProgramFiles', r'C:\Program Files'))
+                    / 'Google' / 'Chrome' / 'Application' / 'chrome.exe')
         ctx = pw.chromium.launch_persistent_context(
-            str(profile), headless=False, executable_path=str(edge) if edge.is_file() else None,
+            str(profile), headless=False, executable_path=str(chromium) if chromium.is_file() else None,
             args=[
                 f'--app=http://127.0.0.1:{PORT}/', '--window-size=1100,760',
                 '--window-position=70,70', '--no-first-run', '--no-default-browser-check',
                 '--disable-features=Translate,CalculateNativeWinOcclusion',
                 '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
                 '--disable-background-timer-throttling', '--autoplay-policy=no-user-gesture-required',
+                '--disable-extensions', '--disable-component-extensions-with-background-pages',
+                '--disable-default-apps', '--disable-sync', '--disable-background-networking',
+                '--disable-component-update', '--no-service-autorun',
+                '--disable-client-side-phishing-detection', '--metrics-recording-only',
+                '--no-pings', '--disable-domain-reliability', '--disable-breakpad', '--process-per-site',
             ])
         page = next((p for p in ctx.pages if p.url.startswith(f'http://127.0.0.1:{PORT}')), ctx.pages[0])
+        page_errors = []
+        page.on('pageerror', lambda e: page_errors.append('pageerror: ' + str(e)[:350]))
+        page.on('console', lambda m: page_errors.append('console.error: ' + m.text[:350]) if m.type == 'error' else None)
+        page.on('requestfailed', lambda r: page_errors.append('requestfailed: ' + r.url + ' ' + str(r.failure)))
         page.wait_for_load_state('domcontentloaded', timeout=30000)
-        page.wait_for_function("() => typeof S !== 'undefined' && S.inited === true && typeof playTrack === 'function'", timeout=45000)
+        try:
+            page.wait_for_function("() => typeof S !== 'undefined' && S.inited === true && typeof playTrack === 'function'", timeout=45000)
+        except Exception:
+            print('Chromium 页面未初始化诊断:', page.url, page_errors[-12:], flush=True)
+            print('worker exit:', proc.poll(), flush=True)
+            try:
+                print((TMP / 'runtime' / 'app.log').read_text(encoding='utf-8', errors='replace')[-1200:], flush=True)
+            except Exception:
+                pass
+            try:
+                print('worker stderr:', (TMP / 'worker.stderr.log').read_text(encoding='utf-8', errors='replace')[-3000:], flush=True)
+            except Exception:
+                pass
+            page.screenshot(path=str(ROOT / 'build' / 'bg-chrome-debug.png'))
+            raise
         backend = wait_for(lambda: get('/api/tray').get('windowOpen'), 15)
         win_before = native_app_windows(include_hidden=True)
         check('真原生窗口已显示', bool(backend) and bool(win_before), win_before)
@@ -274,8 +310,8 @@ def main():
         check('隐藏前真实播放且进度推进', not playing['paused'] and playing['t'] - before['t'] >= 1.6,
               f"{before['t']:.2f}s → {playing['t']:.2f}s · {started['name']}")
 
-        # ① 真正用系统鼠标点 Edge 原生标题栏的 X。不能只测页面上那个隐藏的 #winClose，
-        #    实际用户点的关闭按钮属于 Edge 自己的非客户区，必须走底层输入保护。
+        # ① 真正用系统鼠标点 Chromium 原生标题栏的 X。不能只测页面上那个隐藏的 #winClose，
+        #    实际用户点的关闭按钮属于 Chromium 自己的非客户区，必须走底层输入保护。
         clicked_at = click_native_close(native_hwnd)
         hidden_api = wait_for(lambda: (lambda t: t if t.get('windowHidden') else None)(get('/api/tray')), 4)
         after_x_guard = (hidden_api or get('/api/tray')).get('nativeGuard', {})
@@ -350,6 +386,10 @@ def main():
         check('彻底退出会关闭隐藏窗口并结束后台进程', quit_res.get('ok') and bool(stopped) and bool(gone),
               f"exit={proc.poll()} windows={native_app_windows(include_hidden=True)}")
     finally:
+        try:
+            worker_err.close()
+        except Exception:
+            pass
         try:
             if ctx is not None:
                 ctx.close()

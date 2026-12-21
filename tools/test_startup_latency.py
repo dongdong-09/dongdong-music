@@ -123,12 +123,65 @@ try:
     assert health.get('app') == '1.4.2' and health.get('pid') == proc.pid and health.get('backend', {}).get('running') is False
     print(f'[PASS] 冷启动有界 — {cold_s:.2f}s 到 worker=ready，静默端口未阻塞，go sidecar 仍懒启动', flush=True)
 
+    # 默认窗口外壳必须是 Chromium，而不是原来的 Edge；同时核对是真正的新窗口进程。
+    tray = None
+    for _ in range(100):
+        try:
+            t = requests.get(base + '/api/tray', timeout=0.8).json()
+            if t.get('available') and t.get('windowOpen'):
+                tray = t
+                break
+        except Exception:
+            pass
+        time.sleep(0.1)
+    assert tray is not None, 'Chromium 窗口没有出现或托盘未就绪'
+    assert tray.get('browser') == 'chromium' and os.path.basename(tray.get('browserPath', '')).lower() in ('chrome.exe', 'chromium.exe'), tray
+    assert os.path.isfile(tray.get('browserPath', ''))
+    assert os.path.normcase(tray.get('browserProfile', '')) == os.path.normcase(str(TMP / 'runtime' / 'chromium-profile'))
+    assert tray.get('resident') is True and tray.get('nativeGuard', {}).get('installed') == 2, tray
+
+    def app_browser_roots():
+        ps = (
+            "(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
+            f"Where-Object {{ $_.CommandLine -like '*--app=http://127.0.0.1:{port}*' -and $_.CommandLine -notlike '*--type=*' }} | "
+            "ForEach-Object { \"$($_.Name):$($_.ProcessId)\" }) -join ','"
+        )
+        r = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True, timeout=20)
+        return [x for x in r.stdout.strip().split(',') if x]
+
+    roots0 = app_browser_roots()
+    assert len(roots0) == 1 and roots0[0].startswith('chrome.exe:'), roots0
+    print(f'[PASS] 默认窗口已切到 Chromium — {roots0[0]}，独立 chromium-profile，原生关闭保护 2/2', flush=True)
+
     # 新加的实例发现入口必须是 Rust 纯内存响应，不能访问 Python。
     t_ping = time.perf_counter()
     ping = requests.get(base + '/api/ping', timeout=0.8).json()
     ping_ms = (time.perf_counter() - t_ping) * 1000
     assert ping.get('engine') == 'rust' and ping.get('ok') is True and ping.get('pid') == proc.pid and ping_ms < 500
     print(f'[PASS] 原生实例探测轻量 — {ping_ms:.1f}ms，不依赖兼容进程', flush=True)
+
+    # 原有托盘驻留/隐藏与叫回仍走同一个 Chromium 窗口，隐藏不杀浏览器/页面。
+    hidden_reply = requests.post(base + '/api/tray/action', json={'action': 'suspend'}, timeout=4).json()
+    hidden = None
+    for _ in range(60):
+        t = requests.get(base + '/api/tray', timeout=1).json()
+        if t.get('windowHidden') and not t.get('windowOpen'):
+            hidden = t
+            break
+        time.sleep(0.1)
+    assert hidden is not None and hidden_reply.get('hidden') is True and hidden_reply.get('closed', 0) >= 1, (hidden_reply, hidden)
+    assert app_browser_roots() == roots0 and proc.poll() is None
+    requests.post(base + '/api/tray/action', json={'action': 'open'}, timeout=4).raise_for_status()
+    visible = None
+    for _ in range(80):
+        t = requests.get(base + '/api/tray', timeout=1).json()
+        if t.get('windowOpen') and not t.get('windowHidden'):
+            visible = t
+            break
+        time.sleep(0.1)
+    assert visible is not None and app_browser_roots() == roots0, (visible, app_browser_roots())
+    assert requests.get(base + '/api/health', timeout=2).json().get('pid') == proc.pid
+    print('[PASS] 隐藏到托盘再叫回仍是同一 Chromium 窗口，后台服务保持不变', flush=True)
 
     # 正常再次双击：同一目标目录、同一公开端口；只发一次唤回并迅速退出，不新建第二套服务。
     t1 = time.perf_counter()
@@ -181,4 +234,4 @@ finally:
         thread.join(timeout=1)
     shutil.rmtree(TMP, ignore_errors=True)
 
-print('ALL PASS: 3 startup checks', flush=True)
+print('ALL PASS: 5 startup and Chromium window checks', flush=True)

@@ -1,7 +1,7 @@
 """把播放器原生窗口的关闭动作改为「隐藏后台播放」。
 
-Edge 的 --app 窗口有关闭按钮；点击它或按 Alt+F4 / Ctrl+W 时，真正销毁页面的
-是 Edge 自己，网页拿不到可取消的事件。这里在系统输入到达 Edge 前识别：
+Chromium（Google Chrome / Chromium）的 --app 窗口有关闭按钮；点击它或按 Alt+F4 / Ctrl+W 时，
+真正销毁页面的是浏览器自己，网页拿不到可取消的事件。这里在系统输入到达浏览器前识别：
   * 鼠标左键落在本播放器原生标题栏的 HTCLOSE 按钮上；
   * 本播放器在前台时按下 Alt+F4 或 Ctrl+W。
 确认托盘驻留可用后，吞掉这次关闭输入，并通知主程序用 SW_HIDE 隐藏原窗口。
@@ -113,7 +113,7 @@ def _is_player(hwnd, app_name):
 
 
 def _is_caption_close(hwnd, x, y):
-    """问 Edge 自己的非客户区命中测试：这个点是不是原生关闭按钮 HTCLOSE(20)。"""
+    """问 Chromium 自己的非客户区命中测试：这个点是不是原生关闭按钮 HTCLOSE(20)。"""
     result = ctypes.c_size_t(0)
     lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
     ok = _user32.SendMessageTimeoutW(hwnd, 0x0084, 0, lparam, 0x0002, 180, ctypes.byref(result))
@@ -146,7 +146,7 @@ def _mouse_proc(code, message, lparam):
                     state.stats['down'] += 1
                 info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 hwnd = _user32.WindowFromPoint(info.pt)
-                # 实测在 Edge 的非客户区按下时，WindowFromPoint 可能返回 NULL；前台窗正是它，兜底用前台窗。
+                # 实测在 Chromium 的非客户区按下时，WindowFromPoint 可能返回 NULL；前台窗正是它，兜底用前台窗。
                 if not hwnd:
                     hwnd = _user32.GetForegroundWindow()
                 root = _user32.GetAncestor(hwnd, 2) if hwnd else None   # GA_ROOT

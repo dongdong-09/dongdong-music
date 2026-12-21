@@ -51,7 +51,7 @@ QUICKSTART = """冬冬音乐 · exe 版
     下载\\                 下载的歌
     runtime\\app.log       运行日志（出问题看这个）
     runtime\\playlists.json 喜欢和自建歌单
-    runtime\\webprofile\\  窗口浏览器的配置
+    runtime\\chromium-profile\\  Chromium 窗口的配置（旧 webprofile 仅作历史缓存）
     cache\\                搜索缓存（可删）
 
 设置

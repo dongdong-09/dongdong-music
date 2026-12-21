@@ -1,11 +1,13 @@
 # 冬冬音乐
 
-> Windows 上把自己攒的音乐客户端 —— 一个靠 Edge 当外壳的本地网页播放器，在线搜索与解析已改为接入 go-music-dl。
+> Windows 上把自己攒的音乐客户端 —— 一个用 Chromium 内核窗口当外壳的本地网页播放器，在线搜索与解析已改为接入 go-music-dl。
 > 搜索、试听、下载、看歌词、收藏歌单；关闭窗口后音乐继续在后台播放，点托盘就把原来的播放器叫回来。
 
-**Windows x64** · **当前默认：Rust 入口 + Python 兼容进程 + go-music-lib 在线引擎** · **版本 1.4.2（2026-12-21）** · **仅限非商业使用** · 需要 Microsoft Edge 与项目已安装的 Python 依赖
+**Windows x64** · **当前默认：Rust 入口 + Chromium 窗口 + Python 兼容进程 + go-music-lib 在线引擎** · **版本 1.4.2（2026-12-21）** · **仅限非商业使用** · 需要 Chromium / Google Chrome（没有时兼容回退 Microsoft Edge）与项目已安装的 Python 依赖
 
 > **2026-12-21 · v1.4.2 在线引擎改造。** 桌面快捷方式和「启动 冬冬音乐.bat」仍启动 Rust 主程序：Rust 继续负责 `8765` 公开端口、窗口、托盘、静态页面以及配置/歌单/本地媒体，并把在线请求转给隐藏的 Python 兼容进程。Python 现在默认把**搜索、单曲解析、取流、歌词和下载**交给随项目分发的官方 `go-music-dl v1.1.11` Windows 二进制（本机回环 sidecar，随用随启），下载任务、账号、本地库、桌面歌词仍由 Python 承载。**不是全后端纯 Rust，也不是把 go-music-dl 的桌面界面嵌进来**；旧 `musicdl` 仅在 `online_engine: "legacy_musicdl"` 时作为回滚引擎加载。原生边界见 [Rust 后端说明](rust-backend/README.md)。
+
+> **2026-12-21 · v1.4.2 窗口外壳升级。** 默认窗口外壳由 Microsoft Edge 改为 Chromium 内核的 Google Chrome `--app` 窗口，使用独立 `runtime\chromium-profile`，关闭隔离窗口用不到的扩展、同步和后台服务并合并同站渲染进程。实测进程数和私有内存明显低于 Edge；托盘隐藏/叫回、原生标题栏染色、X / Alt+F4 / Ctrl+W 后台续播、液态玻璃与在线引擎保持。只有机器上没有 Chromium / Chrome 时才回退 Edge，也可用环境变量 `DD_BROWSER` 显式指定 Chromium 内核可执行文件。同版还优化了推荐页悬停性能并去掉了卡片外投影。
 
 ## v1.4.2 在线搜索与解析（go 引擎）
 
@@ -44,7 +46,7 @@
 ## 这是什么
 
 一个**单机跑的私人播放器**：Rust 起本地 HTTP 主服务，兼容工作进程提供尚未迁完的旧能力；界面是纯手写的 HTML/CSS/JS，
-再用 `msedge.exe --app` 把它包成一个没有地址栏的桌面窗口。没有 Electron，没有前端构建工具，
+再用已安装的 Chromium 内核浏览器（默认 Google Chrome，`chrome.exe --app`）把它包成一个没有地址栏的桌面窗口。没有 Electron，没有另行打包 Chromium，也没有前端构建工具，
 双击桌面快捷方式或 `.bat` 就能用。
 
 它解决的具体问题是：想在电脑上安安静静听歌，又不想装音乐平台的客户端，
@@ -86,7 +88,7 @@
   网页壁纸整页搬进来，动图预览照播），压暗 / 模糊 / 铺法随你调，还能按壁纸主题色给界面一键取色
 - **液态玻璃**（v1.3.0）：玻璃材质交给开源库 **[liquidGL](https://github.com/naughtyduk/liquidGL)** v3.0.0（MIT）渲染 —— WebGPU → WebGL2 → WebGL1 → CSS `backdrop-filter` 自动降级，真折射 + 斜面高光 + 色散；「玻璃强度」和「模糊度」两个滑块实时推着镜片走（折射 0.004 → 0.05、斜面 0.03 → 0.15、高斯模糊 0 → 14px），**切页面不重载**（镜片按元素复用），两片玻璃重叠时上面那一片自动更糊。侧边栏、播放条、**首页每个方块栏目和歌单卡片**都在内；上游许可见 [`web/vendor/liquidGL.LICENSE.txt`](web/vendor/liquidGL.LICENSE.txt)
 - **音乐律动条**（v1.3.0）：单独一层频谱条，任何背景模式下都能显示，颜色 / 高度 / 灵敏度 / 不透明度都能自己调；**高低落差拉大**：响的那一下几乎顶满、轻的快落回地板
-- **标题栏并进软件**（v1.3.0）：Edge 那条白标题栏染成界面同色，不再是突兀的一条白
+- **标题栏并进软件**（v1.3.0）：Chromium 那条原生标题栏染成界面同色，不再是突兀的一条白
 - **更新推送**（v1.3.0）：关于页能查新版，启动后自动看一眼，有新版直接给下载地址；软件自带更新日志
 - **文字自己调**（v1.4.0）：右上角「Aa 调字」能按可采样的静态图片壁纸明暗给界面文字选深 / 浅墨并衬底，也能加强、自定义或原样；文字颜色、底色浓度、小字浓度、阴影、字号和加粗实时预览，专治花壁纸看不清字
 - **缓存清理**（v1.1.1）：六类缓存逐项显示占用，勾选着一键清，不会碰你的歌和歌单
@@ -99,14 +101,14 @@
 
 当前本机已切换，不需要下载或解压：
 
-1. 双击桌面 `冬冬音乐`，或项目根目录的 `启动 冬冬音乐.bat`。Rust 无黑框后台启动，等约 2 秒会弹出原来的 Edge 播放器窗口，同时挂上任务栏托盘。
+1. 双击桌面 `冬冬音乐`，或项目根目录的 `启动 冬冬音乐.bat`。Rust 无黑框后台启动，等约 2 秒会弹出 Chromium 播放器窗口（本机使用已安装的 Google Chrome，独立 `runtime\chromium-profile`），同时挂上任务栏托盘。
 2. 再次双击快捷方式 / 启动脚本只会唤回已有窗口，不会多开一套进程。
 3. 彻底退出：托盘右键「退出冬冬音乐」，或双击 `停止 冬冬音乐.bat`。Rust 与它自己的兼容工作进程、播放器窗口会一起退出。
 4. 用普通浏览器手动打开时，地址是 **<http://127.0.0.1:8765/>**；`/api/health` 的 `engine` 应为 `rust`。
 
 运行需要一个已经装好项目依赖（musicdl、Pillow、pystray 等）的 Python 给内部兼容进程使用；本机沿用已有安装，不需要重装。Rust 站在公开入口，在线搜索/解析仍会经过兼容进程和第三方网络。纯 Rust 本地核心可用 `dd-music-rs.exe --no-worker --no-shell`，但它不含在线音乐能力。
 
-Edge 仍是窗口外壳，必需的。旧的独立 Python 版、CLI/自检/首次安装批处理和打包版都不再保留；需要重新构建 Rust 时看 [Rust 后端说明](rust-backend/README.md)。
+Chromium / Google Chrome 是默认窗口外壳；本机没有它们时才回退已安装的 Microsoft Edge。旧的独立 Python 版、CLI/自检/首次安装批处理和打包版都不再保留；需要重新构建 Rust 时看 [Rust 后端说明](rust-backend/README.md)。
 
 ## 后台挂起（任务栏托盘）
 
@@ -165,7 +167,7 @@ Edge 仍是窗口外壳，必需的。旧的独立 Python 版、CLI/自检/首�
     列表里每张都标了「真文件 / 动图 / 静态预览」；
     「换一张」可以从最近用过的壁纸里挑，「跟着壁纸取色」按壁纸主题色把界面主题色一起换掉。
   - 压暗 / 模糊 / 铺法（铺满 / 完整显示 / 平铺）都能调。
-- **标题栏并进软件**：Edge 自带的白标题栏染成界面同色系的深色（最深那条不再突兀），
+- **标题栏并进软件**：Chromium 自带的白标题栏染成界面同色系的深色（最深那条不再突兀），
   标题栏空白处还能直接拖着走窗口；最小化 / 最大化 / 关闭仍是系统那三个按钮。
 - 上述主题、玻璃、背景、律动条设置都落在 `config.json` 的 `appearance` 里，删掉就回默认。桌面歌词的外观单独存 `runtime/desktop_lyrics.json`；「Aa 调字」偏好存浏览器本地，不写进 `appearance`。
 
@@ -181,7 +183,7 @@ Edge 仍是窗口外壳，必需的。旧的独立 Python 版、CLI/自检/首�
 
 实现上就是 `pystray` + `Pillow`：`Icon.run()` 跑在守护线程里，菜单项按需重建；
 判断「窗口开没开」是 `EnumWindows` 找 class 为 `Chrome_WidgetWin*`、标题带「冬冬音乐」的窗口，
-默认托管的关窗用 `ShowWindow(SW_HIDE)` 只藏原生窗，不销毁播放页面；叫回来时会连同隐藏窗一起查找，用 `ShowWindow` + `SwitchToThisWindow` 显示原窗口并保留最大化状态。Edge 的原生 X 和 `Alt+F4` / `Ctrl+W` 不经过网页事件，所以由 `window_guard.py` 的两只 Win32 底层输入钩子识别本播放器标题栏 `HTCLOSE` 与这两个快捷键，吞掉关闭输入并异步调用同一隐藏逻辑；不记录键鼠内容，也不拦截其他窗口。只有彻底退出（托盘 / 设置页 / `--shutdown` / 空闲超时）才发 `WM_CLOSE` 销毁所有播放器窗（包括已隐藏的）。
+默认托管的关窗用 `ShowWindow(SW_HIDE)` 只藏原生窗，不销毁播放页面；叫回来时会连同隐藏窗一起查找，用 `ShowWindow` + `SwitchToThisWindow` 显示原窗口并保留最大化状态。Chromium 的原生 X 和 `Alt+F4` / `Ctrl+W` 不经过网页事件，所以由 `window_guard.py` 的两只 Win32 底层输入钩子识别本播放器标题栏 `HTCLOSE` 与这两个快捷键，吞掉关闭输入并异步调用同一隐藏逻辑；不记录键鼠内容，也不拦截其他窗口。只有彻底退出（托盘 / 设置页 / `--shutdown` / 空闲超时）才发 `WM_CLOSE` 销毁所有播放器窗（包括已隐藏的）。
 
 ## 配置 `config.json`
 
@@ -246,8 +248,7 @@ Edge 仍是窗口外壳，必需的。旧的独立 Python 版、CLI/自检/首�
 
 ## 技术上的几个取舍
 
-- **为什么不用 Electron**：为了一个播放器再拖进一套 Chromium 不划算。用系统自带的 Edge 当外壳，
-  窗口观感一样，包体只带 Python 运行时与音频依赖，内存占用也低。
+- **为什么不用 Electron**：为了一个播放器再打包一套 Chromium 和 Node 不划算。现在直接用本机已安装的 Chromium 内核浏览器（默认 Google Chrome，`--app` 无地址栏模式），并用隔离 profile 与精简后台参数降低窗口开销；不随项目复制整套浏览器，也不把 Electron 塞进安装包。
 - **为什么界面不用框架**：前端只有原生 HTML / CSS / JS，直接操作 DOM 足够，
   省掉 node_modules 和构建步骤，改一行 CSS 刷新就见效。
 - **为什么还要本地 HTTP 主服务而不是直接读文件**：音源直链往往带 Referer / Cookie 限制，同源代理才能边下边听、按 Range 拖动。静态前端、配置、歌单和本地媒体由 Rust 直接处理；未迁移的在线能力仍由隐藏的兼容进程代劳。
@@ -272,10 +273,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\rust-backend\build.ps1
 
 | 脚本 | 查什么 |
 | --- | --- |
-| `python -X utf8 tools\test_rust_backend.py` | 当前主后端：纯 Rust 本地核心、歌单双向兼容、真实 Edge、兼容进程清理、强杀后的 Job 回收 |
+| `python -X utf8 tools\test_rust_backend.py` | 当前主后端：纯 Rust 本地核心、歌单双向兼容、真实浏览器窗口、兼容进程清理、强杀后的 Job 回收 |
 | `python -X utf8 tools\test_go_engine.py` | go 引擎隔离验收：元搜索零 inspect、并发去重/上限、preview 拒绝、短版 defer+替补、Range、完整下载与 mutagen、歌词、手动换源、sidecar 退出 |
 | `python -X utf8 tools\test_go_rust_entry.py` | 从默认 Rust 入口走三层真实链路：health/about、搜索→解析→Range→下载、正常退出与强杀后嵌套 sidecar 回收 |
-| `python -X utf8 tools\test_startup_latency.py` | 正常 shell 模式冷启动与再次打开：静默回环端口不拖住启动、原生 `/api/ping` 轻量应答、第二次启动只唤回唯一实例并快速退出 |
+| `python -X utf8 tools\test_startup_latency.py` | 正常 shell 模式冷启动与再次打开：静默回环端口不拖住启动、默认确为 Chromium `chrome.exe` 独立 profile、原生关窗保护与托盘隐藏/叫回、原生 `/api/ping`、第二次启动只唤回唯一实例并快速退出（5 项） |
+| `python -X utf8 tools\test_background_audio.py` | 真实 Chromium 窗口播放本地 WAV：真实鼠标点原生 X、真实 `Alt+F4` / `Ctrl+W` 隐藏但音频继续、托盘叫回同一页面、退出清理（17 项） |
+| `python -X utf8 tools\test_web_glass.py` | 真实 Chromium 窗口下的网页壁纸实时磨砂、液态玻璃折射、动态壁纸响应与切回静态图片恢复 |
 | `python -X utf8 tools\bench_rust_backend.py` | 同机隔离性能对比并刷新 `build\rust-backend-bench.json` |
 | 其余 `tools\test_*.py` / `.mjs` | 历史前端、歌词和旧 Python 宿主的开发验收脚本，未作为当前发行入口 |
 
@@ -326,7 +329,7 @@ v1.4.2 起默认在线组件分发 [go-music-dl / go-music-lib](https://github.c
 
 完整版（每个版本、每个分组）在 [CHANGELOG.md](CHANGELOG.md)，软件「关于」页里也能直接看。
 
-- **1.4.2（2026-12-21）** —— 默认入口切到 Rust 主程序并保留隐藏 Python 兼容进程；修复网页壁纸实时磨砂；在线搜索/解析改用本机 go-music-lib v1.1.11 sidecar：元数据优先、受控解析、并发去重、试听拒绝、百余秒短版透明替补、真实 Range 取流与完整下载、go 歌词与 Cookie 热同步；默认不再导入 musicdl，显式回滚保留。完整更新见 [CHANGELOG.md](CHANGELOG.md)。
+- **1.4.2（2026-12-21）** —— 默认入口切到 Rust 主程序并保留隐藏 Python 兼容进程，修复冷启动探测空等；在线搜索/解析改用本机 go-music-lib v1.1.11 sidecar：元数据优先、受控解析、并发去重、试听拒绝、百余秒短版透明替补、真实 Range 取流与完整下载、go 歌词与 Cookie 热同步，默认不再导入 musicdl，显式回滚保留；默认窗口升级为独立配置、精简后台的 Chromium / Google Chrome `--app`，修复网页壁纸实时磨砂；推荐页卡片悬停减少掉帧与首次卡顿尖峰，并去掉悬停外投影，保留弹簧抬升、粉光和液态折射。完整更新见 [CHANGELOG.md](CHANGELOG.md)。
 - **1.4.0** —— 独立置顶桌面歌词（四种材质、四套配色、实时模糊 / Haze、快捷设置）+ 界面「Aa 调字」+ 手动切换播放源；
   搜索改为元数据优先、先在界面列出再按需解析直链，各源结果分别保留；修了酷狗试听冒充整首、搜到却拿不到直链的歌被丢掉。
 - **1.4.1** —— 修复关闭播放器页面后音乐停止：原生标题栏 X、`Alt+F4`、`Ctrl+W` 改为隐藏原窗口，页面、队列、音频和桌面歌词同步继续运行；托盘叫回原窗口与原进度，彻底退出时清理隐藏窗口。
@@ -349,7 +352,7 @@ v1.4.2 起默认在线组件分发 [go-music-dl / go-music-lib](https://github.c
 [Pillow](https://python-pillow.org/)（托盘图标）·
 [pystray](https://github.com/moses-palmer/pystray)（托盘）·
 [PyInstaller](https://pyinstaller.org/)（打包）·
-Microsoft Edge（窗口外壳）
+Google Chrome / Chromium（默认窗口外壳）· Microsoft Edge（可选兼容回退）
 
 ---
 

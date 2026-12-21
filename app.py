@@ -5,7 +5,7 @@ MusicDL 现代界面后端 (本地 HTTP 服务)
     - 试听: 代理转发音频流 (带平台 headers/cookies, 支持 Range 拖动进度)
     - 下载: 后台任务 + 实时进度 (按落盘文件大小计算)
     - 本地库: 扫描下载目录, mutagen 读标签/时长/封面
-    - 窗口: 用 Edge/Chrome 的 --app 模式打开无地址栏窗口, 也可以在任意浏览器里访问
+    - 窗口: 优先用 Chromium/Google Chrome 的 --app 模式打开无地址栏窗口（Edge 仅回退）, 也可以在任意浏览器里访问
 
 依赖: musicdl (pip) + mutagen (随 musicdl 安装) + requests, 均为本机已有。
 '''
@@ -79,6 +79,12 @@ ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 if not os.path.exists(ICON_PATH):
     ICON_PATH = os.path.join(BUNDLE_DIR, 'icon.ico')
 RUNTIME_DIR = os.path.join(APP_DIR, 'runtime')
+# 新版窗口外壳使用独立的 Chromium profile。不复用 Edge 的 webprofile，避免旧进程
+# 的缓存锁和浏览器升级迁移影响启动；旧目录只作为可清理的历史缓存保留。
+CHROMIUM_PROFILE_DIR = os.path.join(RUNTIME_DIR, 'chromium-profile')
+LEGACY_EDGE_PROFILE_DIR = os.path.join(RUNTIME_DIR, 'webprofile')
+# 只保存启动器的诊断信息（不含任何账号或配置）；随 /api/tray 只读返回。
+BROWSER_INFO = {'path': '', 'family': '', 'version': ''}
 CONFIG_PATH = os.path.join(APP_DIR, 'config.json')
 if not FROZEN:
     # 仅开发/自动测试使用：让测试数据、日志、账号态完全落进临时目录。
@@ -432,9 +438,12 @@ APP_LICENSES = [
      'url': 'https://github.com/quodlibet/mutagen', 'note': '读取本地音乐标签、内嵌封面与歌词'},
     {'name': 'rich / F2 / tqdm', 'version': '', 'license': 'MIT',
      'url': 'https://github.com/Textualize/rich', 'note': 'musicdl 的终端进度与下载依赖'},
+    {'name': 'Chromium 窗口（Google Chrome / Chromium）', 'version': '', 'license': 'BSD-3-Clause 等 Chromium 开源许可；Google Chrome 构建另含其使用条款',
+     'url': 'https://www.chromium.org/',
+     'note': '默认窗口外壳：优先使用本机 Chromium / Google Chrome 的 --app 模式渲染本地页面；不属于本项目代码'},
     {'name': 'Microsoft Edge', 'version': '', 'license': 'Microsoft 软件许可条款',
      'url': 'https://www.microsoft.com/edge',
-     'note': '本播放器的窗口外壳（--app 模式），只用来渲染本地页面，不属于开源组件'},
+     'note': '仅作兼容回退：本机没有可用的 Chromium / Google Chrome 时，才用 Edge --app 保持播放器可用'},
 ]
 
 
@@ -456,7 +465,7 @@ def load_config():
         # 关掉(false)就回到旧行为: 只有拿到直链的歌才出现在结果里
         'search_keep_unplayable': True,
         'suspend_to_tray': True,          # 关窗后进程继续挂在任务栏托盘里, 不自动退出
-        'frameless': True,                # 去掉 Edge 原生标题栏, 顶栏并进软件自己画
+        'frameless': True,                # 去掉 Chromium 原生标题栏, 顶栏并进软件自己画
         'update_check': True,             # 启动后自动看一眼 GitHub 有没有新版本
         'appearance': {                   # 外观自定义, 前端读/写这一块
             'accent': 265,                # 主题色色相 0-360
@@ -2276,7 +2285,7 @@ def asset_version():
 
 # ---------------------------------------------------------------- 缓存清理
 def _tree_stat(path):
-    '''(字节, 文件数)。webprofile 这种几千个小文件的目录也照算, 读不到的就跳过'''
+    '''(字节, 文件数)。浏览器 profile 这种几千个小文件的目录也照算, 读不到的就跳过'''
     total = files = 0
     for dp, dn, fn in os.walk(path):
         for f in fn:
@@ -2311,8 +2320,8 @@ def cache_targets():
          'note': '__pycache__，删掉不影响运行',
          'dirs': [os.path.join(APP_DIR, '__pycache__'), os.path.join(APP_DIR, 'tools', '__pycache__')], 'tick': True},
         {'id': 'webprofile', 'label': '窗口浏览器缓存',
-         'note': '播放器窗口用的 Edge profile；窗口开着时部分文件被占用，建议关掉窗口再清',
-         'dirs': [os.path.join(RUNTIME_DIR, 'webprofile')], 'tick': False},
+         'note': '播放器窗口用的 Chromium profile（及旧版留存的 Edge profile）；窗口开着时部分文件被占用，建议关掉窗口再清',
+         'dirs': [CHROMIUM_PROFILE_DIR, LEGACY_EDGE_PROFILE_DIR], 'tick': False},
     ]
 
 
@@ -2501,7 +2510,7 @@ def about_info():
                if GO_ENABLED else '当前显式使用旧版 musicdl 回滚引擎。'),
             'go-music-dl / music-lib 采用 GNU AGPL-3.0；musicdl 采用 PolyForm Noncommercial 1.0.0（仅旧引擎回滚使用，仅限非商业用途）。',
             '所有音乐版权归各平台与版权方所有，本工具只做本机播放与下载，请遵守对应平台的使用条款。',
-            '窗口外壳使用本机已安装的 Microsoft Edge（--app 模式），页面与数据全部留在本机 127.0.0.1，不上传任何内容。',
+            '窗口外壳优先使用本机已安装的 Chromium / Google Chrome（--app 模式；没有时才兼容回退 Microsoft Edge），页面与数据全部留在本机 127.0.0.1，不上传任何内容。',
         ],
     }
 
@@ -7947,7 +7956,7 @@ def window_action(action):
         if action == 'minimize':
             u.ShowWindow(hwnd, 6)                      # SW_MINIMIZE
         elif action == 'close':
-            # 不能真的销毁 Edge 页面：<audio> 和播放队列都在页面里，销毁后声音会停。
+            # 不能真的销毁 Chromium 页面：<audio> 和播放队列都在页面里，销毁后声音会停。
             # 留在托盘时先把窗口隐藏，进程、页面和音频解码线程都继续运行；托盘「彻底退出」才真关。
             n = close_app_window()
             if not n:
@@ -7990,7 +7999,7 @@ def _dwm_set(dwm, hwnd, attr, value):
 
 
 def set_frameless(on):
-    '''把 Edge --app 那条白标题栏并进软件: 染成跟界面同色的深色标题栏
+    '''把 Chromium --app 那条白标题栏并进软件: 染成跟界面同色的深色标题栏
 
     Chromium 的 --app 窗口一定会自己画一条标题栏(硬清 WS_CAPTION 只会变成一条
     半透明假标题栏, 还会挡住页面), 所以走"染色"路线: 底色/文字/边框全部换成界面
@@ -8025,7 +8034,7 @@ def set_frameless(on):
 
 
 def frameless_watch():
-    '''盯着窗口: 新开的窗口、被 Edge 自己改回浅色的窗口, 过两秒再染一次
+    '''盯着窗口: 新开的窗口、被 Chromium 自己改回浅色的窗口, 过两秒再染一次
 
     守护线程, 跟着进程一起走, 不需要收尾
     '''
@@ -8241,7 +8250,7 @@ def reveal_app_window(reason=''):
 
 
 def find_app_window(include_hidden=False):
-    '''找播放器窗口(Edge/Chrome 的 --app 窗口), 返回 hwnd 列表。
+    '''找播放器窗口(Chromium/Chrome 的 --app 窗口，兼容旧 Edge 窗口), 返回 hwnd 列表。
     include_hidden=True 时也把为了后台播放而隐藏的窗口找出来（叫回窗口用）。'''
     if os.name != 'nt':
         return []
@@ -8299,7 +8308,7 @@ def close_app_window():
 
 
 def close_browser_windows():
-    '''真正退出程序时销毁所有播放器窗口（包括已隐藏的），避免留下无声的 Edge 孤儿窗。'''
+    '''真正退出程序时销毁所有播放器窗口（包括已隐藏的），避免留下无声的 Chromium 孤儿窗。'''
     if os.name != 'nt':
         return 0
     try:
@@ -8435,6 +8444,9 @@ def tray_info():
         'port': SERVER_PORT[0],
         'pystray': pystray is not None,
         'nativeGuard': window_guard.status(),
+        'browser': BROWSER_INFO['family'],
+        'browserPath': BROWSER_INFO['path'],
+        'browserProfile': CHROMIUM_PROFILE_DIR if BROWSER_INFO['family'] != 'system-default' else '',
         'pid': os.getpid(),
     }
 
@@ -8456,16 +8468,51 @@ def alive_instance(port):
 
 
 def find_browser():
-    cands = [
-        os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    ]
+    """找窗口用的 Chromium 内核浏览器；Edge 只作没有 Chromium 时的兼容回退。
+
+    可用 DD_BROWSER 指定一个 Chromium/Chrome 可执行文件（排在最前）。同为本机
+    --app 外壳，默认轮到 Google Chrome 而不是 Edge：独立 profile 下它不会带入
+    Edge 的后台服务与扩展，实测新窗口进程更少、私有内存占用更低。
+    """
+    pf = os.environ.get('ProgramFiles', r'C:\Program Files')
+    pf86 = os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')
+    local = os.environ.get('LOCALAPPDATA', '')
+    cands = [os.environ.get('DD_BROWSER', '').strip()]
+    # 真正独立的 Chromium 或随项目放置的 Chromium 优先。
+    for root in (os.path.join(APP_DIR, 'chromium'), os.path.join(APP_DIR, 'build', 'chromium'),
+                 os.path.join(pf, 'Chromium', 'Application'), os.path.join(pf86, 'Chromium', 'Application'),
+                 os.path.join(local, 'Chromium', 'Application') if local else ''):
+        if root:
+            cands += [os.path.join(root, 'chrome.exe'), os.path.join(root, 'chromium.exe')]
+    # 本机已安装的 Google Chrome（Chromium 内核的稳定构建）。
+    for root in (os.path.join(pf, 'Google', 'Chrome', 'Application'),
+                 os.path.join(pf86, 'Google', 'Chrome', 'Application'),
+                 os.path.join(local, 'Google', 'Chrome', 'Application') if local else ''):
+        if root:
+            cands.append(os.path.join(root, 'chrome.exe'))
+    # 最后才回退 Edge，保证只有 Edge 的机器仍能打开窗口。
+    cands += [os.path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+              os.path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe')]
+    seen = set()
     for c in cands:
-        if os.path.exists(c):
-            return c
+        if not c:
+            continue
+        key = os.path.normcase(os.path.abspath(c))
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isfile(c):
+            return os.path.abspath(c)
     return None
+
+
+def browser_family(path):
+    name = os.path.basename(path or '').lower()
+    if name == 'msedge.exe':
+        return 'edge'
+    if name in ('chrome.exe', 'chromium.exe', 'chromium-browser.exe'):
+        return 'chromium'
+    return 'custom'
 
 
 def open_window(port):
@@ -8474,7 +8521,11 @@ def open_window(port):
         url += '?dbg=1'          # 临时探针: DD_DBG=1 启动时页面会把切视图的毫秒级数据回传(量完就撤)
     browser = find_browser()
     if browser:
-        profile = os.path.join(RUNTIME_DIR, 'webprofile')
+        profile = CHROMIUM_PROFILE_DIR
+        try:
+            os.makedirs(profile, exist_ok=True)
+        except Exception as err:
+            log('prepare browser profile failed:', err)
         # [本地补丁] 先在屏幕外起: 页面首帧之前是白的、玻璃/镜片也要过一会儿才画完,
         # 让它在这时候就被看见, 就是"打开后过一下子(模糊)才有效果"。页面就绪后由
         # /api/boot-ok 把窗口挪回来(见 reveal_app_window), 另有兜底超时。
@@ -8484,10 +8535,20 @@ def open_window(port):
                 # 屏幕外的窗口 Chromium 会当"被遮挡/不活跃", 不关掉这些它连镜片都懒得建
                 '--disable-features=Translate,CalculateNativeWinOcclusion',
                 '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
-                '--disable-background-timer-throttling']
+                '--disable-background-timer-throttling',
+                # 本地播放器只需渲染自己的页面。关掉隔离窗口用不到的后台扩展/服务，
+                # 并把同站渲染进程合并；不要用 --single-process（会破坏媒体解码与稳定隔离）。
+                '--disable-extensions', '--disable-component-extensions-with-background-pages',
+                '--disable-default-apps', '--disable-sync', '--disable-background-networking',
+                '--disable-component-update', '--no-service-autorun',
+                '--disable-client-side-phishing-detection', '--metrics-recording-only',
+                '--no-pings', '--disable-domain-reliability', '--disable-breakpad',
+                '--process-per-site']
         try:
             subprocess.Popen(args, close_fds=True)
-            log('opened app window (off-screen):', browser)
+            family = browser_family(browser)
+            BROWSER_INFO.update({'path': browser, 'family': family})
+            log(f'opened app window (off-screen, {family}):', browser)
             # [本地补丁] 每次开窗都是新的一轮: 本轮的"露面"标志必须清零, 否则新窗口永远不露面。
             _BOOT_REVEALED['done'] = False
             _BOOT_GHOST['alpha0'] = False
@@ -8504,6 +8565,7 @@ def open_window(port):
         except Exception as err:
             log('browser launch failed:', err)
     try:
+        BROWSER_INFO.update({'path': '', 'family': 'system-default'})
         webbrowser.open(url)
         return True
     except Exception as err:
