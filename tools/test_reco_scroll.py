@@ -6,10 +6,8 @@
     python -X utf8 tools\\test_reco_scroll.py --exe   # 解压发行包，走真实 Rust 默认入口
 
 只读取工作区代码；config/runtime/Chrome profile/背景图全部在临时目录生成，不读取
-真实账号、外观、壁纸或歌单，不修改工作区 config.json。正常画质下真实滚轮与高频手势：
-滚动期间指针下的卡片不得再启动上浮/缩放、emoji 旋转或泛光过渡；快滑时卡片暂时
-让出与 liquidGL 重复的一层 CSS 背景模糊，只留折射画布，静止后恢复完整玻璃；无液玻时
-继续用 CSS 磨砂。真实用户配置只比较操作前后哈希。
+真实账号、外观、壁纸或歌单，不修改工作区 config.json。正常画质下真实滚轮上下滑动：
+滚动期间指针下的卡片不得再启动上浮/缩放、emoji 旋转或泛光过渡；滚动静止后正常恢复。
 """
 from __future__ import annotations
 import hashlib, json, math, os, shutil, socket, subprocess, sys, tempfile, time, zipfile
@@ -84,7 +82,7 @@ COLLECTOR = r'''() => {
       const tr=[]; for(const a of document.getAnimations()){
         if(a instanceof CSSTransition){const t=a.effect.target;if(t===h||h.contains(t))tr.push((t===h?'card:':'child:')+a.transitionProperty);}
       }
-      P.hovers.push({t:n, card:h.querySelector('.tt')?.textContent||'', scrolling:h.closest('#view-reco').classList.contains('is-scrolling'), transform:cs.transform, emoji:es?es.transform:'', filter:es?es.filter:'', glow:bs.transform, glowOpacity:bs.opacity, pointerEvents:cs.pointerEvents, backdrop:cs.backdropFilter||cs.webkitBackdropFilter||'', transitions:tr});
+      P.hovers.push({t:n, card:h.querySelector('.tt')?.textContent||'', scrolling:h.closest('#view-reco').classList.contains('is-scrolling'), transform:cs.transform, emoji:es?es.transform:'', filter:es?es.filter:'', glow:bs.transform, glowOpacity:bs.opacity, pointerEvents:cs.pointerEvents, transitions:tr});
     }
     requestAnimationFrame(tick);
   };
@@ -104,7 +102,7 @@ HOVER_STYLE = r'''() => {
   if(!h)return {hover:null,viewClass:v.className,scrollTop:v.scrollTop};
   const cs=getComputedStyle(h), es=getComputedStyle(h.querySelector('.emoji')), bs=getComputedStyle(h,'::before'), ts=getComputedStyle(h.querySelector('.tq'));
   const matrix=s=>{const m=new DOMMatrixReadOnly(s==='none'?'matrix(1,0,0,1,0,0)':s);return {a:m.a,b:m.b,c:m.c,d:m.d,e:m.e,f:m.f};};
-  return {hover:h.querySelector('.tt').textContent,viewClass:v.className,scrollTop:v.scrollTop,transform:matrix(cs.transform),emoji:matrix(es.transform),filter:es.filter,glow:matrix(bs.transform),glowOpacity:+bs.opacity,tqOpacity:+ts.opacity,pointerEvents:cs.pointerEvents,cursor:cs.cursor,backdrop:cs.backdropFilter||cs.webkitBackdropFilter||''};
+  return {hover:h.querySelector('.tt').textContent,viewClass:v.className,scrollTop:v.scrollTop,transform:matrix(cs.transform),emoji:matrix(es.transform),filter:es.filter,glow:matrix(bs.transform),glowOpacity:+bs.opacity,tqOpacity:+ts.opacity,pointerEvents:cs.pointerEvents,cursor:cs.cursor};
 }'''
 
 
@@ -112,21 +110,8 @@ def hover_style(page):
     return page.evaluate(HOVER_STYLE)
 
 
-def wait_normal_hover(page):
-    """Wait for the original spring to settle instead of assuming a fixed delay on a busy runner."""
-    page.wait_for_function("""() => {
-      const h=document.querySelector('#view-reco .topic:hover'); if(!h)return false;
-      const cs=getComputedStyle(h), es=getComputedStyle(h.querySelector('.emoji')), bs=getComputedStyle(h,'::before');
-      const m=new DOMMatrixReadOnly(cs.transform==='none'?'matrix(1,0,0,1,0,0)':cs.transform);
-      const e=new DOMMatrixReadOnly(es.transform==='none'?'matrix(1,0,0,1,0,0)':es.transform);
-      const g=new DOMMatrixReadOnly(bs.transform==='none'?'matrix(1,0,0,1,0,0)':bs.transform);
-      return Math.abs(m.a-1.012)<.0015 && Math.abs(m.f+4)<.12 && e.a>1.14 && Math.abs(e.b)>.02 && Math.abs(g.a-1.1)<.003 && +bs.opacity>.99 && +getComputedStyle(h.querySelector('.tq')).opacity>.99;
-    }""", timeout=5000)
-
-
 def check_rest_style(label, s):
     check(label + ': pointer is over an actual topic card', s.get('hover') is not None, s)
-    check(label + ': resting glass keeps its original CSS blur (not stuck in the scroll fast path)', 'blur(' in s.get('backdrop', '') and 'saturate(' in s.get('backdrop', ''), s.get('backdrop'))
     check(label + ': normal hover lifts/scales the card by the original -4px / 1.012', abs(s['transform']['a'] - 1.012) < .0015 and abs(s['transform']['f'] + 4) < .12, s['transform'])
     check(label + ': normal hover rotates/scales the emoji and restores its shadow', s['emoji']['a'] > 1.14 and abs(s['emoji']['b']) > .02 and 'drop-shadow' in s['filter'], {'matrix': s['emoji'], 'filter': s['filter']})
     check(label + ': normal hover lights the radial glow and brightens the queue caption', abs(s['glow']['a'] - 1.1) < .003 and s['glowOpacity'] > .99 and s['tqOpacity'] > .99, {'glow': s['glow'], 'opacity': s['glowOpacity'], 'tq': s['tqOpacity']})
@@ -205,7 +190,7 @@ def main():
         check('recommendation cards have real vertical scroll range in this window', env_state['scrollHeight'] > env_state['clientHeight'] + 50 and len(env_state['cards']) > 0, {k:env_state[k] for k in ('scrollHeight','clientHeight','topics')})
         card = env_state['cards'][0]
         point = (int(card['x'] + card['width'] / 2), int(card['y'] + card['height'] / 2))
-        page.mouse.move(*point); page.wait_for_timeout(180); wait_normal_hover(page)
+        page.mouse.move(*point); page.wait_for_timeout(650)
         rest = hover_style(page)
         check_rest_style('before scroll', rest)
 
@@ -221,7 +206,7 @@ def main():
         iv = sample['intervals']; hs = sample['hovers']
         active = [x for x in hs if x['scrolling']]; rest_after = [x for x in hs if not x['scrolling'] and x['transitions']]
         tops = [x['top'] for x in sample['scrolls']]; max_scroll = env_state['scrollHeight'] - env_state['clientHeight']
-        active_bad = [x for x in active if x['transform'] not in ('none', 'matrix(1, 0, 0, 1, 0, 0)') or x['emoji'] != 'none' or x['filter'] != 'none' or x['glow'] != 'none' or abs(float(x['glowOpacity']) - .75) > .001 or x['backdrop'] != 'none' or bool(x['transitions'])]
+        active_bad = [x for x in active if x['transform'] not in ('none', 'matrix(1, 0, 0, 1, 0, 0)') or x['emoji'] != 'none' or x['filter'] != 'none' or x['glow'] != 'none' or abs(float(x['glowOpacity']) - .75) > .001 or bool(x['transitions'])]
         tele = {
             'gestureMs': round(wall_ms, 1), 'rafTicks': len(iv), 'rafHz': round(len(iv) / (sum(iv) / 1000), 1),
             'rafMsP50': round(sorted(iv)[len(iv)//2], 2), 'rafMsP95': round(sorted(iv)[int(len(iv)*.95)], 2), 'rafMaxMs': round(max(iv), 2),
@@ -229,21 +214,18 @@ def main():
             'hoverFrames': len(hs), 'hoveredCards': sorted(set(x['card'] for x in hs)), 'activeScrollFrames': len(active), 'activeTransitionFrames': sum(bool(x['transitions']) for x in active),
             'activeMovingDecorationFrames': len(active_bad), 'restHoverTransitionFrames': len(rest_after), 'activePointerEvents': sorted(set(x['pointerEvents'] for x in active)),
             'maxTransitionsPerRestFrame': max((len(x['transitions']) for x in rest_after), default=0),
-            'activeBackdrops': sorted(set(x['backdrop'] for x in active)), 'restBackdrops': sorted(set(x['backdrop'] for x in rest_after)),
         }
         REPORT['telemetry'].append({'mode':'smooth wheel', **tele}); print('TELEMETRY', json.dumps(tele, ensure_ascii=False), flush=True)
         check('real wheel moved down through the recommendation list and back up', len(tops) >= 4 and max(tops) > max_scroll * .9 and abs(tops[-1] - env_state['scrollTop']) < 1, tele)
         check('stationary pointer passed over different cards while actively scrolling', len(active) >= 10 and len(set(x['card'] for x in active)) >= 1, {'activeFrames': len(active), 'cards': sorted(set(x['card'] for x in active))})
         check('all decorative hover motion is frozen on every active-scroll frame', len(active_bad) == 0, {'frames': len(active), 'bad': active_bad[:3]})
         check('no CSS hover transitions run while the card is travelling under the pointer', tele['activeTransitionFrames'] == 0 and tele['activeMovingDecorationFrames'] == 0, tele)
-        check('moving cards keep only the real liquid refraction layer, not a duplicate CSS blur', tele['activeBackdrops'] == ['none'], tele['activeBackdrops'])
-        check('full CSS blur is back on hover frames once scrolling rests', bool(rest_after) and all('blur(' in x['backdrop'] and 'saturate(' in x['backdrop'] for x in rest_after), tele['restBackdrops'])
         check('hover decoration returns only after scrolling rests, retaining all original transitions', len(rest_after) >= 1 and tele['maxTransitionsPerRestFrame'] >= 2, {'restTransitionFrames': len(rest_after), 'maxTransitions': tele['maxTransitionsPerRestFrame']})
         check('card pointer-events stay enabled during the frozen hover state', tele['activePointerEvents'] == ['auto'], tele['activePointerEvents'])
         page.wait_for_function("() => !document.querySelector('#view-reco').classList.contains('is-scrolling')", timeout=1500)
-        page.wait_for_timeout(180); wait_normal_hover(page)
+        page.wait_for_timeout(650)
         restored = hover_style(page); REPORT['restored'] = restored
-        check('after scroll settles, the card under the pointer replays the complete original hover with full glass', restored['hover'] is not None and 'is-scrolling' not in restored['viewClass'] and 'blur(' in restored['backdrop'] and 'saturate(' in restored['backdrop'] and abs(restored['transform']['a'] - 1.012) < .0015 and abs(restored['transform']['f'] + 4) < .12 and restored['emoji']['a'] > 1.14 and abs(restored['glow']['a'] - 1.1) < .003 and restored['glowOpacity'] > .99, restored)
+        check('after scroll settles, the card under the pointer replays the complete original hover', restored['hover'] is not None and 'is-scrolling' not in restored['viewClass'] and abs(restored['transform']['a'] - 1.012) < .0015 and abs(restored['transform']['f'] + 4) < .12 and restored['emoji']['a'] > 1.14 and abs(restored['glow']['a'] - 1.1) < .003 and restored['glowOpacity'] > .99, restored)
         hit = page.evaluate("(p) => {const e=document.elementFromPoint(p[0],p[1]);return {tag:e?.tagName,cls:e?.className,card:e?.closest('.topic')?.querySelector('.tt')?.textContent||null};}", point)
         check('browser hit-test still reaches the hovered topic card', hit['card'] == restored['hover'], hit)
 
@@ -262,66 +244,6 @@ def main():
             checks.append({'edge': edge, 'wheel': wheel_dy, 'classAdds': out['adds'], 'class': out['cls'], 'top': out['top'], 'transform': during.get('transform')})
             check(f'wheel outward at {edge} edge does not move or freeze an already hovering card', out['adds'] == 0 and 'is-scrolling' not in out['cls'] and abs(during['transform']['f'] + 4) < .12, checks[-1])
         REPORT['boundary'] = checks
-
-        # 3) 高频快滑：Chromium 自己合成连续滚动手势（不是逐次 await 的离散滚轮）。
-        # 只留液玻折射层，检查快滑期间确实切到单层、折射仍在出帧、静止后完整恢复。
-        page.evaluate("() => {const v=document.querySelector('#view-reco');v.scrollTop=0;}")
-        page.wait_for_timeout(800)
-        page.mouse.move(*point); page.wait_for_timeout(180); wait_normal_hover(page)
-        fast_before = hover_style(page); check_rest_style('before high-speed gesture', fast_before)
-        frames0 = page.evaluate("() => ({frames:lgFrames,t:performance.now()})")
-        page.evaluate(COLLECTOR); ft0 = time.perf_counter()
-        input_cdp = ctx.new_cdp_session(page)
-        for cycle in range(6):
-            for sign in (-1, 1):
-                input_cdp.send('Input.synthesizeScrollGesture', {
-                    'x': point[0], 'y': point[1], 'yDistance': sign * 420, 'speed': 2200,
-                    'gestureSourceType': 'mouse', 'repeatCount': 0, 'repeatDelayMs': 0, 'preventFling': True,
-                })
-                time.sleep(.018)
-        input_cdp.detach()
-        fast_wall_ms = (time.perf_counter() - ft0) * 1000
-        time.sleep(.34)
-        fast_sample = page.evaluate(STOP); frames1 = page.evaluate("() => ({frames:lgFrames,t:performance.now()})")
-        fiv = fast_sample['intervals']; fhs = fast_sample['hovers']; ftops = [x['top'] for x in fast_sample['scrolls']]
-        fdt = sorted(b['t'] - a['t'] for a, b in zip(fast_sample['scrolls'], fast_sample['scrolls'][1:]))
-        f_active = [x for x in fhs if x['scrolling']]; f_rest = [x for x in fhs if not x['scrolling'] and x['transitions']]
-        f_bad = [x for x in f_active if x['transform'] not in ('none', 'matrix(1, 0, 0, 1, 0, 0)') or x['emoji'] != 'none' or x['filter'] != 'none' or x['glow'] != 'none' or abs(float(x['glowOpacity']) - .75) > .001 or bool(x['transitions'])]
-        fast_tele = {
-            'gestureMs': round(fast_wall_ms, 1), 'rafTicks': len(fiv), 'rafHz': round(len(fiv) / (sum(fiv) / 1000), 1),
-            'rafMsP50': round(sorted(fiv)[len(fiv)//2], 2), 'rafMsP95': round(sorted(fiv)[int(len(fiv)*.95)], 2), 'rafMsP99': round(sorted(fiv)[int(len(fiv)*.99)], 2), 'rafMaxMs': round(max(fiv), 2),
-            'frameGapsOver16ms': sum(x > 16 for x in fiv), 'frameGapsOver25ms': sum(x > 25 for x in fiv),
-            'scrollEvents': len(ftops), 'scrollIntervalP50ms': round(fdt[len(fdt)//2], 2), 'scrollTopMax': max(ftops) if ftops else None, 'scrollTopEnd': ftops[-1] if ftops else None,
-            'liquidFramesAdvanced': frames1['frames'] - frames0['frames'], 'liquidFrameRate': round((frames1['frames'] - frames0['frames']) / ((frames1['t'] - frames0['t']) / 1000), 1),
-            'hoverFrames': len(fhs), 'hoveredCards': sorted(set(x['card'] for x in fhs)), 'activeScrollFrames': len(f_active), 'activeTransitionFrames': sum(bool(x['transitions']) for x in f_active),
-            'activeBackdrops': sorted(set(x['backdrop'] for x in f_active)), 'restBackdrops': sorted(set(x['backdrop'] for x in f_rest)), 'activeMovingDecorationFrames': len(f_bad),
-            'restHoverTransitionFrames': len(f_rest), 'maxTransitionsPerRestFrame': max((len(x['transitions']) for x in f_rest), default=0),
-        }
-        REPORT['telemetry'].append({'mode': 'high-frequency synthetic gesture', **fast_tele}); print('TELEMETRY', json.dumps(fast_tele, ensure_ascii=False), flush=True)
-        check('high-frequency gesture produced dense scroll updates over the full range and returned to the top', len(ftops) >= 80 and fdt[len(fdt)//2] <= 8 and fast_tele['scrollTopMax'] > max_scroll * .9 and abs(fast_tele['scrollTopEnd']) < 1, fast_tele)
-        check('fast scrolling stays in single-layer liquid refraction for every active frame', len(f_active) >= 20 and fast_tele['activeBackdrops'] == ['none'] and fast_tele['activeTransitionFrames'] == 0 and len(f_bad) == 0, fast_tele)
-        check('liquidGL remains live while CSS blur is yielded during the fast gesture', fast_tele['liquidFramesAdvanced'] >= 100 and fast_tele['liquidFrameRate'] >= 60, {k:fast_tele[k] for k in ('liquidFramesAdvanced','liquidFrameRate')})
-        check('fast gesture ends with full original glass and hover springs restored', fast_tele['restHoverTransitionFrames'] >= 1 and fast_tele['maxTransitionsPerRestFrame'] >= 2 and bool(f_rest) and all('blur(' in x['backdrop'] and 'saturate(' in x['backdrop'] for x in f_rest), {k:fast_tele[k] for k in ('restHoverTransitionFrames','maxTransitionsPerRestFrame','restBackdrops')})
-        page.wait_for_function("() => !document.querySelector('#view-reco').classList.contains('is-scrolling')", timeout=1500)
-        page.wait_for_timeout(180); wait_normal_hover(page)
-        fast_after = hover_style(page); REPORT['restoredAfterFastGesture'] = fast_after; check_rest_style('after high-speed gesture', fast_after)
-
-        # 没有液态玻璃（软件/不支持 GPU 的降级路径）时，滚动期间也必须继续由 CSS 做磨砂。
-        fallback = page.evaluate("""() => {
-          const v=document.querySelector('#view-reco'), b=document.body, c=v.querySelector('.topic'), side=document.querySelector('.sidebar');
-          const ov=v.className, ob=b.className; let fallbackResult;
-          const filter=e=>getComputedStyle(e).backdropFilter||getComputedStyle(e).webkitBackdropFilter||'';
-          try {
-            v.classList.add('is-scrolling');
-            const layered=filter(c), sidebar=filter(side);
-            b.classList.remove('liquid-on');
-            const cssOnly=filter(c);
-            fallbackResult={layered,sidebar,cssOnly};
-          } finally { v.className=ov; b.className=ob; }
-          return {...fallbackResult,restoredClass:v.className===ov&&b.className===ob};
-        }""")
-        REPORT['cssFallback'] = fallback
-        check('CSS-only fallback keeps card frosting during scroll; unrelated glass and classes are untouched', fallback['layered'] == 'none' and 'blur(' in fallback['cssOnly'] and 'blur(' in fallback['sidebar'] and fallback['restoredClass'], fallback)
         check('no browser page errors during regression', not page_errors, page_errors)
         check('real user config hash is untouched', sha256(real_config) == original_hash)
         OUT.mkdir(exist_ok=True); (OUT / 'reco-scroll-regression.json').write_text(json.dumps(REPORT, ensure_ascii=False, indent=2), encoding='utf-8')

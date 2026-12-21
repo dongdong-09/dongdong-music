@@ -802,14 +802,6 @@ svg.pop { animation: iconPop .34s var(--spring) both; }
   transform: none; filter: none; will-change: auto;
 }
 #view-reco.is-scrolling .topic:hover .tq { opacity: .85; }
-/* 快速滚动时，移动中的卡片只需保留一层玻璃：
-   liquidGL 已负责折射与磨砂；CSS backdrop-filter 再对同一张卡逐帧做一次全背景高斯模糊，
-   两层大滤镜叠加，高频滚动时会把快滑放大成掉帧。只在有真实折射画布的正常档、且确实
-   在滚动时让出 CSS 这一层；静止即恢复完整配方。没有液玻时仍用原来的 CSS 磨砂。 */
-body.liquid-on #view-reco.is-scrolling .topic {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
 /* 滚动尚未静止时已经按下卡片：保留按压缩放，不被上面的悬停冻结盖掉。 */
 #view-reco.is-scrolling .topic:active { transform: scale(.975); }
 
