@@ -34,7 +34,7 @@ from make_release import neutralize  # noqa: E402
 
 GO_SHA256 = '3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE'
 RUNTIME_FILES = (
-    'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py', 'kugou_account.py',
+    'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py', 'kugou_account.py', 'qq_playback.py',
     'we_pkg.py', 'window_guard.py', 'icon.ico', 'requirements.txt',
     'LICENSE', 'LICENSE-中文说明.md', 'README.md', '使用说明.md', 'CHANGELOG.md',
 )

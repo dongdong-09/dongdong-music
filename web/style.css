@@ -440,6 +440,7 @@ select:focus, .filter-input:focus, .num:focus { border-color: rgba(139, 92, 246,
 .tag { font-size: 10.5px; padding: 1px 7px; border-radius: 7px; letter-spacing: .4px; font-style: normal; }
 .tag.lossless { background: rgba(52, 211, 153, .18); color: #8ef0c5; border: 1px solid rgba(52, 211, 153, .35); }
 .tag.lossy { background: rgba(255, 255, 255, .1); color: var(--ink-dim); }
+.tag.quality { background: rgba(56, 189, 248, .16); color: #a5e5ff; border: 1px solid rgba(56, 189, 248, .35); }
 .tag.warn { background: rgba(251, 191, 36, .16); color: #ffe1a3; border: 1px solid rgba(251, 191, 36, .3); }
 .tag.play { background: rgba(34, 211, 238, .16); color: #a5f2ff; border: 1px solid rgba(34, 211, 238, .3); }
 

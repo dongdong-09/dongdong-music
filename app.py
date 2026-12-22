@@ -38,6 +38,7 @@ import window_guard
 import online_go as _online_go
 import performance_probe
 import kugou_account as _kugou_account
+import qq_playback as _qq_playback
 
 def _dir_writable(path):
     try:
@@ -633,23 +634,71 @@ GO_BOOTSTRAPPED = [False]
 GO_FALLBACK_SOURCES = ('MiguMusicClient', 'KuwoMusicClient', 'QianqianMusicClient')
 VIP_SOURCE_ORDER = ('QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient')
 VIP_QUALITY = 'auto'
+QQ_PLAYBACK = _qq_playback.QQMusicPlayback()
+
+
+def _qq_member_confirmed(ck=None):
+    """已登录且实时会员接口明确为会员；不把历史 vipType 或展示标签当取流能力。"""
+    ck = ck or qq_cookies() or {}
+    if not isinstance(ck, dict) or not ck or not qq_uin(ck):
+        return False
+    if not (str(ck.get('qm_keyst') or '') or str(ck.get('qqmusic_key') or '') or str(ck.get('musickey') or '')):
+        return False
+    try:
+        member = qq_membership(ck)
+        return bool(member.get('known') and member.get('vip'))
+    except Exception:
+        return False
 
 
 def _go_vip_active():
-    """返回当前确有会员音质权益的来源；关闭开关、探测失败或旧引擎一律按空处理。"""
+    """返回当前有明确会员权益的来源；实际放行还须逐档取流验证。
+
+    网易/酷狗沿用引擎的音质探测；QQ 的设置接口看不到实时会员态，改由应用
+    已实时核实的会员身份启用原生取流尝试。QQ 只有拿到完整授权并核验长度后
+    才计作会员音质命中，失败不会把普通回退标成会员档。
+    """
     if not GO_ENABLED or not bool(CONFIG.get('vip_source_priority', True)):
         return ()
+    found = set()
     try:
         be = _go_backend()
         probe = getattr(be, 'vip_sources', None)
-        if probe is None:
-            return ()
-        found = set(probe() or ())
-        return tuple(s for s in VIP_SOURCE_ORDER if s in found)
+        if probe is not None:
+            found = set(probe() or ())
     except Exception as err:
         # 不打印响应正文、Cookie 或账号信息；检测失败只回退普通选源，不影响播放。
         log(f'  vip-source probe skipped: {type(err).__name__}')
-        return ()
+    if _qq_member_confirmed():
+        found.add('QQMusicClient')
+    return tuple(s for s in VIP_SOURCE_ORDER if s in found)
+
+
+def _go_inspect_source(source, meta, active_vip):
+    """解析单个候选；QQ 会员档先走原生取流，失败保留 sidecar 与原回退链。
+
+    返回 (inspect 结果, QQ 原生失败类别)。类别只用于面向用户的固定说明，
+    不包含上游正文或任何票据/链接。
+    """
+    native_failure = ''
+    if source == 'QQMusicClient' and source in (active_vip or ()) and qq_cookies():
+        native = QQ_PLAYBACK.resolve(meta, qq_cookies() or {})
+        if native.get('valid') and not native.get('preview_only'):
+            with _GO_Q_LOCK:
+                _GO_SCHED['native_qq_ok'] = int(_GO_SCHED.get('native_qq_ok') or 0) + 1
+                _GO_SCHED['native_qq_last'] = str(native.get('quality') or '')[:24]
+            return native, ''
+        native_failure = str(native.get('category') or 'no_grant')
+        with _GO_Q_LOCK:
+            _GO_SCHED['native_qq_failed'] = int(_GO_SCHED.get('native_qq_failed') or 0) + 1
+            _GO_SCHED['native_qq_last'] = native_failure[:40]
+        log('  qq native resolve: ' + native_failure[:40])
+    res = _go_backend().inspect(meta)
+    if native_failure and isinstance(res, dict):
+        res = dict(res)
+        res['native_qq_attempted'] = True
+        res['native_qq_failure'] = native_failure
+    return res, native_failure
 
 
 def _go_with_vip_quality(meta, source, active_vip):
@@ -841,15 +890,35 @@ class GoTrack:
         self._download_url_cache = ''
         self._download_url_port = 0
         self._inspect = None
+        self.quality_label = ''
+        self.bitrate_kbps = 0
+        self.vip_quality_verified = False
+        self.native_qq_attempted = False
+        self._native_download_url = ''
+        self.default_download_headers = {}
+        self.default_download_cookies = {}
         if result is not None:
             self.apply_resolution(result)
 
     def apply_resolution(self, result):
         """只有通过 valid、非 preview_only 的 inspect 才能调用。"""
         self._inspect = dict(result or {})
-        self.ext = _go_ext_from_inspect(result)
+        self.ext = str((result or {}).get('ext') or '').lstrip('.').lower() or _go_ext_from_inspect(result)
         self.file_size = str(result.get('size') or '') or human_size(result.get('size_bytes') or 0)
         self.file_size_bytes = int(result.get('size_bytes') or 0)
+        self.quality_label = str(result.get('quality_label') or '')[:24]
+        try:
+            self.bitrate_kbps = max(0, int(result.get('bitrate_kbps') or 0))
+        except Exception:
+            self.bitrate_kbps = 0
+        self.vip_quality_verified = bool(result.get('vip_quality_verified') and result.get('native_qq'))
+        self.native_quality_verified = bool(result.get('native_quality_verified') and result.get('native_qq'))
+        self.native_qq_attempted = bool(result.get('native_qq_attempted') or result.get('native_qq'))
+        if self.native_quality_verified and isinstance(result.get('url'), str):
+            # 已核验的原生授权流只驻留内存；不写设置、日志、状态文件或歌曲元数据。
+            self._native_download_url = result['url']
+            self.default_download_headers = dict(result.get('headers') or {})
+            self.default_download_cookies = dict(result.get('cookies') or {})
         self.with_valid_download_url = True
         self._meta_only = False
         self._download_url_cache = ''
@@ -861,6 +930,8 @@ class GoTrack:
     def download_url(self):
         if not self.with_valid_download_url or self._meta_only:
             return None
+        if self._native_download_url:
+            return self._native_download_url
         be = GO_BACKEND
         try:
             port = int(getattr(be, '_port', 0) or 0)
@@ -1281,6 +1352,8 @@ def song_to_item(song, source, sid=None):
         'source': source,
         'sourceLabel': SOURCE_LABELS.get(source, source),
         'lossless': ext in LOSSLESS_EXTS,
+        'qualityLabel': str(getattr(song, 'quality_label', '') or ''),
+        'vipQualityVerified': bool(getattr(song, 'vip_quality_verified', False)),
         'ok': is_downloadable(song) and not preview_only,
         'stream': isinstance(url, str) and url.lower().startswith('http') and not preview_only,
         'hasLyric': bool(getattr(song, 'lyric', None)),
@@ -1596,7 +1669,9 @@ def _go_download_worker(task, song):
                 try:
                     task['pct'] = 0
                     task['got'] = 0
-                    with requests.get(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'},
+                    dl_headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'}
+                    dl_headers.update(getattr(song, 'default_download_headers', None) or {})
+                    with requests.get(url, headers=dl_headers,
                                       stream=True, timeout=(8, 35)) as resp:
                         if resp.status_code not in (200, 206):
                             raise RuntimeError(f'http_{resp.status_code}')
@@ -1627,6 +1702,11 @@ def _go_download_worker(task, song):
                         raise RuntimeError('incomplete_audio')
                     final_size = os.path.getsize(tmp)
                     if final_size != got:
+                        raise RuntimeError('incomplete_audio')
+                    expected = int(getattr(song, 'file_size_bytes', 0) or 0)
+                    if (getattr(song, 'vip_quality_verified', False) and expected > 0
+                            and (final_size < expected * 0.95 or final_size > expected * 1.05)):
+                        # 只有通过原生完整流核验的歌曲走这里；落盘后再次对照权威总长，试听不能当整曲保存。
                         raise RuntimeError('incomplete_audio')
                     os.replace(tmp, path)
                     task['got'] = final_size
@@ -2992,6 +3072,7 @@ _GO_SCHED = {
     'cv': threading.Condition(_GO_Q_LOCK), 'heap': [], 'seq': 0,
     'queued': set(), 'inflight': set(), 'explicit': set(), 'workers': False,
     'dropped': 0, 'resolved': 0, 'failed': 0, 'fallback_hits': 0, 'short_fallbacks': 0, 'vip_hits': 0,
+    'native_qq_ok': 0, 'native_qq_failed': 0, 'native_qq_last': '',
     'last': '',
 }
 _GO_MAX_QUEUE = 32
@@ -3175,7 +3256,7 @@ def _go_find_fallback(name, singer, primary_duration, primary_source, short_prim
                 continue
             cand = _go_with_vip_quality(cand, source, active_vip)
             try:
-                res = _go_backend().inspect(cand)
+                res, _native = _go_inspect_source(source, cand, active_vip)
             except Exception as err:
                 log(f'  go fallback inspect {source} failed: {type(err).__name__}')
                 continue
@@ -3249,12 +3330,12 @@ def _go_resolve_one(sid, explicit=False):
     result = None
     valid = False
     short_susp = False
+    native_failure = ''
     if song is None:
         try:
-            be = _go_backend()
-            result = be.inspect(meta)
+            result, native_failure = _go_inspect_source(source, meta, active_vip)
         except Exception as err:
-            log(f'  go inspect {sid} failed: {type(err).__name__}: {str(err)[:160]}')
+            log(f'  go inspect {sid} failed: {type(err).__name__}')
             _go_mark_failed(sid, explicit, f'{label} 解析失败，请稍后重试')
             return None
         valid = bool(result.get('valid') and not result.get('preview_only'))
@@ -3294,7 +3375,10 @@ def _go_resolve_one(sid, explicit=False):
         with _GO_Q_LOCK:
             _GO_SCHED['fallback_hits'] += 1
     if song is None:
-        reason = '平台只返回较短版本，点播时再确认完整音频' if (valid and not explicit) else _go_reason_text(result, label)
+        if native_failure and not valid:
+            reason = _qq_playback.failure_text(native_failure)
+        else:
+            reason = '平台只返回较短版本，点播时再确认完整音频' if (valid and not explicit) else _go_reason_text(result, label)
         _go_mark_failed(sid, explicit, reason)
         return None
     try:
@@ -3309,15 +3393,19 @@ def _go_resolve_one(sid, explicit=False):
             out = dict(item)
         with _GO_Q_LOCK:
             _GO_SCHED['resolved'] += 1
-            if hit_source in active_vip:
+            quality_hit = hit_source in active_vip and not (
+                hit_source == 'QQMusicClient' and getattr(song, 'native_qq_attempted', False)
+                and not getattr(song, 'vip_quality_verified', False))
+            if quality_hit:
                 _GO_SCHED['vip_hits'] = int(_GO_SCHED.get('vip_hits') or 0) + 1
             _GO_SCHED['last'] = f'{sid}: {hit_source} {song.ext}'
         log(f'  go resolved {sid}: {SOURCE_LABELS.get(hit_source, hit_source)} {song.ext} {song.file_size}'
             + (' [fallback]' if hit_source != source else '')
-            + (' [vip-source]' if hit_source in active_vip else ''))
+            + (' [vip-source]' if quality_hit else '')
+            + (f' [{song.quality_label}]' if getattr(song, 'quality_label', '') else ''))
         return out
     except Exception as err:
-        log(f'  go apply resolution {sid} failed: {type(err).__name__}: {str(err)[:160]}')
+        log(f'  go apply resolution {sid} failed: {type(err).__name__}')
         _go_mark_failed(sid, explicit, '音频信息写入失败，请重试')
         return None
 
@@ -3957,7 +4045,7 @@ def _go_manual_playback_song(source, name, singer, duration_s=0, log_result=True
                 continue
         try:
             cand = _go_with_vip_quality(cand, source, active_vip)
-            res = _go_backend().inspect(cand)
+            res, _native = _go_inspect_source(source, cand, active_vip)
         except Exception as err:
             log(f'  playback-source {label}: 解析失败 {type(err).__name__}')
             continue
@@ -3974,7 +4062,8 @@ def _go_manual_playback_song(source, name, singer, duration_s=0, log_result=True
     with MANUAL_SOURCE_LOCK:
         MANUAL_SOURCE_CACHE[cache_key] = (time.time(), chosen)
     if log_result:
-        log(f'  playback-source {label}: {name!r} -> {chosen.ext} {chosen.file_size_bytes} B ({time.time() - started:.1f}s)')
+        log(f'  playback-source {label}: -> {chosen.ext} {chosen.file_size_bytes} B ({time.time() - started:.1f}s)'
+            + (f' [{chosen.quality_label}]' if chosen.quality_label else ''))
     return chosen
 
 
@@ -4843,6 +4932,8 @@ def acct_save(d):
     except Exception as e:
         log(f'account: 保存登录态失败 {e}')
     if saved:
+        # 新的扫码/粘贴/退出都会换票据；丢弃旧票据续期结果与上游拒绝缓存。
+        QQ_PLAYBACK.reset()
         _go_sync_login_cookies()
 
 
@@ -5168,16 +5259,39 @@ def qq_finish_login(ent, jump=''):
                 # 日志或诊断链；这里只记录布尔和接口状态码。
                 chain.append('QQLogin@%s<%s> http=%s code=%s musicid=%s musickey=%s' % (
                     node, tag, rq.status_code, blk.get('code'), bool(mid), bool(mkey)))
-                if mkey or (blk.get('code') == 0 and mid):
-                    if mkey:
-                        s.cookies.set('qm_keyst', mkey, domain='.qq.com')
-                        s.cookies.set('qqmusic_key', mkey, domain='.qq.com')
-                        s.cookies.set('musickey', mkey, domain='.qq.com')
+                # 只有顶层与业务节点都明确成功、且确实签发了非空音乐票据才收下。
+                # 不能因错误应答恰好带了默认 musickey 就把一次失败登录存成有效登录。
+                top_ok = js.get('code') in (0, '0')
+                node_ok = blk.get('code') in (0, '0')
+                if top_ok and node_ok and isinstance(mkey, str) and mkey:
+                    s.cookies.set('qm_keyst', mkey, domain='.qq.com')
+                    s.cookies.set('qqmusic_key', mkey, domain='.qq.com')
+                    s.cookies.set('musickey', mkey, domain='.qq.com')
                     if mid:
                         s.cookies.set('uin', str(mid), domain='.qq.com')
                         s.cookies.set('qqmusic_uin', str(mid), domain='.qq.com')
-                    if data.get('refresh_key'):
-                        s.cookies.set('refresh_key', str(data['refresh_key']), domain='.qq.com')
+                    # 官方交换应答的刷新/访问凭据、身份关联和签发时间必须一起落地；
+                    # 只保存两个 music_key 会留下无法正常续期或缺少播放域身份的会话。
+                    for data_key, cookie_key in (
+                            ('refresh_token', 'psrf_qqrefresh_token'),
+                            ('access_token', 'psrf_qqaccess_token'),
+                            ('openid', 'psrf_qqopenid'),
+                            ('unionid', 'psrf_qqunionid'),
+                            ('encryptUin', 'euin'),
+                            ('musickeyCreateTime', 'psrf_musickey_createtime'),
+                            ('refresh_key', 'refresh_key')):
+                        val = data.get(data_key)
+                        if val not in (None, ''):
+                            safe_val = str(val).replace('\r', '').replace('\n', '')
+                            if safe_val:
+                                s.cookies.set(cookie_key, safe_val, domain='.qq.com')
+                    expires = data.get('expired_at')
+                    if isinstance(expires, (int, str)) and not isinstance(expires, bool):
+                        try:
+                            if int(expires) > 0:
+                                s.cookies.set('psrf_access_token_expiresAt', str(int(expires)), domain='.qq.com')
+                        except Exception:
+                            pass
                     break
             if key_ok():
                 break
@@ -7592,7 +7706,9 @@ class Handler(BaseHTTPRequestHandler):
                 resp = requests.get(url, headers=headers, cookies=getattr(song, 'default_download_cookies', None) or {},
                                     stream=True, timeout=(12, 90))
             except Exception as err:
-                return self._json({'error': f'取流失败: {err}'}, 502)
+                # requests 的异常文本可能包含完整签名 URL（vkey），不能回给页面或写日志。
+                log(f'audio upstream request failed: {type(err).__name__}')
+                return self._json({'error': '取流失败，请稍后重试或换一首'}, 502)
             if resp.status_code >= 400:
                 resp.close()
                 return self._json({'error': f'上游返回 {resp.status_code}'}, 502)

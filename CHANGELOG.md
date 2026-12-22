@@ -7,20 +7,25 @@
 
 ## 1.5.3 · 2026-12-22
 
-> 本版包含歌曲封面错配修复与 QQ 音乐会员身份识别修复。会员接口已认可本应用登录态，但账号卡片此前仍可能显示普通账号；本轮区分“账号是不是会员”和“实际能播哪个音质档”，不混用两套证据。
+> 本版包含歌曲封面错配修复、QQ 音乐会员身份识别修复及会员音质原生取流实现。会员接口已认可本应用登录态，但账号卡片此前仍可能显示普通账号；本轮继续区分“账号是不是会员”“实际拿到哪个完整音质档”，不混用两套证据，也不把隔离假上游的通过描述成真号已取得会员流。
 
 ### QQ 音乐会员根因与修复
 
 - **旧个人主页字段不可靠**：账号总览与登录保存标签沿用旧 `fcg_get_profile_homepage` 的 `creator.vipType`，真实会员账号该字段仍可能为 0。现在新增 `qq_membership()`，实时调用 `VipLogin.VipLoginInter.vip_login_base`，只认登录态应答中 `svip` / `identity.vip` 的明确肯定；无 Cookie、缺播放票据不请求、不判会员，登录态返回明确 0 才显示普通账号。扫码完成、手动 Cookie 登录与账号卡片走同一来源，旧缓存或历史 `vipType` 不参与当前结论。
 - **探测失败不猜**：实时查询短超时，有效结论只在内存缓存 120 秒；缓存键为账号与票据的 SHA-256 摘要，切换票据不复用旧账号结论。HTTP/业务/结构错误或超时后短退避 12 秒，没有成功历史时返回未知，界面显示「会员权益校验中」；有最近一次成功结论才允许暂用并标记 stale。账号接口始终保留已登录状态，不因会员接口抖动把用户踢下线，也不在响应、异常或日志中回显上游正文、Cookie、票据或缓存键明文。
-- **会员身份不等于可播无损**：`online_go.py` 的 `/settings` 实测音质矩阵、`/api/vip-source` 的会员源集合和 `quality=auto` 路由均未放宽。上游官方引擎探测不到 QQ 有效音质时仍不把 QQ 加入“已实测可播音质”列表，会员徽标只用于身份展示，不伪造 URL、试听长度或无损档位。真实排查发现会员接口认可当前登录态，但同一登录态向 QQ vkey 请求取流仍返回 104009、无有效 purl；即使重新获取播放票据，再用维护中的参考客户端请求也没有拿到地址。此上游限制不在本次身份修复范围内，不把它描述成已经恢复 QQ 会员播放。
+- **会员身份只启用逐档取流尝试，不等于可播无损**：`online_go.py` 的官方引擎 `/settings` 实测音质矩阵、静态 VIP 来源顺序与凭据隔离没有修改。应用层的 `_go_vip_active()` 现在把“实时会员接口明确为会员 + 本应用确有 QQ 登录票据”的 QQ 加入源集合，仅用于进入原会员优先流程；QQ 走独立原生解析，不再依赖官方引擎替它协商高档。只有原生结果确实带授权并通过全长核验才交付；会员徽标本身绝不生成 URL、长度或无损标签。
+- **QQ 原生取流与音质路由**：新增 `qq_playback.py`，使用当前账号自己的官方 Web 续期凭据向 `QQConnectLogin.LoginServer/QQLogin` 续票，内存保留工作票据（非空轮换字段优先、空值不回写、不落盘）；之后按维护中参考客户端的公开线协议调用带 `zzc` 签名的 `CgiGetTrackInfo` 与 `UrlGetVkey`。按歌曲真实 `media_mid` 与 `size_hires/size_flac/size_320mp3/size_128mp3` 从 RS01 Hi-Res FLAC、F000 无损 FLAC、M800 320K、M500 128K 逐档请求 modern 与 legacy 文件名；只接受对齐请求、`result=0` 且非空的安全同域 purl，不猜测或拼接无授权链接。上游只给哪档就实报哪档；仅拿到标准 128K 时不显示会员高档、不计会员音质命中，高档被拒则逐档尝试较低档。
+- **完整流核验与安全回退**：授权后另用不带登录 Cookie 的会话发 `Range: bytes=0-1`，只接受 206、正确的 `Content-Range`、2 字节及与权威档位大小相差不超过 5% 的总长；试听、200 不可 Range、416、HTML/JSON、跨域跳转都会拒绝。通过后歌曲对象在内存保留实际档位、字节数、格式与该授权地址，应用 `/api/stream` 可继续代理任意浏览器 Range 并如实回传 206 / Content-Range，下载则先写 `.part` 并在完成后再次对照权威总长。原生失败保留原官方引擎 inspect、跨源/普通替补链；最终全失败才在显式点播中给出固定类别说明。新登录、粘贴 Cookie、退出、换号清除续期结果与拒绝熔断；短时 `invalidq` 熔断避免逐曲撞上游。授权 URL 只驻留后端内存，不写队列/设置/日志/响应，不向音乐接口发送刷新/访问令牌或无关 Cookie，不向音频域发送登录票据，播放异常不再回显含 vkey 的 requests 文本。
+- **登录换票缺陷**：QQ 扫码换票旧实现只要错误应答里带非空 `musickey` 就可能保存成成功，并且只留存部分刷新/身份字段。现在要求顶层与 `req_0` 均明确成功才接受票据，并一并保存非空的 refresh/access token、openid、unionid、encryptUin、签发时间与有效期；该修复已写入登录链，尚无一次全新扫码成功样本可证明它单独解决旧票据的 `104009`。
+- **真号验收边界（未达到真实会员实播）**：隔离假上游全链路通过，不等于 QQ 上游已授权。用本机真实已登录账号直接运行新 `qq_playback.QQMusicPlayback().resolve()`：官方续期确实签发新票（`renew_count=1`），随后 `UrlGetVkey` 仍返回 `104009`，结果为 `valid=false, category=credential_rejected, node=104009, has_url=false`（无真实 purl、未取得任何真实会员音频字节）。此前也实测过续期新票/旧票、最小/完整 Cookie、活跃免费曲目、合法十位 guid 与参考客户端精确请求，均未绕过该拒票。当前本机旧会话尚未恢复真实会员音质，必须重新扫码取得完整 Web 登录会话后再验证；不能在发布说明、界面或结论中声称真实会员高档已经播通。
 - **登录日志脱敏**：扫码换票的原始 `QQLogin` 应答含访问令牌、刷新令牌与 openid，旧版把它截取前 300 字写进诊断链/日志。现已移除原始正文、真实 musicid 和明文 uin 输出，只留 HTTP/业务码与布尔；账号登录成功日志也不再带昵称、uin。旧运行日志另行就地脱敏，发行包仍只带全新配置，不复制 runtime 或账号。
 
 ### QQ 音乐会员验证
 
 - 新增 `tools/test_qq_membership.py` 24 项隔离回归全部通过：全新临时目录与本地假 HTTP，不读取真实账号；覆盖有效会员、明确非会员、匿名/缺票据不发请求、字符串标志、异常结构、HTTP/业务错误、超时上限、失败退避、120 秒过期后的 stale、不继承另一票据的旧标签、摘要缓存不含秘密、`/api/account/status` 覆盖旧 `vipType=0/1`、未知显示校验中、手动 Cookie 登录保存标签（探测失败也返回并保存校验中）及响应/日志脱敏。
-- 原有 `tools/test_vip_source.py` 40 项、`tools/test_kugou_account.py` 33 项、`tools/test_go_engine.py` 37 项回归全部通过；Python 编译与 `node --check web/app.js` 通过。会员源路由仍只认假引擎/官方引擎实测的音质选项，未因为 QQ 会员徽标改变。
-- 真实本机账号核验仅输出布尔与标签：修复后的 `qq_membership()` 返回 `known=true, vip=true, label=VIP`；重建 Rust 并重启后 `/api/health` 为 `app=1.5.3, engine=rust, goVersion=v1.1.11`，真实 `/api/account/status` 返回 HTTP 200、QQ `loggedIn=true, vipType=VIP`；用隔离无状态 headless Chrome 实际打开应用并点进「平台音乐」，QQ 账号卡片可见 `VIP`，未显示普通账号/校验中，页面正文不含票据。逐个核对保存的 32 个非短 Cookie 值：账号接口响应中出现 0 个；已保存账号文件未被探测改写。旧本地日志就地脱敏后，保存凭据值的残留为 0。`/api/vip-source` 仍仅列真实可用的酷狗，未把会员徽标当作 QQ 可播音质。
+- `tools/test_qq_playback.py` 39 项全部通过：全新临时 runtime、纯内存假上游，无真实账号或网络。覆盖公开签名向量、续期请求与轮换字段、签名请求顺序/摘要/最小 Cookie、新旧/空值合并、票据到期、四档降级、标准档不计会员命中、试听长度与非 Range 拒绝、空 purl/全部拒档/文件名错位/元数据缺失、`invalidq` 分类与熔断、错误续期不污染旧票、缺凭据不发请求、跨域与 Cookie 隔离；应用级覆盖实时会员确认启用 QQ、原生完整流优先、歌曲 JSON/日志无 vkey、真实本地 HTTP 代理的 206/Content-Range/字节、非 Range 不伪造、普通 sidecar 回退不标高档、全失败固定提示及换票清缓存。
+- 原有 `tools/test_qq_membership.py` 24 项、`tools/test_vip_source.py` 40 项、`tools/test_kugou_account.py` 33 项、`tools/test_go_engine.py` 37 项回归全部通过，共 173 项；Python 编译与 `node --check web/app.js` 通过。旧 VIP 路由回归保留：假引擎将 QQ 标为已实测会员时仍可走 `auto`；真实的原生 QQ 尝试则只由实时会员确认与本应用凭据启用，不靠旧 `vipType`。
+- 最终重建并重启后的真实实例只读核验（仅记录布尔、计数和平台标签）：`/api/health` 返回 `ok=true, app=1.5.3, engine=rust, goVersion=v1.1.11`；`POST /api/account/status` 返回 HTTP 200、QQ `loggedIn=true, vipType=VIP`；`/api/vip-source` 返回 `ok=true, enabled=true, active=true`，来源恰为 `QQMusicClient` 与 `KugouMusicClient`，每项仅 `id/label`；运行中的页面已提供新档位徽标与 `qualityLabel/vipQualityVerified` 字段。沿真实搜索→点播→条目查询链解析一个 QQ 免费候选后，结果为 `stream=false, unavailable=true, qualityLabel='', vipQualityVerified=false`，页面错误是固定的“播放服务未接受当前登录票据，请重新登录后再试会员音质”；没有普通回退时也不虚报播放或会员音质。**这些只证明接线、身份与诚实降级，不证明会员音质已取得**；真号新原生解析器实测仍是 `credential_rejected / node=104009 / valid=false / has_url=false`。此前逐个核对保存的 32 个非短 Cookie 值：账号接口响应中出现 0 个，账号文件未被探测改写；旧日志保存凭据值残留为 0。
 
 ### 歌曲封面身份与队列恢复
 

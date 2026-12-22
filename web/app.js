@@ -2431,7 +2431,7 @@ function syncList(box, items, opts) {
 /* 一行网络歌曲的内容指纹: 后端把 pending 升级成可试听时, 指纹变化 -> 重填 */
 const resolvingOf = it => !!(it.resolving || S.resolving.has(it.sid));
 const trackSig = it => [it.pending, it.defer, resolvingOf(it), it.stream, it.unavailable, it.shortVersion,
-  it.ext, it.size, it.lossless, it.duration, it.coverUrl, it.sourceLabel, it.orig].join('|');
+  it.ext, it.size, it.lossless, it.qualityLabel, it.vipQualityVerified, it.duration, it.coverUrl, it.sourceLabel, it.orig].join('|');
 const trackOpts = () => ({
   key: it => it.sid, sig: trackSig,
   reorder: true,                                   // 搜索列表按稳定键重排(其它列表不声明 = 维持旧行为)
@@ -2461,6 +2461,7 @@ function fillTrackRow(el, it) {
     <div class="col-main">
       <div class="name">${esc(it.name || '未知歌曲')}
         ${stateTag}
+        ${it.qualityLabel ? `<i class="tag quality" title="由当前登录账号实际取得，并通过完整音频范围校验的播放档位">${esc(it.qualityLabel)}</i>` : ''}
         ${it.shortVersion ? '<i class="tag warn" title="平台只交付了百余秒的短版，不代表完整原曲">短版</i>' : ''}
         ${it.orig === true ? '<i class="tag ori">原唱</i>' : ''}
         ${it.stream ? '<i class="tag play">可试听</i>' : ''}
