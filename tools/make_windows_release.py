@@ -34,7 +34,7 @@ from make_release import neutralize  # noqa: E402
 
 GO_SHA256 = '3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE'
 RUNTIME_FILES = (
-    'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py', 'kugou_account.py', 'qq_playback.py',
+    'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py', 'kugou_account.py', 'qq_playback.py', 'qq_web_login.py',
     'we_pkg.py', 'window_guard.py', 'icon.ico', 'requirements.txt',
     'LICENSE', 'LICENSE-中文说明.md', 'README.md', '使用说明.md', 'CHANGELOG.md',
 )
@@ -78,7 +78,7 @@ QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
   - Rust 主程序负责窗口、托盘、本地接口和兼容进程托管；在线解析、下载、
     账号与桌面歌词等仍由包内 Python 兼容进程和 go-music-dl 完成。
 
-v1.5.3 更新摘要（含歌曲封面错配与 QQ 音乐会员识别修复）
+v1.5.3 更新摘要（含歌曲封面错配、QQ 音乐会员识别与官方网页授权）
   - 修复歌曲封面错配：封面代理地址带源图修订号，不再只按重启后会复用的临时 sid
     命中浏览器缓存；旧地址和回退源不缓存，换播放源仍保留最初选定的封面。
   - 恢复旧播放队列时丢弃失效的临时曲目地址、代理封面，保留已知原始封面和平台
@@ -90,6 +90,11 @@ v1.5.3 更新摘要（含歌曲封面错配与 QQ 音乐会员识别修复）
     已知结果时显示“会员权益校验中”，短时退避，不把会员误报为普通或匿名。
   - 扫码换票日志不再记录含访问令牌、刷新令牌的原始应答；账号登录成功日志
     也移除昵称、uin。升级无需重新扫码。
+  - QQ 音乐新增「官方网页授权（推荐）」：应用打开隔离的官方网页窗口，用户
+    在其中扫码确认，只保存这次真实浏览器会话；旧登录及备用扫码不自动改动。
+    旧会话仍不足以播放付费/会员曲目，本次尚未完成一次新的扫码实播验收。
+  - 官方网页授权需新增依赖 playwright（已列在 requirements.txt），使用本机
+    Chrome/Edge 即可，不需要额外下载 Playwright 浏览器。
 
 隐私与校验
   - 包内 config.json 是全新的最小配置，不含原机外观、歌单、账号或 Cookie；

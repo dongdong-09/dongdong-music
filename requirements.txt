@@ -6,3 +6,4 @@
 musicdl==2.14.2
 Pillow>=10.0.0
 pystray>=0.19.5        # 后台挂起: 关窗后把图标留在任务栏右下角(托盘)
+playwright>=1.50.0     # QQ 音乐官方网页授权: 仅驱动本机 Chrome/Edge，不必下载 Playwright 浏览器

@@ -98,7 +98,8 @@ try:
     ok('Rust 发布入口存在', EXE.is_file(), f'{EXE.stat().st_size} bytes')
     digest = hashlib.sha256(EXE.read_bytes()).hexdigest().upper()
     print(f'[INFO] entry SHA256 {digest}', flush=True)
-    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py', 'icon.ico', 'CHANGELOG.md'):
+    for name in ('app.py', 'online_go.py', 'desktop_lyrics.py', 'window_guard.py', 'we_pkg.py', 'performance_probe.py',
+                 'kugou_account.py', 'qq_playback.py', 'qq_web_login.py', 'icon.ico', 'CHANGELOG.md'):
         shutil.copy2(ROOT / name, TMP / name)
     for name in ('web', 'vendor'):
         shutil.copytree(ROOT / name, TMP / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
@@ -118,9 +119,9 @@ try:
     h = wait_for(lambda: (lambda x: x if x.get('worker') == 'ready' else None)(requests.get(base + '/api/health', timeout=1).json()), 25)
     ok('Rust 自动拉起 Python 与在线引擎状态就绪', h and h['engine'] == 'rust' and h['worker'] == 'ready'
        and h['onlineEngine'] == 'go-music-lib' and h['goVersion'] == 'v1.1.11' and h['sources'] == 13
-       and h['musicdl'] is None and h['app'] == '1.4.2', str((h or {}).get('worker')))
+       and h['musicdl'] is None and h['app'] == '1.5.3', str((h or {}).get('worker')))
     a = requests.get(base + '/api/about', timeout=5).json()
-    ok('关于页由 Rust 汇总真实 go 许可证', a['version'] == '1.4.2' and a['runtime']['onlineEngine'] == 'go-music-lib'
+    ok('关于页由 Rust 汇总真实 go 许可证', a['version'] == '1.5.3' and a['runtime']['onlineEngine'] == 'go-music-lib'
        and a['runtime']['goVersion'] == 'v1.1.11' and any('go-music-lib' in x['name'] and x['license'] == 'AGPL-3.0' for x in a['licenses']))
     ok('前端已加载本次版本与引擎文案', 'go-music-lib' in requests.get(base + '/web/app.js', timeout=5).text)
     r = requests.get(base + '/api/search', params={'kw': '周杰伦 稻香', 'srcs': 'MiguMusicClient', 'n': 3, 'dbg': 1}, timeout=8)

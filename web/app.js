@@ -781,6 +781,11 @@ async function loadMine() {
     }
     // 进来时手上还有一张没扫的码（上次离开这一页时轮询被收掉了）：重新取一张，别拿旧倒计时糊弄。
     // 已经有活在跑的这一组就别再插一脚（那会把刚取到的码作废成"刷新中"）。
+    else if (!qrLive && m.qr && m.qr.web) {
+      // 离开页面已关闭官方窗口任务；回来时显示可重新打开的初始态，不展示过期的等待。
+      m.qr = null; m.qrLoading = false; m.qrPulling = false; m.qrNetFails = 0;
+      renderMine();
+    }
     else if (!qrLive && !m.account && !mineIsCollect(m.key) && m.qr && !m.qrExpired && !m.qrFail
       && mpInfo(m.key).supports.qr !== false) {
       mineStartQr();
@@ -1406,10 +1411,21 @@ function renderMineLogin(m, info) {
   const box = $('#mineQrBody'), btn = $('#mineQrBtn'), rf = $('#mineQrRefresh'), cn = $('#mineQrCancel');
   const v = (id) => document.getElementById(id);
   const canQr = info.supports.qr !== false;
+  const webQr = !!(m.qr && m.qr.web);
+  const canWeb = m.key === 'qq';
+  const webBtn = v('mineWebLoginBtn');
   box.classList.toggle('hidden', !m.qr);
+  const qrBox = box.querySelector('.ml-qr-box');
+  if (qrBox) qrBox.classList.toggle('web', webQr);
   btn.classList.toggle('hidden', !!m.qr || !canQr);       // 不支持扫码的平台不给这个按钮，只留 Cookie 入口
-  btn.textContent = m.expire ? '重新扫码登录' : '扫码登录';
+  btn.classList.toggle('ghost', canWeb);
+  btn.textContent = canWeb ? '旧版扫码（备用）' : (m.expire ? '重新扫码登录' : '扫码登录');
+  if (webBtn) {
+    webBtn.classList.toggle('hidden', !canWeb || !!m.qr || !canQr);
+    webBtn.textContent = m.expire ? '重新授权官方网页' : '官方网页授权（推荐）';
+  }
   rf.classList.toggle('hidden', !(m.qrExpired || m.qrFail));   // 出错就给「刷新二维码」当重试（码还没拿到时也在）
+  rf.textContent = canWeb ? '重新打开官方窗口' : '刷新二维码';
   // 「取消登录」只在真有一轮在跑的时候给：等扫码 / 已扫码才取消得动，
   // 过期或失败的那一轮已经结束了，这时候摆一个"取消"只会让人以为还有东西挂在天上
   if (cn) cn.classList.toggle('hidden', !canQr || !(m.qrLoading || (m.qr && !m.qrExpired && !m.qrFail)));
@@ -1435,6 +1451,7 @@ function renderMineLogin(m, info) {
     if (btn) btn.classList.add('hidden');            // 状态都不知道，先别引导登录
     if (cn) cn.classList.add('hidden');
     if (rf) rf.classList.add('hidden');
+    if (webBtn) webBtn.classList.add('hidden');
     if (hint) hint.textContent = '点「重试读取」再试一次：刚才是网络/服务的问题，不是登录失效。';
     return;
   }
@@ -1443,6 +1460,8 @@ function renderMineLogin(m, info) {
       ? (m.expire ? `${info.label}只能用 Cookie 登录，重新粘一次就行。`
         : `${info.label}只能用 Cookie 登录：把 Cookie 粘进来，登录后就能看到歌单和推荐。`)
       : (m.expire ? '登录已失效，点这里重新扫码：扫完这一页会自动变回账号数据。' : info.loginHint);
+  } else if (webQr) {
+    hint.textContent = '请在刚打开的 QQ 音乐官方窗口扫码并确认；不要提前关闭窗口，授权完成后这里会自动同步。';
   } else {
     hint.textContent = info.loginHint;               // 码在手上时，状态由二维码旁边那几行说
   }
@@ -2053,13 +2072,22 @@ function openCookie(open) {
   box.classList.toggle('open', !!open);
   if (fold) fold.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
-function stopQrPoll() {
+function stopQrPoll(cancelWeb = true) {
   const g = qrLive;
   qrLive = null;
   if (g) {
     if (g.poll) clearInterval(g.poll);
     if (g.tick) clearInterval(g.tick);
     if (g.ac) { try { g.ac.abort(); } catch (e) { } }    // 在飞的取码请求一起作废
+    if (g.web && cancelWeb) {
+      // 离开页面/取消：关掉本次官方窗口任务，不让后台浏览器悬着。
+      try {
+        fetch('/api/account/qq/web_login_cancel', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: '{}', keepalive: true,
+        }).catch(() => { });
+      } catch (e) { }
+    }
     const st = S.mpStates[g.key];
     if (st) { st.reqSeq++; st.qrEnd = 0; st.qrPulling = false; }
   }
@@ -2110,6 +2138,37 @@ async function mineStartQr() {
     if (qrAlive(key, seq)) m.qrLoading = false;    // 旧会话别去动新会话的 loading
   }
 }
+/* QQ 官方网页授权：由桌面后端打开隔离的真实浏览器，用户只和 y.qq.com 官方页面交互。
+   前端只轮询进度，不接触 Cookie；后端确认拿到官方音乐域签发的会话后才保存。 */
+async function mineStartQqWeb() {
+  const m = S.mine || (S.mine = mineState(S.mp || 'qq'));
+  if (m.key !== 'qq') return mineStartQr();
+  stopQrPoll(false);
+  const key = 'qq', seq = ++m.reqSeq;
+  qrLive = { key, seq, poll: null, tick: null, ac: null, web: true };
+  m.qrLoading = true; m.qrNetFails = 0; m.qrFail = false; m.qrExpired = false; m.qrEnd = 0;
+  m.qr = { web: true };
+  loginSay(m, '');
+  qrSay(m, 'loading', '正在打开 QQ 音乐官方登录窗口…', '首次打开需要几秒，请稍候');
+  renderMine();
+  try {
+    const d = await post('/api/account/qq/web_login_start', {});
+    if (!qrAlive(key, seq)) return;
+    if (!d || d.ok === false || d.state === 'failed') throw new Error((d && (d.message || d.error)) || '官方窗口未能打开');
+    const left = $('#mineQrLeft'); if (left) left.textContent = '在官方窗口内完成登录，无需在本页操作';
+    qrSay(m, 'waiting', d.message || '请在弹出的官方窗口用手机 QQ 扫码并确认登录', '扫码并确认后请稍候，官方网页会自动签发音乐播放授权');
+    m.qrLoading = false;
+    renderMine();
+    qrLive.poll = setInterval(function qrPollTick() { minePollQr(key, seq); }, 800);
+  } catch (err) {
+    if (!qrAlive(key, seq)) return;
+    const msg = (err && err.message) || '官方窗口未能打开';
+    m.qr = null; m.qrFail = true; m.qrLoading = false;
+    loginSay(m, '官方网页授权未能启动：' + msg);
+    qrSay(m, 'failed', '官方窗口未能打开', '点「官方网页授权（推荐）」再试一次');
+    renderMine();
+  }
+}
 async function minePollQr(key, seq) {
   if (!qrAlive(key, seq)) return;                  // 不是当前会话：连定时器都别碰
   const m = S.mine;
@@ -2117,6 +2176,29 @@ async function minePollQr(key, seq) {
   if (m.qrPulling) return;
   m.qrPulling = true;
   try {
+    if (m.qr.web) {
+      const w = await post('/api/account/qq/web_login_poll', {});
+      if (!qrAlive(key, seq)) return;
+      const ws = (w && w.state) || 'waiting';
+      if (ws === 'ok') {
+        stopQrPoll();
+        qrSay(m, 'success');
+        renderMine();
+        await mineLoginDone(m, w);
+      } else if (ws === 'waiting' || ws === 'opening' || ws === 'authorizing') {
+        m.qrNetFails = 0; loginSay(m, '');
+        if (ws === 'authorizing') qrSay(m, 'scanned', w.message || '正在等待官方网页签发音乐播放授权…', '账号已确认，请等页面自动跳转；若几秒后仍停在这里，官方窗口会自动刷新播放器授权');
+        else qrSay(m, 'waiting', w.message || '请在弹出的官方窗口用手机 QQ 扫码并确认登录', '扫码并确认后请稍候，完成后此页会自动同步会员会话');
+      } else {
+        stopQrPoll(false);
+        m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = true;
+        const msg = (w && w.message) || '官方网页授权未完成，请重新打开官方窗口';
+        loginSay(m, msg);
+        qrSay(m, 'failed', '官方网页授权未完成', '点「官方网页授权（推荐）」重新打开官方窗口');
+        renderMine();
+      }
+      return;
+    }
     const d = await post(acct(key, 'qr_poll'), { qrId: m.qr.id });
     if (!qrAlive(key, seq)) return;                // 迟到的响应：作废
     const state = (d && d.state) || 'waiting';
@@ -2206,16 +2288,18 @@ function tickQrLeft(key, seq) {
   g.tick = setInterval(function qrCountdown() { step(); }, 1000);
 }
 $('#mineQrBtn').onclick = () => mineStartQr();
-$('#mineQrRefresh').onclick = () => mineStartQr();
+$('#mineWebLoginBtn').onclick = () => mineStartQqWeb();
+$('#mineQrRefresh').onclick = () => (S.mine && S.mine.key === 'qq') ? mineStartQqWeb() : mineStartQr();
 $('#mineQrCancel').onclick = () => {                // 取消：只收自己这一摊，不打后端、不动登录状态
   const m = S.mine;
   if (!m) return;
+  const wasWeb = !!(m.qr && m.qr.web);
   stopQrPoll();
   m.qr = null; m.qrEnd = 0; m.qrExpired = false; m.qrFail = false;
   m.qrLoading = false; m.qrNetFails = 0;
   loginSay(m, '');
   renderMine();
-  toast('已取消扫码登录');
+  toast(wasWeb ? '已取消官方网页授权' : '已取消扫码登录');
 };
 
 /* ---- 兜底：粘贴这个平台的整段 Cookie 登录（只在未登录/失效态出现；不支持扫码的平台这就是唯一入口） ---- */

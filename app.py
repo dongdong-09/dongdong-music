@@ -39,6 +39,7 @@ import online_go as _online_go
 import performance_probe
 import kugou_account as _kugou_account
 import qq_playback as _qq_playback
+import qq_web_login as _qq_web_login
 
 def _dir_writable(path):
     try:
@@ -635,6 +636,7 @@ GO_FALLBACK_SOURCES = ('MiguMusicClient', 'KuwoMusicClient', 'QianqianMusicClien
 VIP_SOURCE_ORDER = ('QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient')
 VIP_QUALITY = 'auto'
 QQ_PLAYBACK = _qq_playback.QQMusicPlayback()
+QQ_WEB_LOGIN = _qq_web_login.QQWebLogin()
 
 
 def _qq_member_confirmed(ck=None):
@@ -5322,6 +5324,36 @@ def qq_finish_login(ent, jump=''):
     return acct['qq'], ''
 
 
+def qq_finish_web_login(cookies):
+    '''收下真实官方网页签发的会话；不再用扫码交换结果补造或改写音乐票据。'''
+    ck = {str(k): str(v) for k, v in (cookies or {}).items()
+          if k and v is not None and str(v) != ''}
+    if not _qq_web_login.has_playback_session(ck):
+        return None, '官方网页授权尚未完成，请重新扫码登录'
+    uid = _qq_web_login.qq_uin_from_cookies(ck)
+    old = acct_load().get('qq') or {}
+    same_uid = bool(uid and str(old.get('uin') or '') == uid)
+    prof = qq_profile(ck) or {}
+    member = qq_membership(ck)
+    vip_label = _qq_vip_display(member)
+    nickname = prof.get('nickname') or (old.get('nickname') if same_uid else '') or ''
+    avatar = prof.get('avatar') or (old.get('avatar') if same_uid else '') or ''
+    entry = {
+        'cookies': ck,
+        'uin': prof.get('uin') or uid,
+        'nickname': nickname,
+        'avatar': avatar,
+        'vipType': vip_label if member is not None else (old.get('vipType') if same_uid else '未知'),
+        'savedAt': int(time.time()),
+        'authSource': 'official-web',
+    }
+    acct = acct_load()
+    acct['qq'] = entry
+    acct_save(acct)
+    log('account: QQ 官方网页授权已保存（会话字段 %d 个；未改写票据）' % len(ck))
+    return entry, ''
+
+
 def qq_qr_check(qid):
     with ACC_LOCK:
         ent = _QQ_QR.get(qid)
@@ -7497,6 +7529,22 @@ class Handler(BaseHTTPRequestHandler):
                                      tag=str(body.get('num') or 20))
                 log(f"account: 私人FM 续{len(got.get('tracks') or [])} 首")
                 return self._json({'ok': True, **got})
+            if route == '/api/account/qq/web_login_start':
+                # 只启动隔离的官方浏览器会话；旧账号在确认授权前保持不动。
+                return self._json({'ok': True, **QQ_WEB_LOGIN.start()})
+            if route == '/api/account/qq/web_login_poll':
+                state = QQ_WEB_LOGIN.snapshot()
+                if state.get('state') == 'authorized':
+                    fresh = QQ_WEB_LOGIN.take_authorized()
+                    if fresh:
+                        acc, err = qq_finish_web_login(fresh)
+                        if acc:
+                            return self._json({'ok': True, 'state': 'ok', 'msg': '登录成功', 'account': acc})
+                        return self._json({'ok': True, 'state': 'failed', 'message': err})
+                    state = QQ_WEB_LOGIN.snapshot()
+                return self._json({'ok': True, **state})
+            if route == '/api/account/qq/web_login_cancel':
+                return self._json({'ok': True, **QQ_WEB_LOGIN.cancel()})
             if route == '/api/account/qq/cookie':
                 res = acct_login_cookie(body.get('cookie'))
                 return self._json(res, 200 if res.get('ok') else 400)

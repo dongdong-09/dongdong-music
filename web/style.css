@@ -1349,6 +1349,14 @@ body.no-motion .bg-pic.drift > img { animation: none; }
   background: #fff; display: grid; place-items: center; box-shadow: 0 10px 26px rgba(0, 0, 0, .4);
 }
 .ml-qr-box img { width: 100%; height: 100%; object-fit: contain; display: block; image-rendering: -webkit-optimize-contrast; }
+.ml-qr-box.web {
+  padding: 24px; text-align: center; color: #0d3b2b;
+  background: linear-gradient(145deg, #f4fff9, #d7f7e8);
+  border: 1px solid rgba(49, 196, 132, .55);
+}
+.ml-qr-box.web img { display: none; }
+.ml-qr-box.web::before { content: 'QQ 音乐官方网页'; font-size: 15px; font-weight: 700; letter-spacing: .5px; }
+.ml-qr-box.web::after { content: '在弹出的浏览器窗口\n用手机 QQ 扫码并确认\n此页会自动同步会员会话'; white-space: pre-line; font-size: 13px; line-height: 1.9; color: #266b50; }
 .ml-qr-side { display: flex; flex-direction: column; gap: 4px; min-width: 160px; }
 .ml-qr-state { font-size: 14px; color: #fff; }
 .ml-qr-state.busy { color: var(--accent3); }
