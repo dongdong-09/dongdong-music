@@ -15,21 +15,192 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
+from Crypto.Cipher import AES
+
 
 WEB_RENEW_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg?format=json'
 SIGNED_URL = 'https://u.y.qq.com/cgi-bin/musics.fcg'
+CGI_URL = 'https://u6.y.qq.com/cgi-bin/musics.fcg'
 STREAM_FALLBACK_BASE = 'https://ws.stream.qqmusic.qq.com/'
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
 HEADERS = {'User-Agent': UA, 'Referer': 'https://y.qq.com/', 'Origin': 'https://y.qq.com'}
 AUTH_CODES = frozenset((1000, 2000, 2001, 10004, 104009))
 REJECT_BACKOFF = 30.0
+
+# 新版官方网页把取流请求放进 ag-1 通道：请求是随机的 AES-128-GCM nonce，
+# 响应则是同长度的固定协议流掩码。下面只含公开线协议的掩码，不含任何账号、
+# 响应明文、票据或授权链接；掩码长度覆盖一次四档取流及受控错误响应。
+_CGI_GCM_KEY = bytes.fromhex('bd305f10d0ff74b6ef54dab835b5e1cf')
+_CGI_RESPONSE_MASK = base64.b64decode('''
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6L
+HzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qB
+ej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwps
+TX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4r
+b0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6b
+LwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpc
+nQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzpcnQ4rb0qBej+M
+HV6bLwpsTX6LHzpcnQ4rb0qBej+MHV6bLwpsTX6LHzo=
+''')
+
+# 官方网页签发的 Q_H_L_ 票据与同批浏览器 Cookie 绑定。只向签名音乐接口
+# 回传 QQ 自己写入的会话字段，不把任意调用方字段塞进 Cookie 请求头。
+_WIRE_COOKIE_NAMES = (
+    'uin', 'qqmusic_uin', 'wxuin', 'p_uin', 'login_type', 'tmeLoginType',
+    'qm_keyst', 'qqmusic_key', 'music_key', 'musickey', 'wxskey',
+    'p_skey', 'skey', 'qsid', 'music_ignore_pskey',
+    'psrf_qqopenid', 'psrf_qqunionid', 'psrf_qqaccess_token',
+    'psrf_qqrefresh_token', 'psrf_musickey_createtime',
+    'psrf_access_token_expiresAt', 'euin', 'qlogin_uid',
+    'wxopenid', 'wxunionid', 'wxrefresh_token',
+    'pgv_pvid', 'pgv_info', 'fqm_pvqid', 'fqm_sessionid',
+    '_tme_did', '_tme_cid', 'ts_last', 'ts_uid',
+)
 
 
 @dataclass(frozen=True)
@@ -213,8 +384,22 @@ class QQMusicPlayback:
         return hashlib.sha256((uid + '\0' + token).encode('utf-8')).hexdigest()
 
     @staticmethod
-    def _wire_cookie(uid, token):
-        return f'uin={uid}; qqmusic_uin={uid}; qm_keyst={token}; qqmusic_key={token}'
+    def _wire_cookie(uid, token, cookies=None):
+        """只向 QQ 官方签名接口回传当前会话自己的白名单 Cookie。
+
+        新式 Q_H_L_ 播放票据需要同一官方会话的身份、刷新和设备字段配套；
+        只发四个键会让取流接口拒绝整张票据。调用方任意键不转发，值里的
+        控制字符/分号不允许破坏请求头。音频 CDN 探测绝不使用这份头部。
+        """
+        jar = dict(cookies) if isinstance(cookies, dict) else {}
+        # 以本次实际使用的身份与票据为准，避免续期后仍发旧值。
+        jar.update({'uin': uid, 'qqmusic_uin': uid, 'qm_keyst': token, 'qqmusic_key': token})
+        parts = []
+        for name in _WIRE_COOKIE_NAMES:
+            value = _safe_value(str(jar.get(name) or ''))
+            if value:
+                parts.append(f'{name}={value}')
+        return '; '.join(parts)
 
     @staticmethod
     def _device_guid(uid):
@@ -311,7 +496,7 @@ class QQMusicPlayback:
         except Exception:
             raise PlaybackFailure('credential_refresh_failed') from None
 
-    def _signed(self, uid, token, module, method, param, now, comm_overrides=None):
+    def _signed(self, uid, token, module, method, param, now, comm_overrides=None, cookies=None):
         comm = {'ct': 19, 'cv': 1859, 'format': 'json', 'uin': uid, 'authst': token,
                 'tmeLoginType': 2, 'g_tk': hash33(token), 'g_tk_new_20200303': hash33(token),
                 'qq': uid, 'qqmusic_key': token}
@@ -323,7 +508,7 @@ class QQMusicPlayback:
             response = self._session().post(
                 SIGNED_URL, params={'sign': sign_payload(body)}, data=body.encode('utf-8'),
                 headers={**HEADERS, 'Content-Type': 'application/json',
-                         'Cookie': self._wire_cookie(uid, token)}, timeout=(5, 15), allow_redirects=False)
+                         'Cookie': self._wire_cookie(uid, token, cookies)}, timeout=(5, 15), allow_redirects=False)
         except PlaybackFailure:
             raise
         except Exception:
@@ -339,6 +524,64 @@ class QQMusicPlayback:
             raise PlaybackFailure('protocol_changed', node=failed_code)
         return data
 
+    def _encrypted(self, uid, token, module, method, param, now, cookies=None):
+        """经官方 ag-1 通道取流；明文正文使用 Web 的 AES-128-GCM 封装。
+
+        新式 Q_H_L_ 登录态在旧明文 vkey 接口会被拒绝，实际网页播放走这里。
+        请求签名与请求体来自同一段明文字节；音频 CDN 探测仍不带任何 Cookie。
+        响应只交给调用方结构校验，错误不回显正文或链接。
+        """
+        comm = {
+            'cv': 4747474, 'ct': 24, 'format': 'json',
+            'inCharset': 'utf-8', 'outCharset': 'utf-8', 'notice': 0,
+            'platform': 'yqq.json', 'needNewCode': 1,
+            'uin': int(uid), 'g_tk_new_20200303': hash33(token), 'g_tk': hash33(token),
+        }
+        payload = {'comm': comm, 'req_1': {'module': module, 'method': method, 'param': param}}
+        plain = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        nonce = os.urandom(12)
+        encryptor = AES.new(_CGI_GCM_KEY, AES.MODE_GCM, nonce=nonce)
+        ciphertext, tag = encryptor.encrypt_and_digest(plain)
+        encoded = base64.b64encode(nonce + ciphertext + tag).decode('ascii')
+        try:
+            response = self._session().post(
+                CGI_URL,
+                params={'_': str(int(now * 1000)), 'encoding': 'ag-1',
+                        'sign': sign_payload(plain.decode('utf-8'))},
+                data=encoded.encode('ascii'),
+                headers={**HEADERS, 'Content-Type': 'text/plain',
+                         'Cookie': self._wire_cookie(uid, token, cookies),
+                         'Accept-Encoding': 'identity'},
+                timeout=(5, 15), allow_redirects=False)
+        except PlaybackFailure:
+            raise
+        except Exception:
+            raise PlaybackFailure('transport_failed') from None
+        if getattr(response, 'status_code', 0) != 200:
+            raise PlaybackFailure('transport_failed')
+        raw = getattr(response, 'content', None)
+        if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > len(_CGI_RESPONSE_MASK):
+            raise PlaybackFailure('protocol_changed')
+        try:
+            clear = bytes(a ^ b for a, b in zip(raw, _CGI_RESPONSE_MASK))
+            value = json.loads(clear.decode('utf-8'))
+        except Exception:
+            raise PlaybackFailure('protocol_changed') from None
+        if not isinstance(value, dict):
+            raise PlaybackFailure('protocol_changed')
+        block = value.get('req_1') if isinstance(value.get('req_1'), dict) else {}
+        data = block.get('data') if isinstance(block.get('data'), dict) else {}
+        top_code, node_code = _code(value.get('code')), _code(block.get('code'))
+        data_code, ret_code = _code(data.get('code')), _code(data.get('retcode'))
+        failed_code = node_code if node_code not in (None, 0) else (
+            top_code if top_code not in (None, 0) else (
+                data_code if data_code not in (None, 0) else ret_code))
+        if failed_code not in (None, 0):
+            raise PlaybackFailure(_error_category(failed_code), node=failed_code)
+        if top_code != 0 or node_code != 0 or not data:
+            raise PlaybackFailure('protocol_changed', node=failed_code)
+        return data
+
     @staticmethod
     def _tier_rungs(file_info, song_mid, media_mid):
         rungs, available_names = [], []
@@ -346,13 +589,9 @@ class QQMusicPlayback:
             expected = _int((file_info or {}).get(tier.size_key))
             if expected < 1024 or expected > 1024 ** 3:
                 continue
-            names = [f'{tier.prefix}{media_mid}.{tier.ext}']
-            legacy = f'{tier.prefix}{media_mid}{song_mid}.{tier.ext}'
-            if legacy != names[0]:
-                names.append(legacy)
-            for name in names:
-                rungs.append((name, tier, expected))
-                available_names.append(name)
+            name = f'{tier.prefix}{media_mid}.{tier.ext}'
+            rungs.append((name, tier, expected))
+            available_names.append(name)
         return rungs, available_names
 
     def _allowed(self, url):
@@ -459,7 +698,7 @@ class QQMusicPlayback:
 
     def _resolve_locked(self, active, uid, token, song_mid, started):
         data = self._signed(uid, token, 'music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo',
-                            {'types': [1], 'ids': [0], 'mids': [song_mid]}, started)
+                            {'types': [1], 'ids': [0], 'mids': [song_mid]}, started, cookies=active)
         tracks = data.get('tracks')
         if not isinstance(tracks, list) or not tracks or not isinstance(tracks[0], dict):
             raise PlaybackFailure('metadata_missing')
@@ -474,10 +713,12 @@ class QQMusicPlayback:
         if not rungs:
             raise PlaybackFailure('metadata_missing')
         guid = self._device_guid(uid)
-        data = self._signed(uid, token, 'music.vkey.GetVkey', 'UrlGetVkey',
-                            {'uin': uid, 'filename': names, 'guid': guid,
-                             'songmid': [song_mid] * len(names), 'songtype': [0] * len(names), 'ctx': 0},
-                            started, comm_overrides={'qqmusic_key': token})
+        data = self._encrypted(
+            uid, token, 'music.vkey.GetEVkey', 'GetUrl',
+            {'guid': guid, 'filename': names, 'uin': uid, 'loginflag': 1,
+             'platform': '20', 'xcdn': 1,
+             'songmid': [song_mid] * len(names), 'songtype': [0] * len(names)},
+            started, cookies=active)
         infos = data.get('midurlinfo')
         if not isinstance(infos, list) or len(infos) != len(rungs):
             raise PlaybackFailure('protocol_changed')

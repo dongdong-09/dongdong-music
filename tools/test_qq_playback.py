@@ -66,16 +66,18 @@ def synthetic_cookies(token=OLD_KEY):
         'psrf_qqrefresh_token': REFRESH, 'psrf_qqaccess_token': ACCESS,
         'psrf_qqopenid': OPENID, 'psrf_qqunionid': 'SYNTHETIC_ONLY_UNIONID_gggggggg',
         'psrf_musickey_createtime': '1700000000', 'psrf_access_token_expiresAt': '1999999999',
-        'euin': EUIN, 'uin_cookie': 'NOT_SENT_TO_PLAYBACK', 'skey': 'NOT_FOR_WIRE',
+        'euin': EUIN, 'uin_cookie': 'CALLER_FIELD_MUST_NOT_BE_FORWARDED',
+        'x_unrecognized_cookie': 'NOT_FOR_WIRE',
     }
 
 
 class FakeResponse:
-    def __init__(self, status=200, payload=None, headers=None, cookies=None):
+    def __init__(self, status=200, payload=None, headers=None, cookies=None, content=None):
         self.status_code = status
         self._payload = payload
         self.headers = headers or {}
         self.cookies = cookies or {}
+        self.content = content if content is not None else b''
         self.closed = False
 
     def json(self):
@@ -96,6 +98,13 @@ class MemoryUpstream:
         self.stream_calls = []
         self.song_mid = MID
         self.media_mid = MEDIA
+
+    @staticmethod
+    def _encrypted_reply(payload):
+        """模拟 ag-1 响应：官方线协议是 JSON 明文与固定协议掩码逐字节异或。"""
+        plain = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        wire = bytes(a ^ b for a, b in zip(plain, qp._CGI_RESPONSE_MASK))
+        return FakeResponse(payload=None, content=wire)
 
     def reset(self, mode):
         self.mode = mode
@@ -121,24 +130,32 @@ class MemoryUpstream:
                 'musickey': NEW_KEY, 'keyExpiresIn': 3600, 'musickeyCreateTime': 1700001234,
                 'refresh_token': REFRESH2, 'openid': OPENID2}}}, cookies=cookies)
         if 'musics.fcg' in url:
-            raw = kw['data'].decode('utf-8')
-            parsed = json.loads(raw)
             supplied_sign = (kw.get('params') or {}).get('sign')
+            encrypted = 'encoding' in (kw.get('params') or {})
+            if encrypted:
+                nonce_and_cipher = __import__('base64').b64decode(kw['data'])
+                decryptor = qp.AES.new(qp._CGI_GCM_KEY, qp.AES.MODE_GCM, nonce=nonce_and_cipher[:12])
+                raw = decryptor.decrypt_and_verify(nonce_and_cipher[12:-16], nonce_and_cipher[-16:]).decode('utf-8')
+            else:
+                raw = kw['data'].decode('utf-8')
+            parsed = json.loads(raw)
             self.signed_calls.append({
-                'module': parsed['req']['module'], 'method': parsed['req']['method'],
+                'module': (parsed.get('req') or parsed.get('req_1'))['module'],
+                'method': (parsed.get('req') or parsed.get('req_1'))['method'],
                 'raw': raw, 'sign_ok': supplied_sign == qp.sign_payload(raw),
                 'headers': dict(kw.get('headers') or {}), 'body': parsed,
+                'encrypted': encrypted, 'encoding': (kw.get('params') or {}).get('encoding'),
                 'allow_redirects': kw.get('allow_redirects'),
             })
-            if parsed['req']['method'] == 'CgiGetTrackInfo':
+            if (parsed.get('req') or {}).get('method') == 'CgiGetTrackInfo':
                 file_info = {} if self.mode == 'no_sizes' else dict(SIZES)
                 file_info['media_mid'] = self.media_mid
                 return FakeResponse(payload={'code': 0, 'req': {'code': 0, 'data': {
                     'tracks': [{'mid': self.song_mid, 'file': file_info}]}}})
             if self.mode == 'invalidq':
-                return FakeResponse(payload={'code': 0, 'req': {'code': 104009, 'data': {
+                return self._encrypted_reply({'code': 0, 'req_1': {'code': 104009, 'data': {
                     'msg': UPSTREAM_MSG, 'midurlinfo': [{'purl': 'https://ws.stream.qqmusic.qq.com/' + STREAM_SECRET}]}}})
-            names = parsed['req']['param']['filename']
+            names = parsed['req_1']['param']['filename']
             infos = []
             for name in names:
                 tier = next(t for t in qp.TIERS if name.startswith(t.prefix))
@@ -157,7 +174,7 @@ class MemoryUpstream:
                 if self.mode == 'bad_filename':
                     info['filename'] = 'M999unexpected.mp3'
                 infos.append(info)
-            return FakeResponse(payload={'code': 0, 'req': {'code': 0, 'data': {
+            return self._encrypted_reply({'code': 0, 'req_1': {'code': 0, 'data': {
                 'midurlinfo': infos, 'sip': ['https://ws.stream.qqmusic.qq.com/']}}})
         raise AssertionError('unexpected fake endpoint')
 
@@ -204,21 +221,42 @@ ok('续期的新票与轮换凭据进入内存工作集，空 Set-Cookie 不清�
    cli._working.get('qm_keyst') == NEW_KEY and cli._working.get('psrf_qqopenid') == OPENID2
    and cli._working.get('psrf_qqrefresh_token') == REFRESH2
    and cli._working.get('psrf_musickey_createtime') == '1700001234')
-ok('两条签名请求均正确，且标题接口先于取链接口',
-   [c['method'] for c in up.signed_calls] == ['CgiGetTrackInfo', 'UrlGetVkey']
+ok('标题接口走签名明文、取链接口走官方 ag-1，顺序与摘要均正确',
+   [c['method'] for c in up.signed_calls] == ['CgiGetTrackInfo', 'GetUrl']
    and all(c['sign_ok'] for c in up.signed_calls))
 track_call, vkey_call = up.signed_calls
-ok('签名接口使用新票、最小 Cookie 与降序音质文件名', track_call['body']['comm']['authst'] == NEW_KEY
-   and vkey_call['body']['comm']['authst'] == NEW_KEY
-   and len(vkey_call['body']['comm']['uin']) == len(UID)
-   and len(vkey_call['body']['req']['param']['guid']) == 10 and vkey_call['body']['req']['param']['guid'].isdigit()
-   and vkey_call['body']['req']['param']['filename'][:4] == [
-       'RS01' + MEDIA + '.flac', 'RS01' + MEDIA + MID + '.flac',
-       'F000' + MEDIA + '.flac', 'F000' + MEDIA + MID + '.flac'])
+ok('取链接口使用新票的 Web g_tk、官方 ct/cv 与降序音质文件名', track_call['body']['comm']['authst'] == NEW_KEY
+   and not track_call['encrypted'] and vkey_call['encrypted'] and vkey_call['encoding'] == 'ag-1'
+   and vkey_call['body']['comm']['ct'] == 24 and vkey_call['body']['comm']['cv'] == 4747474
+   and vkey_call['body']['comm']['platform'] == 'yqq.json'
+   and vkey_call['body']['comm']['uin'] == int(UID)
+   and vkey_call['body']['comm']['g_tk'] == qp.hash33(NEW_KEY)
+   and vkey_call['body']['comm']['g_tk_new_20200303'] == qp.hash33(NEW_KEY)
+   and 'authst' not in vkey_call['body']['comm']
+   and len(vkey_call['body']['req_1']['param']['guid']) == 10 and vkey_call['body']['req_1']['param']['guid'].isdigit()
+   and vkey_call['body']['req_1']['module'] == 'music.vkey.GetEVkey'
+   and vkey_call['body']['req_1']['param']['filename'] == [
+       'RS01' + MEDIA + '.flac', 'F000' + MEDIA + '.flac', 'M800' + MEDIA + '.mp3', 'M500' + MEDIA + '.mp3']
+   and vkey_call['body']['req_1']['param']['xcdn'] == 1
+   and vkey_call['body']['req_1']['param']['loginflag'] == 1
+   and vkey_call['body']['req_1']['param']['platform'] == '20')
 wire = track_call['headers'].get('Cookie', '')
-ok('音乐接口只带播放所需的四个字段，不夹带刷新、访问令牌或原始 Cookie',
-   wire == f'uin={UID}; qqmusic_uin={UID}; qm_keyst={NEW_KEY}; qqmusic_key={NEW_KEY}'
-   and all(x not in wire for x in (REFRESH, REFRESH2, ACCESS, OPENID, OPENID2, EUIN, 'NOT_FOR_WIRE')))
+wire_fields = dict(part.split('=', 1) for part in wire.split('; '))
+expected_wire = {
+    'uin': UID, 'qqmusic_uin': UID, 'qm_keyst': NEW_KEY, 'qqmusic_key': NEW_KEY,
+    'musickey': NEW_KEY, 'psrf_qqopenid': OPENID2,
+    'psrf_qqunionid': 'SYNTHETIC_ONLY_UNIONID_gggggggg', 'psrf_qqaccess_token': ACCESS,
+    'psrf_qqrefresh_token': REFRESH2, 'psrf_musickey_createtime': '1700001234',
+    'psrf_access_token_expiresAt': '1999999999', 'euin': EUIN,
+}
+ok('签名音乐接口回传续期后的票据与同批官方会话字段，保留新式票据所需的配套 Cookie',
+   wire_fields == expected_wire and vkey_call['headers'].get('Cookie') == wire)
+ok('音乐接口不转发调用方的任意 Cookie 名，也不接受可破坏请求头的字段值',
+   'CALLER_FIELD_MUST_NOT_BE_FORWARDED' not in wire and 'NOT_FOR_WIRE' not in wire
+   and qp.QQMusicPlayback._wire_cookie(UID, NEW_KEY, {
+       'pgv_info': 'synthetic=ok', 'skey': 'BAD\r\nX-Injected: 1', 'qsid': 'BAD;OTHER=x',
+       'psrf_qqrefresh_token': 'BAD\nLEAK', 'x_unknown': 'NEVER'})
+   == f'uin={UID}; qqmusic_uin={UID}; qm_keyst={NEW_KEY}; qqmusic_key={NEW_KEY}; pgv_info=synthetic=ok')
 cdn = up.stream_calls[0]
 ok('授权流探测只发 Range，不带登录 Cookie 或引用页之外的账号字段',
    cdn['headers'].get('Range') == 'bytes=0-1' and 'Cookie' not in cdn['headers']
@@ -272,7 +310,8 @@ ok('冷却后允许重试一次', len(up.signed_calls) > calls_before)
 up.reset('renew_fail'); cli.reset(); CLOCK[0] += 10000
 got = cli.resolve({'id': MID}, synthetic_cookies())
 ok('错误续期应答不覆盖好票；仍可用旧票单独尝试', got.get('valid') and up.signed_calls
-   and all(c['body']['comm']['authst'] == OLD_KEY for c in up.signed_calls)
+   and all((c['body']['comm'].get('authst') == OLD_KEY) if not c['encrypted'] else
+           (c['body']['comm']['g_tk'] == qp.hash33(OLD_KEY)) for c in up.signed_calls)
    and 'BOGUS_DEFAULT_KEY_MUST_NOT_BE_ACCEPTED' not in json.dumps(got))
 up.reset('ok'); cli.reset()
 ok('缺失或非法字段不发起网络请求', cli.resolve({'id': '../bad'}, synthetic_cookies()).get('category') == 'metadata_missing'
