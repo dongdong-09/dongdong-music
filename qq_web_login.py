@@ -138,6 +138,32 @@ def find_chromium(explicit=None):
     return ''
 
 
+def open_official_login_panel(page):
+    """点官网自己的「立即登录」入口展开原生扫码弹层；不填写任何凭据、不代点确认。
+
+    官网退出态个人页有时先显示宣传页和按钮，并不会自动弹出二维码。这里只找
+    可见的公开入口，失败就留给用户在官方窗口里操作；不读取或提交登录表单值。
+    """
+    try:
+        entry = page.get_by_text('立即登录', exact=True).first
+        entry.wait_for(state='visible', timeout=12000)
+        entry.click(timeout=4000)
+        return True
+    except Exception:
+        pass
+    try:
+        # 兼容官网改版后只保留顶栏「登录」的情形。只点可见入口，不按坐标猜。
+        entries = page.get_by_text('登录', exact=True)
+        for i in range(min(entries.count(), 8)):
+            entry = entries.nth(i)
+            if entry.is_visible():
+                entry.click(timeout=4000)
+                return True
+    except Exception:
+        pass
+    return False
+
+
 class QQWebLogin:
     """一次只运行一个隔离的官方登录窗口；所有 Playwright 调用都在工作线程。"""
 
@@ -252,6 +278,11 @@ class QQWebLogin:
                     except Exception:
                         self._update(gen, 'failed', '官方登录页暂时无法打开，请检查网络后重试')
                         return
+                if stop.is_set():
+                    return
+                # 只在官网自己的页面点开登录入口，让用户看到官方原生二维码。
+                # 不注入脚本、不代填账号密码、不触碰任何验证码/确认按钮。
+                open_official_login_panel(page)
                 if stop.is_set():
                     return
                 self._update(gen, 'waiting', '请在弹出的官方窗口用手机 QQ 扫码并确认登录')

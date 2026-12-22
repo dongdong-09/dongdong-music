@@ -67,6 +67,33 @@ ok('请求头不重复同名且不泄漏为空键', header.count('qm_keyst=') ==
 ok('完整网页会话字段一并保留', qwl.has_playback_session(chosen))
 
 
+class FakeEntry:
+    def __init__(self):
+        self.clicked = False
+
+    def wait_for(self, **kw):
+        assert kw.get('state') == 'visible'
+
+    def click(self, **kw):
+        self.clicked = True
+
+
+class FakeLoginPage:
+    def __init__(self):
+        self.entry = FakeEntry()
+
+    def get_by_text(self, text, exact=False):
+        assert text == '立即登录' and exact
+        return type('Entries', (), {'first': self.entry})()
+
+
+opener = FakeLoginPage()
+ok('官网退出态页面只点可见登录入口展开原生二维码', qwl.open_official_login_panel(opener)
+   and opener.entry.clicked)
+ok('官网入口不可用时不猜坐标、不提交任何凭据',
+   not qwl.open_official_login_panel(object()))
+
+
 class FakeAuthorized(qwl.QQWebLogin):
     def _run(self, gen, stop):
         self._update(gen, 'authorized', 'done')
