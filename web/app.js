@@ -612,7 +612,7 @@ const mineSig = t => t.sig || t.mid || t.songId || plKey(t.name, t.singer);
 const reopenBody = t => {
   const body = {
     name: t.name, singer: t.singer || '', album: t.album || '',
-    durationS: t.durationS || 0, cover: t.cover || '',
+    durationS: t.durationS || 0, cover: t.originCover || t.cover || '',
   };
   if (t && t.play && typeof t.play === 'object') body.play = t.play;
   return body;
@@ -1731,47 +1731,63 @@ function mineEntryOf(t) {
   const key = mineSig(t);
   const hit = (m && m.pool.get(key)) || null;
   const label = m ? mpInfo(m.key).label : '';
+  const origin = /^https?:\/\//i.test(t.cover || '') ? t.cover : '';
   const base = {
     kind: 'net', name: t.name, singer: t.singer, album: t.album, cover: t.cover || '',
-    durationS: t.durationS || 0, sourceLabel: label, mineKey: key,
+    durationS: t.durationS || 0, sourceLabel: label, mineKey: key, originCover: origin,
   };
-  if (hit && hit.stream) return Object.assign(netTrack(hit), { name: t.name || hit.name, singer: t.singer || hit.singer, mineKey: key });
+  if (t.play && typeof t.play === 'object') base.play = t.play;
+  if (hit && hit.stream) return Object.assign(netTrack(hit), base, { cover: hit.coverUrl || '', pending: false, defer: false });
   if (hit && hit.sid) return Object.assign(base, { sid: hit.sid, pending: false, defer: true, unavailable: !!hit.unavailable });
   return Object.assign(base, { pending: true });
 }
 /* 把队列里这一条(占位)原地升级成已解析的条目: 下标和队列长度都不变 */
 async function mineUpgradeEntry(entry, tok) {
   const m = S.mine;
-  if (!m || !entry || !entry.mineKey) return false;
+  if (!entry) return false;
   if (entry.url) return true;
+  const key = entry.mineKey || '';
+  if (!key && !(entry.kind === 'net' && entry.name)) return false;
   const g = tok || PL.curTok;
-  const t = m.dirTracks.concat(m.daily, m.fm).find(x => mineSig(x) === entry.mineKey) || entry;
-  const hit = m.pool.get(entry.mineKey);
-  if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: entry.mineKey }); return true; }
-  if (hit && hit.sid) { return mineResolveTo(entry, hit, t, g); }
-  PL.resv.set('mine:' + entry.mineKey, g ? g.req : PL.req);
-  mineResolving.add(entry.mineKey);
+  const t = (m && key && m.dirTracks.concat(m.daily, m.fm).find(x => mineSig(x) === key)) || entry;
+  if (!entry.originCover && /^https?:\/\//i.test(t.cover || '')) entry.originCover = t.cover;
+  if (!entry.play && t.play && typeof t.play === 'object') entry.play = t.play;
+  if (m && key) {
+    const hit = m.pool.get(key);
+    if (hit && hit.stream) { Object.assign(entry, netTrack(hit), { mineKey: key }); return true; }
+    if (hit && hit.sid) { return mineResolveTo(entry, hit, t, g); }
+  }
+  // 重启后旧 sid 会失效/撞号: 队列恢复时已经丢弃临时绑定, 这里按原始元数据重新打开。
+  // 平台曲目用 mineKey 回到原行; 普通搜索入队的曲目也需要同一个恢复入口。
+  const resvKey = key ? 'mine:' + key : 'reopen:' + (entry.qid || entryKey(entry));
+  const busyKey = key || resvKey;
+  PL.resv.set(resvKey, g ? g.req : PL.req);
+  mineResolving.add(busyKey);
   try {
     const r = await post('/api/reopen', reopenBody(t));
-    if (!reqSame(g)) { traceReq('mine-upgrade-stale', g, t.name || ''); return false; }
+    if (!reqSame(g)) { traceReq('mine-upgrade-stale', g, t.name || entry.name || ''); return false; }
     const it = (r && r.item) || null;
     if (it && (it.stream || it.sid)) {
-      m.pool.set(entry.mineKey, Object.assign({}, it, { sig: entry.mineKey }));
-      if (it.stream) { Object.assign(entry, netTrack(it), { mineKey: entry.mineKey, name: entry.name, singer: entry.singer }); return true; }
+      if (m && key) m.pool.set(key, Object.assign({}, it, { sig: key }));
+      if (it.stream) {
+        Object.assign(entry, netTrack(it), { name: entry.name || t.name || it.name, singer: entry.singer || t.singer || it.singer });
+        if (key) entry.mineKey = key;
+        return true;
+      }
       return mineResolveTo(entry, it, t, g);
     }
     if (!reqSame(g)) return false;
-    toast(`「${t.name || '这一首'}」没找到，点它换源重试`);
+    toast(`「${t.name || entry.name || '这一首'}」没找到，点它换源重试`);
     return false;
   } catch (e) {
     if (!reqSame(g)) return false;
-    toast(`「${t.name || '这一首'}」没解析到`);
+    toast(`「${t.name || entry.name || '这一首'}」没解析到`);
     return false;
   } finally {
     // 只清自己这一次的"解析中": 期间又点过一次同一首时, 那个新请求的标记不能被这里撤掉
-    if (PL.resv.get('mine:' + entry.mineKey) === (g ? g.req : PL.req)) {
-      PL.resv.delete('mine:' + entry.mineKey);
-      mineResolving.delete(entry.mineKey);
+    if (PL.resv.get(resvKey) === (g ? g.req : PL.req)) {
+      PL.resv.delete(resvKey);
+      mineResolving.delete(busyKey);
       refreshMineRows();
     }
   }
@@ -3327,7 +3343,7 @@ function playEntryFallback(t, tok) {
     playFav(t, S.queue, i >= 0 ? i : -1, g);
     return true;
   }
-  if (t.mineKey) {
+  if (t.mineKey || (t.kind === 'net' && !t.sid && t.name)) {
     mineUpgradeEntry(t, g).then(ok => {
       if (!ok || !reqSame(g)) return traceReq('mine-entry-stale', g, t.name || '');
       const j = locateEntry(S.queue, t);
@@ -5522,14 +5538,35 @@ function queueSave() {
     }));
   } catch (e) { }
 }
+/* 队列存进 localStorage 后可能跨进程: sid、直链、代理封面都是本次后端进程的临时绑定,
+   重启后同号可能已经属于另一首歌, 所以恢复时只留可公开重建的曲目信息和平台原生引用。
+   这里失配的直接丢弃, 不把旧图/旧流挂到新歌曲上; 点播时由 mineUpgradeEntry 重新解析。 */
+function queueFreshNet(t) {
+  if (!t || t.kind !== 'net') return t;
+  let origin = /^https?:\/\//i.test(t.originCover || '') ? t.originCover
+    : (/^https?:\/\//i.test(t.cover || '') ? t.cover : '');
+  if (!origin && /^\/api\/img\?u=/.test(t.cover || '')) {
+    try { const u = decodeURIComponent(t.cover.slice('/api/img?u='.length)); if (/^https?:\/\//i.test(u)) origin = u; } catch (e) { }
+  }
+  const e = {
+    kind: 'net', name: t.name || '', singer: t.singer || '', album: t.album || '',
+    durationS: t.durationS || 0, sourceLabel: t.sourceLabel || '', manual: !!t.manual,
+    pending: true, cover: origin,
+  };
+  if (t.mineKey) e.mineKey = t.mineKey;
+  if (origin) e.originCover = origin;
+  if (t.play && typeof t.play === 'object') e.play = t.play;
+  return e;
+}
 function queueLoad() {
   try {
     const d = JSON.parse(localStorage.getItem('dd.queue') || '{}');
     if (Array.isArray(d.q) && d.q.length) {
-      d.q.forEach(t => { delete t.qid; qidOf(t); });      // 存下来的 qid 可能跟上一次会话撞号, 重新发一遍
-      S.queue = d.q;
+      S.queue = d.q.map(queueFreshNet);                  // 丢弃跨进程失效的 sid/url/代理封面
+      S.queue.forEach(t => { delete t.qid; qidOf(t); }); // 存下来的 qid 可能跟上一次会话撞号, 重新发一遍
       queueBump();
       S.qi = Math.min(Math.max(0, d.i || 0), d.q.length - 1);
+      queueSave();                                      // 立即清掉 localStorage 里的旧临时绑定
     }
   } catch (e) { }
   syncQueueCount();          // 恢复出来的队列也要立刻反映到角标(不靠抽屉开着)

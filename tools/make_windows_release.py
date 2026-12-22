@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""冬冬音乐 v1.5.2 · Windows x64 当前架构发行打包。
+"""冬冬音乐 v1.5.3 · Windows x64 当前架构发行打包。
 
 把已构建的 Rust 主程序、内部 Python 兼容进程所需源码、Web 前端和随项目的
 go-music-dl sidecar 放进干净目录，输出完整 zip、独立 Rust exe 与 SHA-256 清单。
@@ -61,7 +61,7 @@ start "" /D "%ROOT%" "%EXE%" --root="%ROOT%." --port=8765 %*
 exit /b 0
 """
 
-QUICKSTART = """冬冬音乐 v1.5.2 · Windows x64
+QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
 ================================
 
 怎么启动
@@ -78,19 +78,18 @@ QUICKSTART = """冬冬音乐 v1.5.2 · Windows x64
   - Rust 主程序负责窗口、托盘、本地接口和兼容进程托管；在线解析、下载、
     账号与桌面歌词等仍由包内 Python 兼容进程和 go-music-dl 完成。
 
-v1.5.2 更新摘要（相较 v1.5.1）
-  - 平台音乐里的酷狗曲目保留原生音频标识与音质分档，点播/下载直接交给已登录的
-    官方引擎解析，不再只凭歌名跨平台重搜；混音版等跨源搜不到的曲目也能正常取流。
-  - 清理云歌单文件名末尾的 .mp3/.flac 等后缀，修正歌名显示与同名匹配。
-  - 保留完整会员优先链：只有实测有权益的账号使用最高可取档并逐曲向下兼容；
-    原生源无完整流时才回退普通搜索，绝不用试听片段冒充完整歌曲。
-  - 不需要重新扫码；旧式登录会话、其它平台、原有歌单/下载行为保持不变。
+v1.5.3 更新摘要（相较 v1.5.2）
+  - 修复歌曲封面错配：封面代理地址带源图修订号，不再只按重启后会复用的临时 sid
+    命中浏览器缓存；旧地址和回退源不缓存，换播放源仍保留最初选定的封面。
+  - 恢复旧播放队列时丢弃失效的临时曲目地址、代理封面，保留已知原始封面和平台
+    原生播放引用；点播时重新解析，平台曲目和普通搜索入队曲目都会刷新为实际封面。
+  - 升级后无需手动清缓存；本地曲库、收藏歌单等原有数据保留。
 
 隐私与校验
   - 包内 config.json 是全新的最小配置，不含原机外观、歌单、账号或 Cookie；
     runtime、cache、下载目录和截图均未带入。
   - 发行包附带 go-music-dl 的 AGPL-3.0 许可、README 和版本记录，请保留。
-  - 校验值与完整更新见 GitHub Release v1.5.2；更多说明见 README.md、CHANGELOG.md。
+  - 校验值与完整更新见 GitHub Release v1.5.3；更多说明见 README.md、CHANGELOG.md。
 """
 
 
@@ -122,8 +121,8 @@ def main(argv=None) -> int:
     if not match:
         raise SystemExit('无法从 app.py 读取 APP_VERSION')
     ver = match.group(1)
-    if ver != '1.5.2':
-        raise SystemExit(f'此发行脚本针对 1.5.2，当前源码版本为 {ver}')
+    if ver != '1.5.3':
+        raise SystemExit(f'此发行脚本针对 1.5.3，当前源码版本为 {ver}')
     rust_exe = ROOT / 'build' / 'rust' / 'dd-music-rs.exe'
     if not rust_exe.is_file() or rust_exe.read_bytes()[:2] != b'MZ':
         raise SystemExit('缺少有效的 Rust 构建产物，请先运行 rust-backend/build.ps1')

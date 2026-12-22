@@ -417,7 +417,7 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.5.2'
+APP_VERSION = '1.5.3'
 APP_AUTHOR = '大冬冬红色帝国'
 APP_BUILD = '2026-12-21'
 APP_UPSTREAM = 'https://github.com/guohuiyuan/go-music-dl'
@@ -1114,6 +1114,14 @@ def _usable_cover_url(url):
     return s.replace('{size}', '300')
 
 
+def _cover_revision(url):
+    '''封面 URL 的内容身份。sid 只在本次进程内唯一, 不能单独作为浏览器缓存键:
+    重启后同一个 sid 可以属于另一首歌, 否则旧歌的封面会被浏览器缓存命中。
+    这里摘要的是外部封面地址本身(不包含账号、Cookie 或用户信息)。'''
+    u = _usable_cover_url(url)
+    return hashlib.sha1(u.encode('utf-8')).hexdigest()[:16] if u else ''
+
+
 def _remember_cover(sid, url):
     '''记住条目最初选定源的封面; 后续换到别的实际播放源也不覆盖。'''
     u = _usable_cover_url(url)
@@ -1284,7 +1292,11 @@ def song_to_item(song, source, sid=None):
         # go-music-lib 的 preview_only 只认平台明确标记的试听；QQ 等仍可能交付
         # 一条真正完整但只有百余秒的短版。这里如实标出，便于 UI/测试与回退策略识别。
         item['shortVersion'] = True
-    item['coverUrl'] = f'/api/cover?sid={sid}' if item['hasCover'] else ''
+    if item['hasCover']:
+        rev = _cover_revision(chosen_cover)
+        item['coverUrl'] = f'/api/cover?sid={sid}&v={rev}' if rev else ''
+    else:
+        item['coverUrl'] = ''
     with ST.lock:
         if not item['stream'] and sid not in ST.pending:
             # 搜索直接拿到的结果既没直链、也没有可解析的元数据 -> 别再挂着「解析中」
@@ -6972,7 +6984,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return self.wfile.write(data)
             if route == '/api/cover':
-                return self._proxy_cover((q.get('sid') or [''])[0])
+                return self._proxy_cover((q.get('sid') or [''])[0], (q.get('v') or [''])[0])
             if route == '/api/lyric':
                 sid = (q.get('sid') or [''])[0]
                 return self._text(lyric_for_sid(sid))
@@ -7549,9 +7561,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'error': 'no image'}, 404)
         return self._bytes(got[0], got[1])
 
-    def _proxy_cover(self, sid):
+    def _proxy_cover(self, sid, rev=''):
         '''条目封面代理: 优先最初选定源的封面, 取不到才回退当前实际源。
-        缓存按封面 URL 区分, 同一 sid 换播放源不会串图。'''
+        服务端缓存按外部封面 URL 区分; 浏览器缓存键带封面修订号, 同一 sid
+        换播放源或跨进程复用都不会命中上一首的图。无修订号/回退源不缓存。'''
         with ST.lock:
             song = ST.sessions.get(sid)
             preferred = ST.cover_prefs.get(sid, '')
@@ -7581,7 +7594,9 @@ class Handler(BaseHTTPRequestHandler):
                 last_error = err
                 continue
             if got:
-                return self._bytes(got[0], got[1])
+                fresh = bool(rev) and rev == _cover_revision(url)
+                return self._bytes(got[0], got[1],
+                                   'private, max-age=86400, immutable' if fresh else 'no-store')
         return self._json({'error': str(last_error or 'no image')}, 404)
 
 
