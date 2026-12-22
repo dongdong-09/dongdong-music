@@ -417,7 +417,7 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.5.1'
+APP_VERSION = '1.5.2'
 APP_AUTHOR = '大冬冬红色帝国'
 APP_BUILD = '2026-12-21'
 APP_UPSTREAM = 'https://github.com/guohuiyuan/go-music-dl'
@@ -4458,6 +4458,80 @@ def pl_parse_import(text, fmt=''):
     return songs
 
 
+_NATIVE_KUGOU_KEYS = frozenset({
+    'hash', 'ogg_320_hash', 'ogg_128_hash', 'sq_hash', 'file_hash', 'res_hash',
+    'mv_hash', 'hq_hash', 'audio_id', 'album_audio_id', 'album_id', 'privilege',
+})
+_NATIVE_HASH_KEYS = frozenset({
+    'hash', 'ogg_320_hash', 'ogg_128_hash', 'sq_hash', 'file_hash', 'res_hash',
+    'mv_hash', 'hq_hash',
+})
+
+
+def _go_native_kugou_meta(name, singer, album, duration_s, cover, native):
+    """校验平台音乐带回来的酷狗原生播放引用；只接受白名单内的标量字段。"""
+    if not isinstance(native, dict) or native.get('source') != 'kugou':
+        return None
+    native_id = str(native.get('id') or '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{32}', native_id) or native_id == '0' * 32:
+        return None
+    raw_extra = native.get('extra')
+    if not isinstance(raw_extra, dict) or len(raw_extra) > len(_NATIVE_KUGOU_KEYS):
+        return None
+    extra = {}
+    for key, value in raw_extra.items():
+        if key not in _NATIVE_KUGOU_KEYS or not isinstance(value, (str, int)):
+            continue
+        value = str(value).strip().lower() if key in _NATIVE_HASH_KEYS else str(value).strip()
+        if not value or len(value) > 96:
+            continue
+        if key in _NATIVE_HASH_KEYS and (not re.fullmatch(r'[0-9a-f]{32}', value) or value == '0' * 32):
+            continue
+        if key not in _NATIVE_HASH_KEYS and not re.fullmatch(r'[0-9A-Za-z_-]{1,40}', value):
+            continue
+        extra[key] = value
+    if extra.get('hash') != native_id:
+        return None
+    return {'id': native_id, 'vendor': 'kugou', 'source': 'KugouMusicClient',
+            'name': name, 'singer': singer, 'album': album, 'durationS': max(0, int(duration_s or 0)),
+            'cover': cover, 'extra': extra, 'rank': 0}
+
+
+def _go_reopen_native_song(name, singer, album, duration_s, origin_cover, native):
+    """直接用账号歌单的原生 hash 解析，不再把曲名丢去各平台搜索。
+
+    仍整条复用会员优先链：只有引擎实测激活的来源才加 quality=auto；inspect
+    与实际取流都携带同一份 extra。不可用/只返回试听时返回 None，让调用方回退。
+    """
+    meta = _go_native_kugou_meta(name, singer, album, duration_s, origin_cover, native)
+    if not meta:
+        log('  reopen native skipped: invalid reference')
+        return None
+    src = 'KugouMusicClient'
+    active_vip = _go_vip_active()
+    meta = _go_with_vip_quality(meta, src, active_vip)
+    try:
+        result = _go_backend().inspect(meta)
+    except Exception as err:
+        log(f'  reopen native inspect failed: {type(err).__name__}')
+        return None
+    if not (result.get('valid') and not result.get('preview_only')):
+        log('  reopen native unavailable: ' + str(result.get('reason') or result.get('status') or 'invalid')[:40])
+        return None
+    try:
+        sid = nextid('s')
+        if origin_cover:
+            _remember_cover(sid, origin_cover)
+        song = GoTrack(meta, src, result)
+        item = song_to_item(song, src, sid)
+        log(f'  reopen native -> go {SOURCE_LABELS.get(src, src)} {song.ext} {song.file_size}'
+            + (' [vip-source]' if src in active_vip else ''))
+        return dict(item)
+    except Exception as err:
+        log(f'  reopen native apply failed: {type(err).__name__}')
+        return None
+
+
 def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
     """收藏/歌单重新找在线音频：只查元数据、选同歌同歌手最优候选，再交给受控解析队列。"""
     if not name:
@@ -4527,7 +4601,7 @@ def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
         return 'net', dict(ST.items.get(sid) or item)
 
 
-def reopen_song(name, singer, duration_s=0, preferred_cover=''):
+def reopen_song(name, singer, duration_s=0, preferred_cover='', native=None, album=''):
     '''歌单里点一首歌: 本地库有同名同歌手就直接给本地曲目, 否则重新搜音源拿一个新条目。
     返回 (kind, payload): kind='local' -> 曲目 dict; kind='net' -> 搜索条目 dict(照旧 pending/defer 流程)'''
     name = clean_text(name)
@@ -4563,6 +4637,10 @@ def reopen_song(name, singer, duration_s=0, preferred_cover=''):
     if hit is not None:
         log(f'  reopen {name!r} -> 本地 {hit.get("file")}')
         return 'local', hit
+    if GO_ENABLED and native:
+        direct = _go_reopen_native_song(name, singer, clean_text(album), duration_s, origin_cover, native)
+        if direct is not None:
+            return 'net', direct
     if GO_ENABLED:
         return _go_reopen_song(name, singer, duration_s, origin_cover)
 
@@ -7225,7 +7303,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(res, code)
             if route == '/api/reopen':
                 kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'),
-                                            body.get('cover') or body.get('coverUrl') or '')
+                                            body.get('cover') or body.get('coverUrl') or '',
+                                            body.get('play'), body.get('album') or '')
                 if kind == 'local':
                     return self._json({'ok': True, 'kind': 'local', 'item': payload})
                 if kind == 'net':

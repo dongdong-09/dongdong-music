@@ -13,6 +13,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import re
 import threading
 import time
 
@@ -29,6 +30,8 @@ _MAX_TRACKS = 30000
 _CACHE_TTL = 300.0
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
+_MEDIA_SUFFIX = re.compile(r'\.(?:mp3|flac|m4a|aac|ogg|wav|ape|wma|dsf|dff|alac|opus|m4r)\s*$', re.I)
+_HASH_RE = re.compile(r'^[0-9a-fA-F]{32}$')
 
 
 class KugouAccountError(RuntimeError):
@@ -196,6 +199,63 @@ def _valid_hash(value):
     return bool(raw and raw != '0' * 32)
 
 
+def _native_play(row, trans):
+    """把云歌单的原始音质哈希整理成官方引擎可识别的原生播放引用。
+
+    平台音乐里的曲目本来就有酷狗 songid/hash；不能只靠歌名跨平台重搜。
+    这里按官方 cloudlist.go 的同类规则，把 128k/320k/无损等 hash 分档，
+    让已经验证过会员权益的引擎继续走 quality=auto。
+    """
+    goods = row.get('relate_goods') if isinstance(row.get('relate_goods'), list) else []
+    sq_hash = _hash_only(row.get('SQFileHash'))
+    hq_hash = _hash_only(row.get('HQFileHash'))
+    file_hash = _hash_only(row.get('FileHash')) or _hash_only(row.get('hash'))
+    for good in goods:
+        if not isinstance(good, dict):
+            continue
+        good_hash = _hash_only(good.get('hash'))
+        if not good_hash:
+            continue
+        bitrate = _integer(good.get('bitrate'))
+        if bitrate >= 700:
+            sq_hash = good_hash
+        elif bitrate >= 320:
+            hq_hash = good_hash
+    raw_hash = _hash_only(row.get('hash'))
+    ogg_320 = _hash_only(trans.get('ogg_320_hash'))
+    ogg_128 = _hash_only(trans.get('ogg_128_hash'))
+    res_hash = _hash_only(row.get('ResFileHash'))
+    final_hash = next((value for value in (sq_hash, hq_hash, res_hash, ogg_320,
+                                           raw_hash, file_hash, ogg_128) if value), '')
+    if not final_hash:
+        return None
+    audio_id = _identifier(row.get('audio_id') or row.get('Audioid'))
+    album_audio_id = _identifier(
+        row.get('album_audio_id') or row.get('MixSongID') or row.get('ID') or audio_id)
+    album_info = row.get('albuminfo') if isinstance(row.get('albuminfo'), dict) else {}
+    album_id = _identifier(row.get('album_id') or row.get('AlbumID') or album_info.get('id'))
+    privilege = -1
+    for source_value in [row.get('privilege')] + [g.get('privilege') for g in goods if isinstance(g, dict)]:
+        if source_value is None:
+            continue
+        privilege = max(privilege, _integer(source_value))
+    extra = {
+        'hash': final_hash, 'ogg_320_hash': ogg_320, 'ogg_128_hash': ogg_128,
+        'sq_hash': sq_hash, 'file_hash': file_hash, 'res_hash': res_hash,
+        'mv_hash': _hash_only(row.get('mvhash')), 'hq_hash': hq_hash,
+        'audio_id': audio_id, 'album_audio_id': album_audio_id, 'album_id': album_id,
+    }
+    if privilege >= 0:
+        extra['privilege'] = str(privilege)
+    return {'source': 'kugou', 'id': final_hash,
+            'extra': {key: value for key, value in extra.items() if value}}
+
+
+def _hash_only(value):
+    raw = _text(value)
+    return raw.lower() if _HASH_RE.fullmatch(raw) and raw != '0' * 32 else ''
+
+
 def _normalize_song(row):
     """从云歌单条目提取与旧账号页一致的曲目字段；不保存或暴露完整上游对象。"""
     if not isinstance(row, dict):
@@ -212,6 +272,9 @@ def _normalize_song(row):
         return None
     parts = raw_name.split(' - ', 1)
     title = parts[1].strip() if len(parts) == 2 and parts[1].strip() else raw_name
+    # 云歌单原始 name 常带实际文件名后缀（如 ".mp3"）。那是存储文件名，不是歌名；
+    # 必须去掉，否则界面不干净，平台音乐重新找源时也无法与搜索结果同名匹配。
+    title = _MEDIA_SUFFIX.sub('', title).strip() or title
     singers = []
     singer_info = row.get('singerinfo')
     if isinstance(singer_info, list):
@@ -235,8 +298,12 @@ def _normalize_song(row):
     if cover.startswith('//'):
         cover = 'https:' + cover
     cover = cover.replace('{size}', '300')
-    return {'name': title, 'singer': singer, 'album': album, 'mid': str(sid or ''),
-            'songId': sid, 'cover': cover, 'durationS': duration}
+    track = {'name': title, 'singer': singer, 'album': album, 'mid': str(sid or ''),
+             'songId': sid, 'cover': cover, 'durationS': duration}
+    native_play = _native_play(row, trans)
+    if native_play:
+        track['play'] = native_play
+    return track
 
 
 def _cache_keys(cookies, list_id):

@@ -607,6 +607,16 @@ const mineDownloading = new Set(); // 正在准备下载的曲目（平台 + 行
 const mineDlKey = (m, t) => (m ? m.key : '') + '\u0000' + mineSig(t);
 /* QQ 给不出稳定 sid（mid 才是曲目 id）时用 歌名|歌手 当行内 key，和 Python 端 item_key 一致 */
 const mineSig = t => t.sig || t.mid || t.songId || plKey(t.name, t.singer);
+/* 平台歌单的原生曲目带 play 引用（如酷狗音质分档 hash）：重开/下载时原样交回后端，
+   后端才能直接解析这首歌；没有 play 的其它平台记录仍走原来的同名跨源寻找。 */
+const reopenBody = t => {
+  const body = {
+    name: t.name, singer: t.singer || '', album: t.album || '',
+    durationS: t.durationS || 0, cover: t.cover || '',
+  };
+  if (t && t.play && typeof t.play === 'object') body.play = t.play;
+  return body;
+};
 function minePoolAdd(m, list) {
   (list || []).forEach(t => { if (t && t.sid) m.pool.set(mineSig(t), t); });
 }
@@ -1742,7 +1752,7 @@ async function mineUpgradeEntry(entry, tok) {
   PL.resv.set('mine:' + entry.mineKey, g ? g.req : PL.req);
   mineResolving.add(entry.mineKey);
   try {
-    const r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0, cover: t.cover || '' });
+    const r = await post('/api/reopen', reopenBody(t));
     if (!reqSame(g)) { traceReq('mine-upgrade-stale', g, t.name || ''); return false; }
     const it = (r && r.item) || null;
     if (it && (it.stream || it.sid)) {
@@ -1870,7 +1880,7 @@ async function minePrefetch(list) {
       mineResolving.add(s);
       refreshMineRows();
       try {
-        const r = await post('/api/reopen', { name: t.name, singer: t.singer, durationS: t.durationS || 0, cover: t.cover || '' });
+        const r = await post('/api/reopen', reopenBody(t));
         const it = r && r.item;
         if (it && (it.stream || it.sid)) m.pool.set(s, Object.assign({}, it, { sig: s }));
         else mineRetried.add(s);
@@ -3108,9 +3118,7 @@ async function downloadMineTrack(t, el) {
   try {
     let hit = m.pool.get(key);
     if (!hit || !hit.sid || hit.unavailable) {
-      const r = await post('/api/reopen', {
-        name: t.name, singer: t.singer || '', durationS: t.durationS || 0, cover: t.cover || '',
-      });
+      const r = await post('/api/reopen', reopenBody(t));
       if (r && r.kind === 'local') {
         toast(`「${t.name}」已经在本地曲库，不用重复下载`);
         return;
@@ -5396,7 +5404,7 @@ async function playFav(track, queue, index, tok) {
     const slow = setTimeout(() => { if (!stale()) setStatus('音源有点慢，再等等…', 'busy'); }, 8000);
     let r;
     try {
-      r = await post('/api/reopen', { name: song.name, singer: song.singer, durationS: song.durationS, cover: song.cover || '' });
+      r = await post('/api/reopen', reopenBody(song));
     } finally { clearTimeout(slow); }
     if (stale()) return;
     if (r.kind === 'local') {
@@ -5448,7 +5456,7 @@ async function downloadFavs(songs) {
   let n = 0;
   for (const s of pending.slice(0, 50)) {
     try {
-      const r = await post('/api/reopen', { name: s.name, singer: s.singer, durationS: s.durationS, cover: s.cover || '' });
+      const r = await post('/api/reopen', reopenBody(s));
       if (r.kind === 'net' && r.item && r.item.sid) {
         PL.pool.set(plKey(s.name, s.singer), Object.assign({}, r.item, { k: plKey(s.name, s.singer) }));
         downloadSids([r.item.sid], s.name);

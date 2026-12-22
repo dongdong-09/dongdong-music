@@ -19,7 +19,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-const APP_VERSION: &str = "1.5.1";
+const APP_VERSION: &str = "1.5.2";
 const APP_BUILD: &str = "2026-12-22";
 
 /// 兼容工作进程仍在时，读它的真实在线引擎状态；Rust 只读本机回环，不启动 sidecar。

@@ -32,7 +32,7 @@ from urllib.request import Request, urlopen
 BACKEND_VERSION = 'v1.1.11'
 BASE_PATH = '/music'
 DEFAULT_TIMEOUT = 12.0
-UA = 'DongDongMusic/1.5.1 (local go-music-lib adapter)'
+UA = 'DongDongMusic/1.5.2 (local go-music-lib adapter)'
 
 
 # app 内一直使用旧音源 id 作为界面/歌单的稳定标识；这里只在边界转换成后端短名。

@@ -91,7 +91,7 @@ def test_empty_playlist_contract():
 
 def sample_row(i, page):
     return {'ID': 900000 + i, 'hash': f'{(i + 1):032x}', 'FileHash': '', 'SQFileHash': '', 'HQFileHash': '',
-            'name': f'测试歌手 - 示例歌曲{i}', 'timelen': 183000 + i,
+            'name': f'测试歌手 - 示例歌曲{i}.MP3' if i % 2 == 0 else f'测试歌手 - 示例歌曲{i}.flac', 'timelen': 183000 + i,
             'audio_id': 7200000 + i, 'Audioid': 0, 'album_audio_id': 0, 'MixSongID': 0,
             'cover': 'https://img.example/cover-{size}.jpg',
             'singerinfo': [{'name': '测试歌手'}, {'name': '客座歌手'}],
@@ -115,14 +115,38 @@ def test_tracks_paging_and_normalization():
     ok(all(c['url'].endswith('/v4/get_list_all_file') and c['headers']['x-router'] == 'cloudlist.service.kugou.com' for c in calls), '曲目读取走官方云歌单 v4 网关')
     ok(all(c['body']['pagesize'] == 300 and c['body']['userid'] == COOKIES['userid'] and c['body']['listid'] == '2' for c in calls), '分页参数含 listid/userid/pagesize')
     first = got['tracks'][0]
-    ok(first == {'name': '示例歌曲0', 'singer': '测试歌手/客座歌手', 'album': '专辑1', 'mid': '7200000', 'songId': 7200000,
-                 'cover': 'https://img.example/cover-300.jpg', 'durationS': 183}, '曲目规整为账号页原字段并去除歌手前缀/补封面/毫秒转秒')
-    ok(all(not x['name'].startswith('测试歌手 - ') and x['durationS'] > 0 for x in got['tracks']), '全部曲目不把歌手前缀当歌名')
+    play = first.get('play') or {}
+    ok({key: value for key, value in first.items() if key != 'play'} == {
+        'name': '示例歌曲0', 'singer': '测试歌手/客座歌手', 'album': '专辑1', 'mid': '7200000', 'songId': 7200000,
+        'cover': 'https://img.example/cover-300.jpg', 'durationS': 183}, '曲目规整为账号页原字段并去除歌手前缀/补封面/毫秒转秒')
+    ok(play == {'source': 'kugou', 'id': f'{1:032x}', 'extra': {
+        'hash': f'{1:032x}', 'file_hash': f'{1:032x}', 'audio_id': '7200000', 'album_audio_id': '900000'}},
+       '平台曲目附带原生播放引用，不再只能靠歌名跨源重搜')
+    ok(all(not x['name'].startswith('测试歌手 - ') and not x['name'].lower().endswith(('.mp3', '.flac')) and x['durationS'] > 0 for x in got['tracks']), '全部曲目去掉歌手前缀与原始文件扩展名，歌名可直接参与跨源匹配')
     n = len(calls)
     again = ka.fetch_tracks(COOKIES, 'cloudlist:2', 30, 30)
     ok(len(calls) == n and len(again['tracks']) == 30 and again['tracks'][0]['songId'] == 7200030, '翻下一页命中内存缓存，不重复抓650首')
     tail = ka.fetch_tracks(COOKIES, 'cloudlist:2', 630, 30)
     ok(len(tail['tracks']) == 20 and tail['total'] == 650, '末页只返回剩余曲目，total 供前端加载更多')
+
+
+def test_native_quality_hashes():
+    row = sample_row(7, 2)
+    row['hash'] = '1' * 32
+    row['relate_goods'] = [
+        {'hash': '2' * 32, 'bitrate': 128, 'privilege': 8},
+        {'hash': '3' * 32, 'bitrate': 320, 'privilege': 10},
+        {'hash': '4' * 32, 'bitrate': 1560, 'privilege': 10},
+    ]
+    row['trans_param'] = {'ogg_320_hash': '5' * 32, 'ogg_128_hash': '6' * 32}
+    play = ka._normalize_song(row)['play']
+    ok(play['id'] == '4' * 32 and play['extra']['hash'] == '4' * 32, '原生播放优先使用最高有效音质 hash')
+    ok(play['extra']['sq_hash'] == '4' * 32 and play['extra']['hq_hash'] == '3' * 32
+       and play['extra']['file_hash'] == '1' * 32 and play['extra']['ogg_320_hash'] == '5' * 32,
+       '保留分档 hash 供官方引擎按当前账号逐档取流')
+    ok(play['extra']['audio_id'] == '7200007' and play['extra']['album_audio_id'] == '900007'
+       and play['extra'].get('privilege') == '10', '携带官方取流所需的音频 ID 与音质权益提示')
+    ok('token' not in str(play).lower() and 'userid' not in str(play).lower(), '原生播放引用不包含登录凭据')
 
 
 def test_errors_never_leak_auth():
@@ -167,6 +191,7 @@ if __name__ == '__main__':
     test_signing_and_playlists()
     test_empty_playlist_contract()
     test_tracks_paging_and_normalization()
+    test_native_quality_hashes()
     test_errors_never_leak_auth()
     test_input_guards()
     ka.clear_cache()
