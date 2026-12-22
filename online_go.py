@@ -32,7 +32,7 @@ from urllib.request import Request, urlopen
 BACKEND_VERSION = 'v1.1.11'
 BASE_PATH = '/music'
 DEFAULT_TIMEOUT = 12.0
-UA = 'DongDongMusic/1.5 (local go-music-lib adapter)'
+UA = 'DongDongMusic/1.5.1 (local go-music-lib adapter)'
 
 
 # app 内一直使用旧音源 id 作为界面/歌单的稳定标识；这里只在边界转换成后端短名。
@@ -239,11 +239,15 @@ def _attach_kill_on_close(proc):
 
 
 class GoBackend:
-    def __init__(self, exe_path, data_dir, log_path=None, startup_timeout=12.0):
+    def __init__(self, exe_path, data_dir, log_path=None, startup_timeout=12.0, desktop=False):
         self.exe_path = os.path.abspath(str(exe_path))
         self.data_dir = os.path.abspath(str(data_dir))
         self.log_path = str(log_path or os.path.join(self.data_dir, 'go-engine.log'))
         self.startup_timeout = float(startup_timeout)
+        # 仅官方扫码需要 /qr_login（CLI 模式下该路由要求管理员登录）。
+        # --desktop 是官方内嵌模式：只监听回环、关闭该管理登录保护；单独数据目录
+        # 和日志，不改变主播放 sidecar 的生命周期、Cookie 库或流媒体接口。
+        self.desktop = bool(desktop)
         self._lock = threading.RLock()
         self._proc = None
         self._job = None
@@ -300,10 +304,17 @@ class GoBackend:
                     f'找不到 go-music-lib 后端：{self.exe_path}。请确认 build\\go\\music-dl.exe 完整。')
             os.makedirs(self.data_dir, exist_ok=True)
             os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+            if self.desktop:
+                # 官方桌面模式若缺少这个相对目录会选择系统「音乐」库；提前放在
+                # sidecar 自己的数据目录下，仅用于登录，不碰用户的媒体目录。
+                os.makedirs(os.path.join(self.data_dir, 'data', 'downloads'), exist_ok=True)
             last = ''
             for _attempt in range(3):
                 port = _free_port()
-                args = [self.exe_path, 'web', '--no-browser', f'--port={port}', '--base-path', BASE_PATH]
+                if self.desktop:
+                    args = [self.exe_path, 'web', '--desktop', '--no-browser', f'--port={port}']
+                else:
+                    args = [self.exe_path, 'web', '--no-browser', f'--port={port}', '--base-path', BASE_PATH]
                 try:
                     self._log_fp = open(self.log_path, 'ab', buffering=0)
                     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -441,14 +452,15 @@ class GoBackend:
                 self.ensure_started()
         return changed
 
-    def _request(self, path, params=None, timeout=DEFAULT_TIMEOUT, accept='application/json'):
+    def _request(self, path, params=None, timeout=DEFAULT_TIMEOUT, accept='application/json', method='GET'):
         self.ensure_started()
         with self._lock:
             base = self.base
         url = base + path
         if params:
             url += '?' + urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
-        req = Request(url, headers={'User-Agent': UA, 'Accept': accept})
+        data = b'' if method == 'POST' else None
+        req = Request(url, data=data, headers={'User-Agent': UA, 'Accept': accept}, method=method)
         try:
             with urlopen(req, timeout=timeout) as resp:
                 return resp.status, dict(resp.headers.items()), resp.read()
@@ -466,6 +478,67 @@ class GoBackend:
             self._bump('errors')
             self._stat('last_error', f'{path} {type(err).__name__}')
             raise GoBackendError(f'go-music-lib 请求超时或中断：{err}') from err
+
+    def qr_login_create(self, source='kugou', timeout=20.0):
+        """创建官方引擎自己的扫码会话；只返回二维码 URL/key，不接触账号资料。
+
+        酷狗会员音质走 KugouLite 的 v5 链路，必须使用引擎创建的登录会话携带的
+         token、userid、KUGOU_API_MID 和 dfid。旧网页扫码只给前两项，不能拿它
+        推导会员权益；这里直接把引擎的官方会话交给界面继续轮询。
+        """
+        if source != 'kugou':
+            raise GoBackendError('unsupported qr login source')
+        try:
+            _, _, raw = self._request('/qr_login/kugou', timeout=timeout, method='POST')
+            got = json.loads(raw.decode('utf-8'))
+            if not isinstance(got, dict):
+                raise ValueError('qr session is not an object')
+            key = str(got.get('key') or '').strip()
+            url = str(got.get('url') or '').strip()
+            if not key or not url.startswith('https://'):
+                raise ValueError('qr session is incomplete')
+            return {'key': key, 'url': url, 'expires_at': int(got.get('expires_at') or 0)}
+        except GoBackendError:
+            # 上游错误正文可能包含认证参数，统一去掉正文，避免日志或界面泄密。
+            raise GoBackendError('官方扫码登录通道暂时不可用') from None
+        except Exception as err:
+            self._bump('errors')
+            self._stat('last_error', f'qr-login-create {type(err).__name__}')
+            raise GoBackendError(f'官方扫码登录响应无效：{type(err).__name__}') from None
+
+    def qr_login_check(self, key, source='kugou', timeout=20.0):
+        """轮询官方扫码会话；成功时原样带回引擎签发的完整 Cookie（只供内存保存）。"""
+        if source != 'kugou' or not str(key or '').strip():
+            raise GoBackendError('invalid qr login check')
+        try:
+            _, _, raw = self._request('/qr_login/kugou', {'key': str(key).strip()}, timeout=timeout)
+            got = json.loads(raw.decode('utf-8'))
+            if not isinstance(got, dict):
+                raise ValueError('qr result is not an object')
+            status = str(got.get('status') or 'failed').strip().lower()
+            if status not in ('waiting', 'scanned', 'success', 'expired', 'failed'):
+                status = 'failed'
+            if status != 'success':
+                return {'status': status}
+            jar = got.get('cookies')
+            if not isinstance(jar, dict):
+                raise ValueError('qr result has no cookie map')
+            cookies = {}
+            for k, v in jar.items():
+                ks, vs = str(k).strip(), str(v).strip() if v is not None else ''
+                if ks and vs and '\r' not in ks and '\n' not in ks and '\r' not in vs and '\n' not in vs:
+                    cookies[ks] = vs
+            needed = ('token', 'userid', 'KUGOU_API_MID', 'dfid')
+            if not all(cookies.get(k) for k in needed):
+                raise ValueError('qr result lacks required kugou device cookies')
+            self.invalidate_vip_cache()
+            return {'status': 'success', 'cookies': cookies}
+        except GoBackendError:
+            raise GoBackendError('官方扫码登录轮询暂不可用') from None
+        except Exception as err:
+            self._bump('errors')
+            self._stat('last_error', f'qr-login-check {type(err).__name__}')
+            raise GoBackendError(f'官方扫码登录响应无效：{type(err).__name__}') from None
 
     def search(self, source, keyword, limit=10, timeout=DEFAULT_TIMEOUT):
         vendor = SOURCE_TO_VENDOR.get(source)
@@ -580,13 +653,19 @@ class GoBackend:
                 result.append(source)
         return tuple(result)
 
-    def vip_sources(self, refresh=False, max_age=120.0, timeout=8.0):
+    def invalidate_vip_cache(self):
+        """登录/换号成功后立刻丢弃旧的权益结论，下一次路由按新账号重新探测。"""
+        with self._vip_probe_lock:
+            self._vip_probe_cache.clear()
+
+    def vip_sources(self, refresh=False, max_age=120.0, timeout=25.0):
         """返回当前引擎账号**实测可用**的会员音源（稳定顺序：QQ、网易云、酷狗）。
 
         go-music-lib 的 /settings 会用已同步的登录态逐档探测真实可取的音质。
         这里只解析 audioQualityOptions 中带 vip=true 的档位，不使用账号记录里的
         旧 vipType。探测失败会抛异常，由路由层保守地按普通账号处理并回退。
-        缓存绑定 sidecar 本次启动；登录/退出导致 cookie 同步重启后自动失效。
+        缓存绑定 sidecar 本次启动；登录/退出导致 cookie 同步重启或官方登录完成时失效。
+        酷狗真实会员可能逐曲探测多档，默认等待略长于普通接口。
         """
         self.ensure_started()
         with self._lock:

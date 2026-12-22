@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""冬冬音乐 v1.5.0 · Windows x64 当前架构发行打包。
+"""冬冬音乐 v1.5.1 · Windows x64 当前架构发行打包。
 
 把已构建的 Rust 主程序、内部 Python 兼容进程所需源码、Web 前端和随项目的
 go-music-dl sidecar 放进干净目录，输出完整 zip、独立 Rust exe 与 SHA-256 清单。
@@ -34,7 +34,7 @@ from make_release import neutralize  # noqa: E402
 
 GO_SHA256 = '3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE'
 RUNTIME_FILES = (
-    'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py',
+    'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py', 'kugou_account.py',
     'we_pkg.py', 'window_guard.py', 'icon.ico', 'requirements.txt',
     'LICENSE', 'LICENSE-中文说明.md', 'README.md', '使用说明.md', 'CHANGELOG.md',
 )
@@ -61,7 +61,7 @@ start "" /D "%ROOT%" "%EXE%" --root="%ROOT%." --port=8765 %*
 exit /b 0
 """
 
-QUICKSTART = """冬冬音乐 v1.5.0 · Windows x64
+QUICKSTART = """冬冬音乐 v1.5.1 · Windows x64
 ================================
 
 怎么启动
@@ -78,22 +78,19 @@ QUICKSTART = """冬冬音乐 v1.5.0 · Windows x64
   - Rust 主程序负责窗口、托盘、本地接口和兼容进程托管；在线解析、下载、
     账号与桌面歌词等仍由包内 Python 兼容进程和 go-music-dl 完成。
 
-v1.5.0 更新摘要（相较 v1.4.2）
-  - 已登录平台账号的会员权益由官方引擎按当前 Cookie 实测，不再只信历史 vipType。
-    实测有 QQ/网易云/酷狗会员时，原始会员源自动请求该账号实际可用的最高音质；
-    点播/下载非会员源的歌曲会先直接找时长相容的会员平台，再按 QQ→网易云→酷狗
-    的稳定顺序选择，歌单/收藏重开同样优先。普通账号与原回退链保持不变。
-  - 歌名、歌手、真实时长、完整非试听仍是硬条件；会员候选不合格不会拿来顶替。
-    手动指定播放源不会被自动换走，但手动切到会员平台时同样使用会员档。
-    下载复用解析后的真实来源与同一音质参数；退出/切号后随 sidecar 重载失效。
-  - 设置新增 vip_source_priority（默认开启）；关闭或探测失败时保守按普通账号。
-    /api/vip-source 只返回经实测的启用平台标签，不含账号资料或 Cookie。
+v1.5.1 更新摘要（相较 v1.5.0）
+  - 纠正 v1.5.0 对酷狗会员的误判：旧链路漏了官方引擎所需的设备凭据，实际有会员。
+    现在酷狗扫码由官方引擎签发会话，完整凭据同步给主引擎，以真实可取音质判定会员。
+  - 新版酷狗登录的账号歌单改读同一套官方云歌单协议：我喜欢、收藏/创建歌单，
+    歌单曲目完整分页、封面/歌手/时长规整，翻页复用已取数据；旧登录保留回退。
+  - 账号页可从本人云歌单恢复昵称头像；会员标签由引擎实测在后台刷新，不再误标普通账号。
+  - 保留 v1.5.0 的已登录会员音源自动优先、逐曲向下兼容和普通账号回退。
 
 隐私与校验
   - 包内 config.json 是全新的最小配置，不含原机外观、歌单、账号或 Cookie；
     runtime、cache、下载目录和截图均未带入。
   - 发行包附带 go-music-dl 的 AGPL-3.0 许可、README 和版本记录，请保留。
-  - 校验值与完整更新见 GitHub Release v1.5.0；更多说明见 README.md、CHANGELOG.md。
+  - 校验值与完整更新见 GitHub Release v1.5.1；更多说明见 README.md、CHANGELOG.md。
 """
 
 
@@ -125,8 +122,8 @@ def main(argv=None) -> int:
     if not match:
         raise SystemExit('无法从 app.py 读取 APP_VERSION')
     ver = match.group(1)
-    if ver != '1.5.0':
-        raise SystemExit(f'此发行脚本针对 1.5.0，当前源码版本为 {ver}')
+    if ver != '1.5.1':
+        raise SystemExit(f'此发行脚本针对 1.5.1，当前源码版本为 {ver}')
     rust_exe = ROOT / 'build' / 'rust' / 'dd-music-rs.exe'
     if not rust_exe.is_file() or rust_exe.read_bytes()[:2] != b'MZ':
         raise SystemExit('缺少有效的 Rust 构建产物，请先运行 rust-backend/build.ps1')

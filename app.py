@@ -37,6 +37,7 @@ import desktop_lyrics as _desktop_lyrics
 import window_guard
 import online_go as _online_go
 import performance_probe
+import kugou_account as _kugou_account
 
 def _dir_writable(path):
     try:
@@ -416,7 +417,7 @@ TOPIC_LIMIT = 100        # 主题频道: 整张歌单, 一次摆出来
 
 # ---------------------------------------------------------------- 应用信息
 APP_NAME = '冬冬音乐'
-APP_VERSION = '1.5.0'
+APP_VERSION = '1.5.1'
 APP_AUTHOR = '大冬冬红色帝国'
 APP_BUILD = '2026-12-21'
 APP_UPSTREAM = 'https://github.com/guohuiyuan/go-music-dl'
@@ -624,6 +625,10 @@ GO_ENGINE_MODE = str(CONFIG.get('online_engine') or 'go').strip().lower()
 GO_ENABLED = GO_ENGINE_MODE != 'legacy_musicdl'
 GO_BOOT_LOCK = threading.RLock()
 GO_BACKEND = None
+KG_QR_BACKEND = None
+KG_DISPLAY_LOCK = threading.Lock()
+KG_DISPLAY_CACHE = {}
+KG_DISPLAY_PROBING = set()
 GO_BOOTSTRAPPED = [False]
 GO_FALLBACK_SOURCES = ('MiguMusicClient', 'KuwoMusicClient', 'QianqianMusicClient')
 VIP_SOURCE_ORDER = ('QQMusicClient', 'NeteaseMusicClient', 'KugouMusicClient')
@@ -698,6 +703,51 @@ def _go_sync_login_cookies():
             log(f'online engine: cookie sync skipped ({type(err).__name__})')
 
 
+def _kg_qr_backend():
+    """官方酷狗会员登录专用 sidecar；独立数据目录，只负责签发完整设备会话。"""
+    global KG_QR_BACKEND
+    if not GO_ENABLED:
+        raise RuntimeError('当前配置使用 legacy_musicdl 在线引擎')
+    with GO_BOOT_LOCK:
+        if KG_QR_BACKEND is None:
+            KG_QR_BACKEND = _online_go.GoBackend(
+                _go_exe_path(), os.path.join(RUNTIME_DIR, 'go-kugou-login'),
+                os.path.join(RUNTIME_DIR, 'go-kugou-login.log'),
+                startup_timeout=15.0, desktop=True)
+        KG_QR_BACKEND.ensure_started()
+        return KG_QR_BACKEND
+
+
+def _kg_display_key(cookies):
+    """仅用于内存展示缓存的不可逆键；不把登录票据写进缓存键或日志。"""
+    raw = '\n'.join(str(cookies.get(k) or '') for k in ('token', 'userid', 'KUGOU_API_MID'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _kg_warm_vip_display(cookies):
+    """后台按官方引擎实测结果刷新账号卡标签，不让账号页等待多档音质探测。"""
+    if not _kugou_account.official_session_ready(cookies):
+        return
+    key = _kg_display_key(cookies)
+    with KG_DISPLAY_LOCK:
+        if key in KG_DISPLAY_CACHE or key in KG_DISPLAY_PROBING:
+            return
+        KG_DISPLAY_PROBING.add(key)
+
+    def probe():
+        active = None
+        try:
+            active = 'KugouMusicClient' in _go_vip_active()
+        finally:
+            with KG_DISPLAY_LOCK:
+                KG_DISPLAY_PROBING.discard(key)
+                if active is not None:
+                    if len(KG_DISPLAY_CACHE) >= 8:
+                        KG_DISPLAY_CACHE.clear()
+                    KG_DISPLAY_CACHE[key] = bool(active)
+    threading.Thread(target=probe, name='kg-vip-display', daemon=True).start()
+
+
 def go_engine_health():
     if not GO_ENABLED:
         return {'engine': 'musicdl-legacy', 'engineLabel': 'musicdl（回滚模式）',
@@ -719,6 +769,11 @@ def shutdown_online_backend():
     try:
         if GO_BACKEND is not None:
             GO_BACKEND.shutdown()
+    except Exception:
+        pass
+    try:
+        if KG_QR_BACKEND is not None:
+            KG_QR_BACKEND.shutdown()
     except Exception:
         pass
     GO_BOOTSTRAPPED[0] = False
@@ -5345,6 +5400,17 @@ def acct_status():
                 rec = {**rec, **{f: prof.get(f) for f in ('nickname', 'avatar', 'vipType')}}
             else:
                 logged = False
+        if logged and key == 'kugou' and _kugou_account.official_session_ready(rec.get('cookies') or {}):
+            # 外层旧接口不认 KugouLite 新票据，不能把旧 vipType=0 当成普通账号展示。
+            # 标签只来自官方引擎实测；探测在后台进行，未知时明确显示校验中。
+            display_key = _kg_display_key(rec.get('cookies') or {})
+            with KG_DISPLAY_LOCK:
+                known = KG_DISPLAY_CACHE.get(display_key)
+            if known is None:
+                rec = {**rec, 'vipType': '会员权益校验中'}
+                _kg_warm_vip_display(rec.get('cookies') or {})
+            else:
+                rec = {**rec, 'vipType': 'VIP' if known else 0}
         out[key] = {
             'key': key, 'label': p['label'], 'mark': p['mark'],
             'mode': p.get('mode') or 'account',
@@ -5398,7 +5464,7 @@ ACCT_PLATFORMS = [
     {'key': 'netease', 'label': '网易云音乐', 'mark': '云', 'qr': True, 'daily': True, 'fm': True, 'mode': 'account',
      'cookieHint': '把 music.163.com 的完整 Cookie 粘进来，必须含 MUSIC_U'},
     {'key': 'kugou', 'label': '酷狗音乐', 'mark': '狗', 'qr': True, 'daily': False, 'fm': False, 'mode': 'account',
-     'cookieHint': '把 kugou.com 的完整 Cookie 粘进来（含 token 和 userid）'},
+     'cookieHint': '推荐在软件内扫码登录，由官方引擎签发新版设备会话；旧版完整网页 Cookie（含 token 和 userid）仍可手动粘贴'},
     {'key': 'kuwo', 'label': '酷我音乐', 'mark': '我', 'qr': False, 'daily': False, 'fm': False, 'mode': 'collect',
      'cookieHint': '酷我没有账号体系，这里放的是酷我官方推荐歌单，点开就能听'},
 ]
@@ -6201,9 +6267,36 @@ def kg_gateway(path, params, body=None, router='', timeout=25):
 
 
 def kg_qr_new():
-    '''出码: web 签名; 图是酷狗直接给的 data:image/png;base64 串, 不用自己画。
+    '''出码：默认委托官方引擎创建 KugouLite 会话，会员权益才拿得到。
+
+    旧网页扫码只返回 token/userid，缺少引擎 v5 需要的 KUGOU_API_MID 与设备 dfid，
+    即使账号确实有 VIP，引擎也只能按匿名标准档处理。只有未启用官方引擎或后端
+    没有官方扫码能力时才保留旧网页流程作兼容；该旧流程不能作为会员探测凭据。
+    出码用 web 签名; 图是酷狗直接给的 data:image/png;base64 串, 不用自己画。
     参数照 MakcRe/KuGouMusicApi 那份生产实现: 建码用 web 的 appid=1014 并带上 qrcode_txt,
     查状态用 appid=1005 —— 两个 appid 不一样是它本来的设计(会话按 qrcode 字符串认, 实测都查得到)。'''
+    if GO_ENABLED:
+        be = _kg_qr_backend()
+        creator = getattr(be, 'qr_login_create', None)
+        if callable(creator):
+            import base64
+            try:
+                session = creator('kugou', timeout=20.0)
+            except Exception as err:
+                log(f'account: 酷狗官方登录出码失败 {type(err).__name__}')
+                raise RuntimeError('酷狗官方登录通道暂时不可用，请稍后重试') from None
+            qr_url = str(session.get('url') or '')
+            png = acct_qr_png(qr_url, box=8)
+            if not png:
+                raise RuntimeError('本机画不出二维码（缺 qrcode 库）')
+            qid = acct_qr_new('kugou', ttl=300, official=True, qr_key=session.get('key') or '')
+            log('account: 酷狗官方会员登录二维码已生成')
+            return qid, 'data:image/png;base64,' + base64.b64encode(qr_png_big(png)).decode()
+    return kg_qr_new_legacy()
+
+
+def kg_qr_new_legacy():
+    '''旧网页通道（兼容回退，只产出 token/userid，不作为会员音质凭据）。'''
     import requests
     dev = kg_device()
     p = {'appid': KG_QR_APPID, 'type': 1, 'plat': 4, 'srcappid': KG_SRCAPPID, 'clientver': KG_CLIENTVER,
@@ -6243,7 +6336,6 @@ def kg_qr_new():
 
 def kg_qr_check(qid):
     '''状态: 0 过期 / 1 等扫码 / 2 扫了待确认 / 4 成功(带 token+userid)'''
-    import requests
     ent = acct_qr_get(qid)
     if not ent:
         return {'state': 'failed', 'error': '二维码会话丢了，重新生成一张'}
@@ -6252,6 +6344,54 @@ def kg_qr_check(qid):
     if time.time() - ent.get('t', 0) > ent.get('ttl', 300):
         ent['state'] = 'expired'
         return {'state': 'expired'}
+    if ent.get('official'):
+        try:
+            be = _kg_qr_backend()
+            checker = getattr(be, 'qr_login_check', None)
+            if not callable(checker):
+                raise RuntimeError('official login unavailable')
+            result = checker(ent.get('qr_key') or '', 'kugou', timeout=20.0)
+        except Exception as err:
+            log(f'account: 酷狗官方登录轮询失败 {type(err).__name__}')
+            return {'state': 'waiting', 'msg': '登录通道暂时没有响应，请稍后再试'}
+        status = str(result.get('status') or 'failed')
+        if status == 'waiting':
+            return {'state': 'waiting'}
+        if status == 'scanned':
+            ent['state'] = 'scanned'
+            return {'state': 'scanned'}
+        if status == 'expired':
+            ent['state'] = 'expired'
+            return {'state': 'expired'}
+        if status != 'success':
+            return {'state': 'failed', 'error': '酷狗登录没有完成，请重新生成二维码'}
+        ck = result.get('cookies') or {}
+        _kugou_account.clear_cache()
+        with KG_DISPLAY_LOCK:
+            KG_DISPLAY_CACHE.clear()
+        old = acct_rec('kugou') or {}
+        try:
+            prof = kg_profile(ck) or {}
+        except Exception:
+            prof = {}
+        # 外层账号资料只用于显示/兼容旧功能；会员判定只认引擎基于新 Cookie 的实测。
+        if not prof.get('nickname') and old.get('nickname'):
+            prof['nickname'] = old.get('nickname')
+        if not prof.get('avatar') and old.get('avatar'):
+            prof['avatar'] = old.get('avatar')
+        if not prof.get('uid'):
+            prof['uid'] = str(ck.get('userid') or '')
+        acct_put('kugou', ck, **{k: prof.get(k) for k in ('uid', 'nickname', 'avatar', 'vipType') if prof.get(k) not in (None, '')})
+        try:
+            _go_backend().invalidate_vip_cache()
+        except Exception:
+            pass
+        _kg_warm_vip_display(ck)
+        ent['state'] = 'ok'
+        ent['nickname'] = prof.get('nickname') or ''
+        log(f"account: 酷狗官方会员登录成功 {prof.get('nickname') or ''} ({prof.get('uid') or ''})")
+        return {'state': 'ok', 'nickname': prof.get('nickname') or ''}
+    import requests
     dev = kg_device()
     p = {'plat': 4, 'appid': KG_APPID, 'srcappid': KG_SRCAPPID, 'qrcode': ent.get('qrcode') or '',
          'clientver': KG_CLIENTVER, 'clienttime': int(time.time()), 'dfid': dev['dfid'],
@@ -6437,6 +6577,36 @@ def kg_action_qr(body):
 
 
 def kg_action_playlists(body):
+    ck = acct_cookies_of('kugou') or {}
+    if not ck:
+        return acct_need_login('kugou')
+    if _kugou_account.official_session_ready(ck):
+        try:
+            got = _kugou_account.fetch_playlists(ck)
+        except _kugou_account.KugouAccountError as err:
+            log(f'account: 酷狗官方账号歌单读取失败（{type(err).__name__}）')
+            return {'ok': False, 'loggedIn': True, 'error': f'歌单读取失败：{err}'}
+        except Exception as err:
+            log(f'account: 酷狗官方账号歌单适配异常（{type(err).__name__}）')
+            return {'ok': False, 'loggedIn': True, 'error': '歌单读取失败，请稍后重试'}
+        prof = got.pop('profile', {}) or {}
+        rec = acct_rec('kugou') or {}
+        patch = {}
+        if prof.get('nickname') and not rec.get('nickname'):
+            patch['nickname'] = prof['nickname']
+        if prof.get('avatar') and not rec.get('avatar'):
+            patch['avatar'] = prof['avatar']
+        if patch:
+            try:
+                acct = acct_load()
+                if isinstance(acct.get('kugou'), dict):
+                    acct['kugou'].update(patch)
+                acct_save(acct)
+            except Exception as err:
+                log(f'account: 酷狗资料显示字段更新跳过（{type(err).__name__}）')
+        log(f"account: 酷狗官方云歌单 {len(got.get('created') or [])} 张, "
+            f"我喜欢 {got.get('liked', {}).get('trackCount')}")
+        return {'ok': True, **got}
     got = kg_playlists()
     if got is None:
         return acct_need_login('kugou')
@@ -6446,13 +6616,27 @@ def kg_action_playlists(body):
 
 
 def kg_action_tracks(body):
-    if not acct_cookies_of('kugou'):
+    ck = acct_cookies_of('kugou') or {}
+    if not ck:
         return acct_need_login('kugou')
     off = int(body.get('offset') or 0)
+    if _kugou_account.official_session_ready(ck):
+        try:
+            got = _kugou_account.fetch_tracks(ck, body.get('id'), off, body.get('limit') or 30)
+        except _kugou_account.KugouAccountError as err:
+            log(f'account: 酷狗官方云歌单曲目读取失败（{type(err).__name__}）')
+            return {'ok': False, 'loggedIn': True, 'error': f'歌单曲目读取失败：{err}'}
+        except Exception as err:
+            log(f'account: 酷狗官方云歌单曲目适配异常（{type(err).__name__}）')
+            return {'ok': False, 'loggedIn': True, 'error': '歌单曲目读取失败，请稍后重试'}
+        return {'ok': True, 'offset': off, **got}
     return {'ok': True, 'offset': off, **kg_tracks(body.get('id'), off, body.get('limit') or 30)}
 
 
 def kg_action_logout(body):
+    _kugou_account.clear_cache()
+    with KG_DISPLAY_LOCK:
+        KG_DISPLAY_CACHE.clear()
     acct_drop('kugou')
     log('account: 已退出酷狗登录')
     return {'ok': True}
