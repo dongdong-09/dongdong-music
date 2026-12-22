@@ -5151,7 +5151,6 @@ def qq_finish_login(ent, jump=''):
                     rq = s.post('https://%s/cgi-bin/musicu.fcg' % node, json=body, timeout=20,
                                 headers={'Referer': 'https://y.qq.com/', 'Origin': 'https://y.qq.com',
                                          'Cookie': ckh})
-                    raw = (rq.text or '')[:300]
                     js = rq.json() or {}
                     blk = js.get('QQConnectLogin.LoginServer') or js.get('req') or js.get('req_0') or {}
                 except Exception as e:
@@ -5165,8 +5164,10 @@ def qq_finish_login(ent, jump=''):
                 data = blk.get('data') if isinstance(blk.get('data'), dict) else blk
                 mid = data.get('musicid') or data.get('str_musicid') or data.get('musicId') or ''
                 mkey = data.get('musickey') or data.get('musicKey') or data.get('qm_keyst') or ''
-                chain.append('QQLogin@%s<%s> http=%s code=%s musicid=%s musickey=%s | %s' % (
-                    node, tag, rq.status_code, blk.get('code'), mid or '-', bool(mkey), raw.replace('\n', ' ')))
+                # 成功应答含 access_token/refresh_token/openid，绝不能把正文写进
+                # 日志或诊断链；这里只记录布尔和接口状态码。
+                chain.append('QQLogin@%s<%s> http=%s code=%s musicid=%s musickey=%s' % (
+                    node, tag, rq.status_code, blk.get('code'), bool(mid), bool(mkey)))
                 if mkey or (blk.get('code') == 0 and mid):
                     if mkey:
                         s.cookies.set('qm_keyst', mkey, domain='.qq.com')
@@ -5191,17 +5192,19 @@ def qq_finish_login(ent, jump=''):
     log(f'account: QQ 扫码回调后拿到 {len(ck)} 个 cookie: {", ".join(names)}')
     log('account: cookie 域 ' + ', '.join('%s@%s' % (c.name, c.domain) for c in s.cookies)[:900])
     log('account: 票据检查 qm_keyst=%s qqmusic_key=%s musickey=%s uin=%s' % (
-        bool(ck.get('qm_keyst')), bool(ck.get('qqmusic_key')), bool(ck.get('musickey')), qq_uin(ck) or '-'))
+        bool(ck.get('qm_keyst')), bool(ck.get('qqmusic_key')), bool(ck.get('musickey')), bool(qq_uin(ck))))
     if not (ck.get('qm_keyst') or ck.get('qqmusic_key') or ck.get('musickey')):
         return None, f'没拿到登录票据（cookie: {", ".join(names[:20])}）'
     prof = qq_profile(ck)
     if not prof:
         return None, '登录票据拿到了，但查不到账号信息'
+    member = qq_membership(ck)
+    vip_label = _qq_vip_display(member)
     acct = acct_load()
     acct['qq'] = {'cookies': ck, 'uin': prof.get('uin') or qq_uin(ck), 'nickname': prof.get('nickname'),
-                  'avatar': prof.get('avatar'), 'vipType': prof.get('vipType'), 'savedAt': int(time.time())}
+                  'avatar': prof.get('avatar'), 'vipType': vip_label, 'savedAt': int(time.time())}
     acct_save(acct)
-    log(f"account: QQ 登录成功 {prof.get('nickname')} ({acct['qq']['uin']})")
+    log('account: QQ 登录成功')
     return acct['qq'], ''
 
 
@@ -5318,6 +5321,83 @@ def qq_profile(ck=None):
         return None
     return {'loggedIn': True, 'uin': uin, 'nickname': clean_text(cr.get('nick')),
             'avatar': clean_text(cr.get('headpic')), 'vipType': cr.get('vipType') or 0}
+
+
+QQ_MEMBERSHIP_CACHE = {}
+QQ_MEMBERSHIP_RETRY = {}
+QQ_MEMBERSHIP_LOCK = threading.Lock()
+QQ_MEMBERSHIP_TTL = 120.0
+QQ_MEMBERSHIP_RETRY_AFTER = 12.0
+
+
+def _qq_member_flag(value):
+    '''只把接口明确的会员标志当作肯定；缺字段、未知结构不猜。'''
+    return value is True or value == 1 or (isinstance(value, str) and value.strip().lower() in ('1', 'true'))
+
+
+def _qq_vip_display(member):
+    '''展示/保存的统一标签：明确结果才给 VIP 或普通账号，未知不当成 0。'''
+    return (member.get('label') or 0) if member.get('known') else '会员权益校验中'
+
+
+def qq_membership(ck=None, timeout=6.0):
+    '''实时查 QQ 音乐会员身份，返回 {known, vip, label, stale}。
+
+    账号资料的 vipType 是旧展示字段，当前会员账号也可能为 0；不能拿它或历史
+    缓存判断权益。这里只认 VipLogin 的登录态会员应答，且仅在内存缓存结果。
+    缓存键是凭据的摘要，不保存明文；失败不伪造普通账号，也不在日志/返回值
+    里带响应正文或凭据。播放档位仍应另由引擎实际取流验证，本函数不承诺音质。
+    '''
+    ck = ck or qq_cookies() or {}
+    uin = qq_uin(ck)
+    token = str(ck.get('qm_keyst') or ck.get('qqmusic_key') or ck.get('musickey') or '')
+    if not uin or not token:
+        return {'known': False, 'vip': False, 'label': 0, 'stale': False}
+    key = hashlib.sha256((uin + '\0' + token).encode('utf-8')).hexdigest()
+    now = time.monotonic()
+    with QQ_MEMBERSHIP_LOCK:
+        entry = QQ_MEMBERSHIP_CACHE.get(key)
+        if entry and now < entry['fresh_until']:
+            return {'known': True, 'vip': entry['vip'], 'label': entry['label'], 'stale': False}
+        if now < QQ_MEMBERSHIP_RETRY.get(key, 0.0):
+            if entry:
+                return {'known': True, 'vip': entry['vip'], 'label': entry['label'], 'stale': True}
+            return {'known': False, 'vip': False, 'label': 0, 'stale': False}
+    try:
+        s = qq_session(ck)
+        s.headers.pop('Origin', None)
+        body = {
+            'comm': {'uin': '0', 'ct': '24', 'cv': '4747474', 'format': 'json'},
+            'req_0': {'module': 'VipLogin.VipLoginInter', 'method': 'vip_login_base', 'param': {}},
+        }
+        r = s.post(QQ_MUSICU, json=body, timeout=timeout)
+        if r.status_code != 200:
+            raise ValueError('membership http status')
+        d = r.json()
+        blk = d.get('req_0') if isinstance(d, dict) else None
+        if not isinstance(blk, dict) or d.get('code') not in (0, '0', None) or blk.get('code') not in (0, '0', None):
+            raise ValueError('membership cgi status')
+        data = blk.get('data')
+        identity = data.get('identity') if isinstance(data, dict) else None
+        if not isinstance(identity, dict):
+            raise ValueError('membership payload shape')
+        vip = _qq_member_flag(data.get('svip')) or _qq_member_flag(identity.get('vip'))
+        label = 'VIP' if vip else 0
+        with QQ_MEMBERSHIP_LOCK:
+            QQ_MEMBERSHIP_CACHE[key] = {'vip': vip, 'label': label, 'fresh_until': now + QQ_MEMBERSHIP_TTL}
+            QQ_MEMBERSHIP_RETRY.pop(key, None)
+            if len(QQ_MEMBERSHIP_CACHE) > 64:
+                for old in sorted(QQ_MEMBERSHIP_CACHE, key=lambda k: QQ_MEMBERSHIP_CACHE[k]['fresh_until'])[:32]:
+                    QQ_MEMBERSHIP_CACHE.pop(old, None)
+        return {'known': True, 'vip': vip, 'label': label, 'stale': False}
+    except Exception:
+        # 不回显异常正文：网络库的错误可能带 URL/头部。只返回受控状态。
+        with QQ_MEMBERSHIP_LOCK:
+            QQ_MEMBERSHIP_RETRY[key] = now + QQ_MEMBERSHIP_RETRY_AFTER
+            entry = QQ_MEMBERSHIP_CACHE.get(key)
+        if entry:
+            return {'known': True, 'vip': entry['vip'], 'label': entry['label'], 'stale': True}
+        return {'known': False, 'vip': False, 'label': 0, 'stale': False}
 
 
 def qq_track(x):
@@ -5488,6 +5568,10 @@ def acct_status():
             prof = qq_profile(rec.get('cookies'))
             if prof:
                 rec = {**rec, **{f: prof.get(f) for f in ('nickname', 'avatar', 'vipType')}}
+                member = qq_membership(rec.get('cookies') or {})
+                # 旧个人主页的 vipType 可能对会员返回 0；会员身份只认实时
+                # VipLogin 应答。探测暂不可用时明确显示校验中，不冒称普通账号。
+                rec = {**rec, 'vipType': _qq_vip_display(member)}
             else:
                 logged = False
         if logged and key == 'kugou' and _kugou_account.official_session_ready(rec.get('cookies') or {}):
@@ -5534,14 +5618,16 @@ def acct_login_cookie(raw):
     prof = qq_profile(ck)
     if not prof:
         return {'ok': False, 'error': 'Cookie 能解析，但 QQ 音乐那边没认（过期了或没复制全）'}
+    member = qq_membership(ck)
+    vip_label = _qq_vip_display(member)
     acct = acct_load()
     acct['qq'] = {'cookies': ck, 'uin': prof.get('uin') or uin, 'nickname': prof.get('nickname'),
-                  'avatar': prof.get('avatar'), 'vipType': prof.get('vipType'), 'savedAt': int(time.time())}
+                  'avatar': prof.get('avatar'), 'vipType': vip_label, 'savedAt': int(time.time())}
     acct_save(acct)
-    log(f"account: QQ 用 Cookie 登录成功 {prof.get('nickname')} ({acct['qq']['uin']})")
+    log('account: QQ 用 Cookie 登录成功')
     return {'ok': True, 'platform': {
         'loggedIn': True, 'nickname': prof.get('nickname') or '', 'avatar': prof.get('avatar') or '',
-        'uinMasked': qq_mask(acct['qq']['uin']), 'vipType': prof.get('vipType') or 0,
+        'uinMasked': qq_mask(acct['qq']['uin']), 'vipType': vip_label,
         'savedAt': acct['qq']['savedAt']}}
 
 
