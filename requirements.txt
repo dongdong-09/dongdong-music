@@ -1,5 +1,7 @@
 # 冬冬音乐的 Python 依赖
-# 装法:  pip install -r requirements.txt       (或者直接双击「首次运行.bat」)
+# 装法: 直接双击完整包里的「首次运行.bat」；它会在本目录 .venv 中自动执行
+#       pip install -r requirements.txt 并校验。无需管理员权限，不会改动全局 Python，
+#       也不需要再手工执行下面的 pip 命令。首次安装需联网。
 #
 # 大部分依赖由 musicdl 自己带上(requests / rich / pycryptodome / lxml / mutagen ...),
 # 这里只列程序直接用到、又不属于 musicdl 依赖链的那几个。

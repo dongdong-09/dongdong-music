@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""发行启动器诊断回归：单独复制 exe 或缺少 Python 时，必须快速失败并给出可执行的中文原因。
+"""发行启动器诊断回归：裸 exe、缺解释器、解释器启动后缺依赖，都必须给出可执行的中文原因。
 
 运行：python -X utf8 tools\\test_launcher_diagnostics.py
 使用当前已构建的 build/rust/dd-music-rs.exe 和临时目录；DD_NO_ERROR_DIALOG 只用于
-自动化不弹模态框，正常双击的错误对话框另由人工/界面验收确认窗口存在。
+大部分自动化断言，最后一个场景真实启动原生错误对话框并核实窗口标题。
 """
 import os
 import shutil
@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,8 +77,68 @@ try:
     err2 = p2.stderr.decode('utf-8', errors='replace')
     ok('找不到 Python 的带界面启动立即以非零退出，不冒充正常运行',
        p2.returncode == 1 and '没有可用的 Python 3' in err2, f'rc={p2.returncode}')
-    ok('缺少 Python 的提示给出 PATH / DD_PYTHON 两种处理与日志路径',
-       all(x in err2 for x in ('PATH', 'DD_PYTHON', 'python.exe', r'runtime\rust-backend-python.log')), err2[:180])
+    ok('缺少 Python 的提示给出所需版本、首次运行入口、PATH 与日志路径',
+       all(x in err2 for x in ('没有可用的 Python 3 播放环境', 'Python 3.10', 'PATH', '首次运行.bat',
+                               '独立环境', r'runtime\rust-backend-python.log')), err2[:260])
+
+    # 场景三：python.exe 确实能启动，但 app.py 在导入第三方包时崩溃。
+    # 这正是上一版漏掉的路径：Rust 的 spawn() 是成功的；必须观察工作进程退出并展示新日志。
+    broken = TMP / 'missing-dependency'
+    (broken / 'web').mkdir(parents=True)
+    (broken / 'runtime').mkdir()
+    (broken / 'web' / 'app.js').write_text('// fixture\n', encoding='utf-8')
+    (broken / 'app.py').write_text('import definitely_missing_fixture_dep\n', encoding='utf-8')
+    old_log = broken / 'runtime' / 'rust-backend-python.log'
+    old_log.write_text("ModuleNotFoundError: No module named 'stale_old_dependency'\n", encoding='utf-8')
+    env3 = base_env()
+    env3['DD_PYTHON'] = sys.executable
+    p3 = run(EXE, [f'--root={broken}', f'--port={free_port()}', f'--worker-port={free_port()}'], broken, env3)
+    err3 = p3.stderr.decode('utf-8', errors='replace')
+    out3 = p3.stdout.decode('utf-8', errors='replace')
+    ok('工作进程导入失败时带界面启动器以非零退出，不再返回 0 静默消失',
+       p3.returncode == 1, f'rc={p3.returncode}')
+    ok('日志里的真实缺包名被识别，提示创建独立环境与首次运行脚本',
+       all(x in err3 for x in ('Python 播放环境缺少依赖：definitely_missing_fixture_dep',
+                               '首次运行.bat', 'requirements.txt', '不会改动系统 Python', '冬冬音乐.exe')),
+       err3[:260])
+    ok('只分析本次新增日志，旧次运行的 requests/其他报错不会张冠李戴',
+       'stale_old_dependency' not in err3 and 'stale_old_dependency' not in out3)
+
+    # 场景四：不加自动化开关时，缺依赖必须留下真实可见的原生对话框，而不是只写 stderr。
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    env4 = os.environ.copy()
+    env4.pop('DD_NO_ERROR_DIALOG', None)
+    env4['DD_PYTHON'] = sys.executable
+    dialog_proc = None
+    try:
+        dialog_proc = subprocess.Popen(
+            [str(EXE), f'--root={broken}', f'--port={free_port()}', f'--worker-port={free_port()}'],
+            cwd=str(broken), env=env4, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        title = '冬冬音乐 · 无法启动'
+        hwnd = 0
+        deadline = time.time() + 8
+        while time.time() < deadline and dialog_proc.poll() is None:
+            hwnd = user32.FindWindowW(None, title) or 0
+            if hwnd:
+                break
+            time.sleep(0.1)
+        ok('缺依赖的普通双击出现标题为「冬冬音乐 · 无法启动」的真实原生窗口',
+           bool(hwnd) and dialog_proc.poll() is None, f'hwnd={hwnd}')
+        if hwnd:
+            user32.PostMessageW(wintypes.HWND(hwnd), 0x0010, 0, 0)  # WM_CLOSE，只关本次测试对话框
+            try:
+                rc4 = dialog_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                rc4 = None
+            ok('关闭错误提示后启动器以失败状态退出，不残留后台进程', rc4 == 1, f'rc={rc4}')
+    finally:
+        if dialog_proc is not None and dialog_proc.poll() is None:
+            dialog_proc.kill()
+            dialog_proc.wait(timeout=5)
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

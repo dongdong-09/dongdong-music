@@ -5,6 +5,14 @@
 
 格式约定：`## 版本号 · 日期`，下面用 `### 分组` 和 `- 条目`。
 
+### 首次运行依赖安装与缺包可见诊断（2026-12-24 同版补充）
+
+- **复现并确认第二条打不开路径**：把完整 zip 解压到隔离目录，Python 指定为一个全新的空虚拟环境（只有标准库，没有 requests/Pillow/musicdl 等）。带界面启动 exe 后，Python 工作进程能 spawn 却在 `app.py` → `kugou_account.py` 导入时以 `ModuleNotFoundError: No module named 'requests'` 退出；Rust 短暂返回 `worker: starting`，未打开浏览器，随即监视到子进程退出并优雅结束，旧版最终退出码为 `0`、无对话框，只有 `runtime/rust-backend-python.log`。上一版只覆盖“python.exe 根本起不来”，没有覆盖这种已启动后缺包崩溃，因此“新电脑缺依赖导致点了没反应”的判断成立。
+- **真正随包提供首次运行安装器**：新增并打入 `首次运行.bat` 与 `tools/first_run.py`；与旧文档中早被删除的脚本不同，这次是完整包内可运行的实现。批处理查找本机完整 Python 3.10+（`py -3` 或 `python`），安装器只使用标准库，在当前解压目录创建独立 `.venv`，用该环境执行 `pip install -r requirements.txt`，随后实际导入 `requests`、`PIL`、`musicdl`、`pystray`、`playwright` 并执行 `pip check`，成功后写 `.venv/.ddmusic-deps.json` 并自动打开播放器。不会向 PATH 或全局 Python 安装包；不使用可能属于其他用户的全局 pip 缓存，改在解压目录 `runtime/pip-cache` 缓存，成功后清理、失败时保留以便重试。默认先用 pip 默认源，失败再试清华镜像，亦可用 `DD_PIP_INDEX_URL` 指定。已装好时第二次运行跳过下载直接启动。
+- **Rust 启动器自动发现并校验新环境**：优先 `DD_PYTHON`，否则自动使用解压目录 `.venv\Scripts\python.exe`，都没有才回退 PATH 的 `python`。观察工作进程时读取其本次新增日志（记录启动前偏移，避免拿旧次报错误诊）；发现导入阶段因缺包提前退出时返回明确错误，而不是退出码 0 静默关闭。正常双击会弹出真实原生对话框，标题「冬冬音乐 · 无法启动」，写明缺失模块名（例如 `requests`）、说明不是 exe 损坏，并提示双击同目录「首次运行.bat」创建独立环境、联网安装后自动重开；找不到解释器也指向完整 Python 3.10+ 和首次运行入口。用户主动托盘退出或 `/api/shutdown` 不弹失败框，`DD_NO_ERROR_DIALOG=1` 仅供自动化禁用模态框。
+- **文档口径统一**：`requirements.txt` 的过时注释改为指向可用的首次运行脚本；README、包内 `先看我.txt`、使用说明与发行说明明确“解压完整包 → 新电脑先双击首次运行.bat → 以后直接双击冬冬音乐.exe”，不再出现不存在的安装脚本或要求用户手工猜依赖。
+- **真实验收**：在含空格和中文的隔离解压路径中，经 `首次运行.bat` 从零创建 `.venv` 并从网络安装全部依赖，退出码 `0`、stderr 为空、导入与 `pip check` 通过；第二次双击跳过下载并自动启动，Rust 已就绪，工作进程实际为包内 `.venv\Scripts\python.exe`，在线引擎可用，真实 Chromium 窗口标题「冬冬音乐」。另用最终包 + 空依赖环境复验：实际缺 `requests` 现在退出码 `1`，普通启动窗口真实存在；`test_launcher_diagnostics.py` 9 项通过（含旧日志隔离、原生错误窗口和关闭后不残留）。测试只使用临时解压目录和专用虚拟环境，未安装到全局 Python。
+
 ### 启动失败可见化与发行入口修正（2026-12-23 同版补充）
 
 - **复现“点 exe 没反应”**：上一轮发布除了完整 zip，还保留了一个名为 `dongdong-music-1.5.3-x64.exe` 的裸资产。把该文件单独放进空下载目录运行，进程确实以退出码 `1` 结束；它只是约 1.69 MB 的 Rust 启动器，需要同一目录及相邻目录中的 `app.py`、`web/app.js` 等文件。Rust 发行构建为 `windows_subsystem="windows"`，此处只 `eprintln` 错误而没有控制台或对话框，所以双击看起来完全没反应。另把完整 zip 全部解压到独立临时目录、不传任何参数直接启动其中的 `冬冬音乐.exe`，真实进程存活、`/api/health` 为 `ready`，兼容工作进程、`go-music-lib` 在线引擎和独立配置文件的 Chromium 窗口均正常创建；说明完整包本身可用，误导性的裸 exe 资产和静默错误才是用户侧打不开的来源。直接在压缩包预览中双击或只拖出 exe 同样不属于完整解压。

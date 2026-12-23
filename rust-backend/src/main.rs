@@ -156,13 +156,30 @@ fn pick_worker_port(preferred: Option<u16>, public: u16) -> Result<u16, String> 
     Err("找不到空闲的兼容工作进程端口".into())
 }
 
-fn spawn_worker(root: &Path, port: u16, ui_port: Option<u16>) -> Result<Child, String> {
+/// 首次运行脚本会把完整依赖装进解压目录的 .venv；明确指定的 DD_PYTHON 仍优先。
+/// 这样用户不需要修改 PATH，也不会把包安装进系统 Python 的全局环境。
+fn python_executable(root: &Path) -> String {
+    if let Ok(explicit) = std::env::var("DD_PYTHON") {
+        if !explicit.trim().is_empty() {
+            return explicit;
+        }
+    }
+    let local = root.join(".venv").join("Scripts").join("python.exe");
+    if local.is_file() {
+        return local.to_string_lossy().into_owned();
+    }
+    "python".into()
+}
+
+fn spawn_worker(root: &Path, port: u16, ui_port: Option<u16>) -> Result<(Child, u64), String> {
     let root = plain_local_path(root);
-    let python = std::env::var("DD_PYTHON").unwrap_or_else(|_| "python".into());
+    let python = python_executable(&root);
     let log_path = root.join("runtime").join("rust-backend-python.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // 日志跨启动追加。只分析本次启动后新增的内容，不能用上次的报错误诊这一次。
+    let log_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -189,7 +206,55 @@ fn spawn_worker(root: &Path, port: u16, ui_port: Option<u16>) -> Result<Child, S
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     cmd.spawn()
-        .map_err(|e| format!("启动 Python 兼容工作进程（{python}）失败: {e}"))
+        .map(|child| (child, log_offset))
+        .map_err(|e| format!("无法启动 Python 解释器（{python}）：{e}"))
+}
+
+/// 工作进程能启动却在导入依赖时退出，spawn() 仍会成功；必须读取它新写入的日志
+/// 才能把“点了没反应”变成用户看得懂的缺包说明。
+fn diagnose_worker_exit(root: &Path, started: bool, log_path: &Path, log_offset: u64) -> String {
+    let bytes = std::fs::read(log_path).unwrap_or_default();
+    let start = usize::try_from(log_offset).unwrap_or(0).min(bytes.len());
+    let tail_start = start.max(bytes.len().saturating_sub(65_536));
+    let fresh = String::from_utf8_lossy(&bytes[tail_start..]);
+    let lines: Vec<&str> = fresh.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    let missing = lines
+        .iter()
+        .rev()
+        .find(|s| s.starts_with("ModuleNotFoundError: No module named"))
+        .copied();
+    let summary = lines
+        .iter()
+        .rev()
+        .find(|s| {
+            s.starts_with("ModuleNotFoundError:")
+                || s.starts_with("ImportError:")
+                || s.starts_with("OSError:")
+                || s.starts_with("SyntaxError:")
+        })
+        .copied()
+        .or_else(|| lines.last().copied())
+        .unwrap_or("Python 工作进程未写出错误详情");
+    let log = log_path.display();
+    if let Some(line) = missing {
+        let module = line
+            .split('\'')
+            .nth(1)
+            .unwrap_or("第三方包");
+        return format!(
+            "Python 播放环境缺少依赖：{module}。\n\n这不是压缩包或冬冬音乐.exe 损坏，无需重新下载 exe。\n请单击「确定」关闭本提示，然后双击本文件夹里的「首次运行.bat」。\n它会为冬冬音乐创建独立的 .venv 环境并安装 requirements.txt 中的全部依赖（首次需要联网，可能要几分钟），不会改动系统 Python 的其他包；完成后会自动重新打开播放器。\n\n详细原因：{line}\n日志：{log}"
+        );
+    }
+    if !started {
+        return format!(
+            "Python 播放环境没有成功启动。\n\n请双击本文件夹里的「首次运行.bat」，检查并安装运行依赖（需要本机有 Python 3.10 或更高版本）；装好后会自动重新打开播放器。\n如果已经运行过首次安装仍失败，请把下面的日志发给维护者。\n\n最后一条错误：{summary}\n日志：{log}\n程序目录：{}",
+            root.display()
+        );
+    }
+    format!(
+        "Python 播放工作进程在运行中意外退出，冬冬音乐已停止。\n\n请重新双击「冬冬音乐.exe」；如果反复出现，请双击「首次运行.bat」重新检查运行环境，并把下面的日志发给维护者。\n\n最后一条错误：{summary}\n日志：{log}\n程序目录：{}",
+        root.display()
+    )
 }
 
 #[cfg(windows)]
@@ -436,14 +501,16 @@ async fn run() -> Result<(), String> {
     let mut worker_job_guard: Option<std::os::windows::io::OwnedHandle> = None;
     #[cfg(not(windows))]
     let worker_job_guard: Option<()> = None;
+    let mut worker_log_offset = 0u64;
     let (worker_addr, child, worker_state) = if opts.no_worker {
         (None, None, Arc::new(AtomicU8::new(3)))
     } else {
         match pick_worker_port(opts.worker_port, port).and_then(|wp| {
             let ui_port = opts.shell.then_some(port);
-            spawn_worker(&root, wp, ui_port).map(|c| (wp, c))
+            spawn_worker(&root, wp, ui_port).map(|(c, log_offset)| (wp, c, log_offset))
         }) {
-            Ok((wp, c)) => {
+            Ok((wp, c, log_offset)) => {
+                worker_log_offset = log_offset;
                 #[cfg(windows)]
                 {
                     worker_job_guard = attach_worker_job(&c);
@@ -457,7 +524,8 @@ async fn run() -> Result<(), String> {
             Err(e) => {
                 if opts.shell {
                     return Err(format!(
-                        "{e}。\n\n没有可用的 Python 3，播放器界面和绝大部分功能无法启动。请安装 Python 3 并把 python 加入 PATH，或设置环境变量 DD_PYTHON 指向 python.exe；然后重新运行。详细信息见解压目录下 runtime\\rust-backend-python.log。"
+                        "{e}。\n\n没有可用的 Python 3 播放环境。\n如果这台电脑还没装 Python：请安装 Python 3.10 或更高版本的完整版（安装时勾选 Add python.exe to PATH）。\n如果已经装过 Python：请双击本文件夹里的「首次运行.bat」，它会自动创建本软件的独立环境并安装依赖，完成后会重新打开播放器。\n\n启动器日志：{}",
+                        root.join("runtime").join("rust-backend-python.log").display()
                     ));
                 }
                 eprintln!("[警告] {e}；将以 Rust 原生能力继续运行（旧音乐源接口会返回 503）。");
@@ -485,20 +553,43 @@ async fn run() -> Result<(), String> {
     };
     // 用户从托盘退出时 Python 托盘宿主先结束；Rust 不能留下一个只监听的空壳。
     // 这里只观察自己拉起的 Child 句柄，不按映像名/端口寻找或结束别的进程。
+    let worker_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let child = Arc::new(Mutex::new(child));
     if state.worker_addr.is_some() {
         let watched = Arc::clone(&child);
         let shutdown_on_exit = state.shutdown.clone();
+        let watched_failure = Arc::clone(&worker_failure);
+        let watched_ready = Arc::clone(&state.worker_state);
+        let watched_root = root.clone();
+        let watched_log = runtime.join("rust-backend-python.log");
         tokio::spawn(async move {
             loop {
-                let exited = match watched.lock() {
+                let exited: Option<String> = match watched.lock() {
                     Ok(mut slot) => match slot.as_mut() {
-                        Some(proc) => !matches!(proc.try_wait(), Ok(None)),
-                        None => true,
+                        Some(proc) => match proc.try_wait() {
+                            Ok(Some(status)) => Some(status.to_string()),
+                            Ok(None) => None,
+                            Err(e) => Some(e.to_string()),
+                        },
+                        None => Some("工作进程句柄已不存在".into()),
                     },
-                    Err(_) => true,
+                    Err(_) => Some("无法读取工作进程状态".into()),
                 };
-                if exited {
+                if let Some(status) = exited {
+                    // 托盘退出或 /api/shutdown 是用户主动结束：不应在退出后再弹失败框。
+                    let intentional = *shutdown_on_exit.borrow();
+                    if !intentional {
+                        let started = watched_ready.load(Ordering::Relaxed) == 1;
+                        let mut message = diagnose_worker_exit(
+                            &watched_root, started, &watched_log, worker_log_offset,
+                        );
+                        if status != "exit code: 0" && status != "exit code: 1" {
+                            message.push_str(&format!("\n进程状态：{status}"));
+                        }
+                        if let Ok(mut slot) = watched_failure.lock() {
+                            *slot = Some(message);
+                        }
+                    }
                     let _ = shutdown_on_exit.send(true);
                     break;
                 }
@@ -610,6 +701,9 @@ async fn run() -> Result<(), String> {
     }
     drop(worker_job_guard);
     served.map_err(|e| e.to_string())?;
+    if let Some(reason) = worker_failure.lock().ok().and_then(|mut slot| slot.take()) {
+        return Err(reason);
+    }
     println!("Rust 后端已停止");
     Ok(())
 }

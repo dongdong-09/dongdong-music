@@ -2,6 +2,7 @@
 /下载/
 /cache/
 /runtime/
+/.venv/
 /build/
 /dist/
 __pycache__/
