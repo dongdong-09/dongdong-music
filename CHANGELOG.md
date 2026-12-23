@@ -5,6 +5,12 @@
 
 格式约定：`## 版本号 · 日期`，下面用 `### 分组` 和 `- 条目`。
 
+### 启动失败可见化与发行入口修正（2026-12-23 同版补充）
+
+- **复现“点 exe 没反应”**：上一轮发布除了完整 zip，还保留了一个名为 `dongdong-music-1.5.3-x64.exe` 的裸资产。把该文件单独放进空下载目录运行，进程确实以退出码 `1` 结束；它只是约 1.69 MB 的 Rust 启动器，需要同一目录及相邻目录中的 `app.py`、`web/app.js` 等文件。Rust 发行构建为 `windows_subsystem="windows"`，此处只 `eprintln` 错误而没有控制台或对话框，所以双击看起来完全没反应。另把完整 zip 全部解压到独立临时目录、不传任何参数直接启动其中的 `冬冬音乐.exe`，真实进程存活、`/api/health` 为 `ready`，兼容工作进程、`go-music-lib` 在线引擎和独立配置文件的 Chromium 窗口均正常创建；说明完整包本身可用，误导性的裸 exe 资产和静默错误才是用户侧打不开的来源。直接在压缩包预览中双击或只拖出 exe 同样不属于完整解压。
+- **发布只保留完整 zip**：`tools/make_windows_release.py` 不再生成或写入裸 exe 资产，清单只记录完整包；重建时清理旧输出目录里同版本的误导性裸启动器。GitHub Release 删除该裸资产并替换完整 zip，更新日志、README 与包内 `先看我.txt` 都明确要求只下载完整 zip、右键全部解压、保持 exe 与 `app.py`／`web`／`build`／`vendor` 同目录，不再把它们描述成可单独使用的程序。
+- **静默失败改为中文原因对话框**：重新编译 Rust 外壳；普通双击启动找不到完整文件时弹出标题为「冬冬音乐 · 无法启动」的原生对话框，直接提示整个解压 zip 并保留目录结构。带界面启动却找不到 Python 时不再作为“纯核心后台”悄悄常驻，而是退出并提示安装 Python 3、加入 PATH 或设 `DD_PYTHON`，严重错误写明查看 `runtime/rust-backend-python.log`。自动化或无界面模式继续写 stderr，设置 `DD_NO_ERROR_DIALOG=1` 可禁用模态框，`--no-shell` 的原纯 Rust 模式保留。已实测独立裸 exe 的退出码/提示、缺 Python 的退出码/提示，以及正常双击时窗口标题存在的真实对话框。
+
 ### QQ 续期修正、原曲直达与真实无损验收（2026-12-23 同版补充，取代下方旧取流记录）
 
 - **根因是续期协议和随后选错取流路由，不是账号不是会员，也不是放松校验就能解决。** 生产 `qq_playback.py::_renew` 曾用 `QQConnectLogin.LoginServer/QQLogin` 做授权码兑换式刷新；返回的 `Q_H_L_` 票能通过部分元数据查询，却不能通过生产取流，旧 `ag-1` 的 `music.vkey.GetEVkey/GetUrl` 返回业务拒绝 `10006`，界面随后只能显示普通回退。现在续期改走官方音乐会话 `music.login.LoginServer/Login`，携带当前票据、refresh、openid、musicid 等并把 `tmeLoginType` 作为数值 `2`；校验顶层/节点 `code=0` 与非空新票后，只更新内存工作集并续算有效期。**正确续期后的新票改走带 `zzc` 摘要的 `music.vkey.GetEVkey/CgiGetEVkey`**，不再调用对正确新票返回空数据的旧加密 `GetUrl`。三档实测取得非空同域 purl，再逐档做权威长度核对和不带登录 Cookie 的 CDN Range 核验；仍只有完整、非试听、可定位的授权流才交付会员档。

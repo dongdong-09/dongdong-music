@@ -70,7 +70,7 @@ fn find_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
             }
         }
     }
-    Err("找不到项目根目录（需要同时存在 web/app.js 与 app.py）；请传 --root=PATH".into())
+    Err("找不到完整的程序文件（需要 web/app.js 与 app.py 位于同一文件夹）。请把发行 zip 整个解压到普通文件夹后，双击其中的「冬冬音乐.exe」或「启动 冬冬音乐.bat」。发布页旧版单独列出的启动器 exe 不能脱离完整包运行。".into())
 }
 
 /// `canonicalize` 在 Windows 上返回 `\\?\D:\...`。这个前缀适合 Rust 内部比对，
@@ -298,6 +298,17 @@ fn wallpaper_roots(root: &Path, explicit: &[PathBuf], pick: &str) -> Vec<PathBuf
 async fn main() {
     if let Err(e) = run().await {
         eprintln!("dd-music-rs 启动失败: {e}");
+        // 发行版是 windows_subsystem=windows，双击时不会留下控制台；错误只写 stderr 会表现为“点了没反应”。
+        // 自动化可用 DD_NO_ERROR_DIALOG=1 禁止模态框，避免错误路径测试被卡住。
+        #[cfg(windows)]
+        if std::env::var_os("DD_NO_ERROR_DIALOG").is_none() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+            let text: Vec<u16> = format!("冬冬音乐启动失败\n\n{e}\0").encode_utf16().collect();
+            let caption: Vec<u16> = "冬冬音乐 · 无法启动\0".encode_utf16().collect();
+            unsafe {
+                MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR);
+            }
+        }
         std::process::exit(1);
     }
 }
@@ -444,6 +455,11 @@ async fn run() -> Result<(), String> {
                 )
             }
             Err(e) => {
+                if opts.shell {
+                    return Err(format!(
+                        "{e}。\n\n没有可用的 Python 3，播放器界面和绝大部分功能无法启动。请安装 Python 3 并把 python 加入 PATH，或设置环境变量 DD_PYTHON 指向 python.exe；然后重新运行。详细信息见解压目录下 runtime\\rust-backend-python.log。"
+                    ));
+                }
                 eprintln!("[警告] {e}；将以 Rust 原生能力继续运行（旧音乐源接口会返回 503）。");
                 (None, None, Arc::new(AtomicU8::new(2)))
             }

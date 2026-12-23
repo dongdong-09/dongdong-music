@@ -134,9 +134,9 @@
 
 ### 下载发行版（Windows x64）
 
-到 [GitHub Releases v1.5.3](https://github.com/dongdong-09/dongdong-music/releases/tag/v1.5.3) 下载 `dongdong-music-1.5.3-x64-exe.zip`。整个压缩包解压后，双击文件夹里的 `冬冬音乐.exe`（或 `启动 冬冬音乐.bat`）；停止时用 `停止 冬冬音乐.bat` 或托盘菜单的退出。发行包已带 Rust 主程序、内部 Python 兼容进程源码及官方 go-music-dl，首次运行会创建自己的 `runtime` 和下载目录。
+到 [GitHub Releases v1.5.3](https://github.com/dongdong-09/dongdong-music/releases/tag/v1.5.3) **只下载完整包 `dongdong-music-1.5.3-x64-exe.zip`**。右键「全部解压缩」到可写的普通文件夹，进入解压出的 `dongdong-music-1.5.3` 文件夹，确认 `冬冬音乐.exe` 旁边有 `app.py`、`web`、`build`、`vendor` 等文件，再双击 `冬冬音乐.exe`（或 `启动 冬冬音乐.bat`）。不要直接在压缩包预览窗口里双击 exe，也不要只复制 exe 到桌面；停止时用 `停止 冬冬音乐.bat` 或托盘菜单的退出。发行包已带 Rust 主程序、内部 Python 兼容进程源码及官方 go-music-dl，首次运行会创建自己的 `runtime` 和下载目录。
 
-发行包是当前混合架构的 Windows x64 程序，**不是免依赖的 PyInstaller 单文件**：目标电脑仍需自备 `python`（可加入 PATH，或用 `DD_PYTHON` 指向解释器）和 `requirements.txt` 里的依赖，以及 Chromium / Google Chrome（缺失时回退 Edge）。只下载单独的 `dongdong-music-1.5.3-x64.exe` 可用于查看或更新 Rust 主程序，单独拿走它不会构成可运行的完整包。
+发行包是当前混合架构的 Windows x64 程序，**不是免依赖的 PyInstaller 单文件**：目标电脑仍需自备 `python`（可加入 PATH，或用 `DD_PYTHON` 指向解释器）和 `requirements.txt` 里的依赖，以及 Chromium / Google Chrome（缺失时回退 Edge）。**发布页不再单独发布裸 `dongdong-music-1.5.3-x64.exe`**：它只是 Rust 外壳，脱离 `app.py`、`web` 等完整文件时双击会像“没反应”。新版外壳遇到文件不完整或找不到 Python 会弹出中文「无法启动」对话框说明原因；看到这个提示并不代表应去另找单文件版，请重新下载完整 zip 并全部解压。
 
 ### 直接使用（当前默认 Rust 入口）
 

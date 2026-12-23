@@ -3,7 +3,8 @@
 """冬冬音乐 v1.5.3 · Windows x64 当前架构发行打包。
 
 把已构建的 Rust 主程序、内部 Python 兼容进程所需源码、Web 前端和随项目的
-go-music-dl sidecar 放进干净目录，输出完整 zip、独立 Rust exe 与 SHA-256 清单。
+go-music-dl sidecar 放进干净目录，只输出可完整运行的 zip 与 SHA-256 清单。
+zip 内的冬冬音乐.exe 不是独立程序，单独拿走无法运行，因此不再另发裸 exe 资产。
 
     python -X utf8 tools\\make_windows_release.py
     python -X utf8 tools\\make_windows_release.py --out dist
@@ -65,10 +66,17 @@ QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
 ================================
 
 怎么启动
-  1. 先把整个 zip 解压到一个可写的普通文件夹，不要只拖出 exe。
-  2. 双击「冬冬音乐.exe」，或双击「启动 冬冬音乐.bat」。
-  3. 等约两秒会打开播放器窗口；再次启动只会唤回已有窗口。
-  4. 彻底退出：托盘右键 →「退出冬冬音乐」，或双击「停止 冬冬音乐.bat」。
+  ！！先读完这一段：本软件没有可以单独运行的 exe。
+  发布页只提供完整 zip；不要再寻找或单独下载历史版本里的裸 exe 资产。
+  1. 下载 dongdong-music-1.5.3-x64-exe.zip，右键「全部解压缩」到可写的普通文件夹。
+     不要直接在压缩包的预览窗口里双击 exe，也不要只把 exe 拖到桌面。
+  2. 进入解压出的 dongdong-music-1.5.3 文件夹，确认「冬冬音乐.exe」旁边有
+     app.py、web、build、vendor 等文件和文件夹。
+  3. 双击「冬冬音乐.exe」，或双击「启动 冬冬音乐.bat」。
+  4. 等几秒会打开播放器窗口；已有实例时再次启动只会唤回窗口。
+  5. 彻底退出：托盘右键 →「退出冬冬音乐」，或双击「停止 冬冬音乐.bat」。
+  若只复制 exe、直接在 zip 里点运行或缺少 Python，程序会弹出「无法启动」的
+  中文原因与处理办法，不再静默消失。压缩包本身损坏请重新下载整个 zip。
 
 运行前提（这是混合架构，不是免安装依赖的单文件包）
   - Windows x64。
@@ -78,7 +86,10 @@ QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
   - Rust 主程序负责窗口、托盘、本地接口和兼容进程托管；在线解析、下载、
     账号与桌面歌词等仍由包内 Python 兼容进程和 go-music-dl 完成。
 
-v1.5.3 更新摘要（含登录入口恢复、歌曲封面错配、QQ 音乐会员与官方网页授权）
+v1.5.3 更新摘要（含真实会员音质修复、启动诊断、登录入口恢复、封面与官方网页授权）
+  - 此前单独发布的 dongdong-music-1.5.3-x64.exe 只是 Rust 外壳，缺少同一目录下的
+    app.py、web 等完整文件，双击会静默退出；现已停止发布该裸 exe，只提供完整 zip。
+    新外壳遇到文件不全或找不到 Python 会显示中文错误对话框，说明正确解压与依赖。
   - 修复开机短暂断网后所有平台登录入口消失：QQ 资料刷新异常不再带倒整份账号状态；
     状态读不到仍可打开 QQ 官方网页授权、各平台扫码、重试或粘贴 Cookie，网络恢复后
     自动读回账号或未登录态，不误退登、不清缓存、不打断正在进行的登录。
@@ -212,13 +223,12 @@ def main(argv=None) -> int:
             if z.testzip() is not None or len(z.namelist()) != len(files):
                 raise SystemExit('发行 zip 自检失败')
         os.replace(part_zip, zip_path)
-        raw_exe = out / f'dongdong-music-{ver}-x64.exe'
-        shutil.copy2(stage / exe_name, raw_exe)
+        # 兼容旧输出目录：不再保留名为“独立 exe”的裸启动器，防止误上传与误下载。
+        (out / f'dongdong-music-{ver}-x64.exe').unlink(missing_ok=True)
         report = {
             **manifest, 'files': len(files), 'uncompressedBytes': sum(p.stat().st_size for p in files),
             'artifacts': {
                 zip_path.name: {'bytes': zip_path.stat().st_size, 'sha256': sha256(zip_path)},
-                raw_exe.name: {'bytes': raw_exe.stat().st_size, 'sha256': sha256(raw_exe)},
             },
         }
         report_path = out / f'release-manifest-{ver}.json'
