@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""冬冬音乐首次运行：在解压目录创建独立的 .venv，安装并校验 requirements.txt。
+"""冬冬音乐的启动校验，以及（仅在需要修复时）创建独立 .venv 的备用安装器。
 
-只使用 Python 标准库，由同目录上一级的「首次运行.bat」调用。不会向 PATH 或用户
-全局 Python 安装包；安装成功后写 .venv/.ddmusic-deps.json，以后由 Rust 启动器
-自动发现 .venv\\Scripts\\python.exe。手动调用：
+新版完整发行包已经内置 python\\ 和全部依赖，正常使用不需要运行本脚本。由
+「首次运行.bat」调用时，先校验内置运行时，就绪则直接打开播放器；只有内置
+运行时缺失或不完整时才用本机完整 Python 在 .venv 中安装 requirements.txt。
+不会向 PATH 或全局 Python 安装包。手动调用：
 
     python -X utf8 tools\\first_run.py
     python -X utf8 tools\\first_run.py --no-launch
@@ -168,6 +169,10 @@ def install_check(py, env):
 
 
 def launch_player(py, env):
+    return _launch_player(py, env, bundled=False)
+
+
+def _launch_player(py, env, bundled=False):
     exe = ROOT / '冬冬音乐.exe'
     if not exe.is_file():
         exe = ROOT / 'build' / 'rust' / 'dd-music-rs.exe'
@@ -188,14 +193,18 @@ def launch_player(py, env):
         say(f'启动器已提前退出（代码 {code}）。若桌面上有「无法启动」对话框，请按其中的提示处理；')
         say(f'也可查看 {ROOT / "runtime"} 下的日志。')
         return 7
-    say(f'\n安装完成，播放器已启动（进程 {p.pid}）。首次打开可能需要几秒。')
+    if bundled:
+        say(f'\n内置运行环境已就绪，播放器已启动（进程 {p.pid}）。首次打开可能需要几秒。')
+    else:
+        say(f'\n安装完成，播放器已启动（进程 {p.pid}）。首次打开可能需要几秒。')
     say('以后直接双击「冬冬音乐.exe」即可；遇到启动失败会显示中文原因，不再静默退出。')
     return 0
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='冬冬音乐首次运行依赖安装')
+    ap = argparse.ArgumentParser(description='冬冬音乐启动校验与备用环境修复')
     ap.add_argument('--no-launch', action='store_true', help='只准备环境，不自动打开播放器（自动化验收用）')
+    ap.add_argument('--bundled-only', action='store_true', help='只校验发行包内置运行时；未就绪返回 8，不改建 .venv（批处理内部用）')
     args = ap.parse_args(argv)
     if sys.version_info < MIN_PYTHON:
         return fail(f'需要 Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} 或更高版本，当前是 {sys.version.split()[0]}。'
@@ -207,6 +216,21 @@ def main(argv=None):
     say('=' * 46)
     env = sanitized_env()
     req_sha = sha256_file(REQUIREMENTS)
+    bundled = ROOT / 'python' / 'python.exe'
+    if bundled.is_file():
+        ok, _ = dependencies_import(bundled, env)
+        if ok:
+            say('检测到本发行包已内置完整 Python 和全部依赖，无需安装或联网。')
+            if args.no_launch:
+                say('[--no-launch] 内置运行时已就绪，跳过启动播放器。')
+                return 0
+            return _launch_player(bundled, env, bundled=True)
+        if args.bundled_only:
+            say('内置运行环境未通过导入校验，将尝试用本机完整 Python 创建备用环境。')
+            return 8
+    elif args.bundled_only:
+        say('没有找到内置 python\\python.exe，将尝试用本机完整 Python 创建备用环境。')
+        return 8
     py = venv_python(VENV_DIR)
     stamp_path = VENV_DIR / STAMP_NAME
     if py.is_file() and already_ready(py, env, stamp_path, req_sha):

@@ -156,24 +156,44 @@ fn pick_worker_port(preferred: Option<u16>, public: u16) -> Result<u16, String> 
     Err("找不到空闲的兼容工作进程端口".into())
 }
 
-/// 首次运行脚本会把完整依赖装进解压目录的 .venv；明确指定的 DD_PYTHON 仍优先。
-/// 这样用户不需要修改 PATH，也不会把包安装进系统 Python 的全局环境。
-fn python_executable(root: &Path) -> String {
+/// 完整发行包自带 python\\python.exe 和全部依赖，普通用户解压后无需安装任何东西。
+/// 选择顺序：显式 DD_PYTHON → 包内便携运行时 → 首次运行创建的 .venv → PATH。
+fn python_executable(root: &Path) -> (String, bool) {
     if let Ok(explicit) = std::env::var("DD_PYTHON") {
         if !explicit.trim().is_empty() {
-            return explicit;
+            return (explicit, false);
         }
+    }
+    let bundled = root.join("python").join("python.exe");
+    if bundled.is_file() {
+        return (bundled.to_string_lossy().into_owned(), true);
     }
     let local = root.join(".venv").join("Scripts").join("python.exe");
     if local.is_file() {
-        return local.to_string_lossy().into_owned();
+        return (local.to_string_lossy().into_owned(), false);
     }
-    "python".into()
+    // 完整包应带 python\\，但用户可能漏解压/误删了它。此时不能悄悄回退到 PATH
+    // 上的其他 Python 或声称“这台电脑没装 Python”，要把内置运行时缺失说清楚。
+    let expected = root
+        .join("python")
+        .join(".dd-bundled-runtime.json")
+        .is_file()
+        || std::fs::read_to_string(root.join("release-manifest.json"))
+            .map(|s| s.contains("\"pythonBundled\": true"))
+            .unwrap_or(false);
+    if expected {
+        return (bundled.to_string_lossy().into_owned(), true);
+    }
+    ("python".into(), false)
 }
 
-fn spawn_worker(root: &Path, port: u16, ui_port: Option<u16>) -> Result<(Child, u64), String> {
+fn spawn_worker(
+    root: &Path,
+    port: u16,
+    ui_port: Option<u16>,
+) -> Result<(Child, u64, bool), String> {
     let root = plain_local_path(root);
-    let python = python_executable(&root);
+    let (python, bundled) = python_executable(&root);
     let log_path = root.join("runtime").join("rust-backend-python.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -206,18 +226,28 @@ fn spawn_worker(root: &Path, port: u16, ui_port: Option<u16>) -> Result<(Child, 
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     cmd.spawn()
-        .map(|child| (child, log_offset))
+        .map(|child| (child, log_offset, bundled))
         .map_err(|e| format!("无法启动 Python 解释器（{python}）：{e}"))
 }
 
 /// 工作进程能启动却在导入依赖时退出，spawn() 仍会成功；必须读取它新写入的日志
 /// 才能把“点了没反应”变成用户看得懂的缺包说明。
-fn diagnose_worker_exit(root: &Path, started: bool, log_path: &Path, log_offset: u64) -> String {
+fn diagnose_worker_exit(
+    root: &Path,
+    started: bool,
+    bundled: bool,
+    log_path: &Path,
+    log_offset: u64,
+) -> String {
     let bytes = std::fs::read(log_path).unwrap_or_default();
     let start = usize::try_from(log_offset).unwrap_or(0).min(bytes.len());
     let tail_start = start.max(bytes.len().saturating_sub(65_536));
     let fresh = String::from_utf8_lossy(&bytes[tail_start..]);
-    let lines: Vec<&str> = fresh.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    let lines: Vec<&str> = fresh
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     let missing = lines
         .iter()
         .rev()
@@ -237,17 +267,32 @@ fn diagnose_worker_exit(root: &Path, started: bool, log_path: &Path, log_offset:
         .unwrap_or("Python 工作进程未写出错误详情");
     let log = log_path.display();
     if let Some(line) = missing {
-        let module = line
-            .split('\'')
-            .nth(1)
-            .unwrap_or("第三方包");
+        let module = line.split('\'').nth(1).unwrap_or("第三方包");
+        if bundled {
+            return format!(
+                "Python 内置运行环境缺少依赖：{module}。\n\n完整发行包应自带 Python 和全部依赖；出现此提示通常表示解压不完整、python 文件夹被删除或被安全软件隔离，或设置了不匹配的 DD_PYTHON。\n请单击「确定」关闭本提示，重新下载并完整解压发行 zip（不要只复制 exe 或部分文件夹）；若安全软件隔离了文件，请先恢复并信任本包。\n若仍无法启动，可双击同目录「首次运行.bat」尝试创建备用本地环境（该修复方式需要联网和本机 Python 3.10+），并把日志发给维护者。\n\n详细原因：{line}\n日志：{log}\n程序目录：{}",
+                root.display()
+            );
+        }
         return format!(
             "Python 播放环境缺少依赖：{module}。\n\n这不是压缩包或冬冬音乐.exe 损坏，无需重新下载 exe。\n请单击「确定」关闭本提示，然后双击本文件夹里的「首次运行.bat」。\n它会为冬冬音乐创建独立的 .venv 环境并安装 requirements.txt 中的全部依赖（首次需要联网，可能要几分钟），不会改动系统 Python 的其他包；完成后会自动重新打开播放器。\n\n详细原因：{line}\n日志：{log}"
         );
     }
     if !started {
+        if bundled {
+            return format!(
+                "Python 内置运行环境没有成功启动。\n\n请重新下载并完整解压发行 zip，确认 python 文件夹完整且未被安全软件隔离。\n如果仍失败，可双击「首次运行.bat」尝试创建备用本地环境，并把下面的日志发给维护者。\n\n最后一条错误：{summary}\n日志：{log}\n程序目录：{}",
+                root.display()
+            );
+        }
         return format!(
             "Python 播放环境没有成功启动。\n\n请双击本文件夹里的「首次运行.bat」，检查并安装运行依赖（需要本机有 Python 3.10 或更高版本）；装好后会自动重新打开播放器。\n如果已经运行过首次安装仍失败，请把下面的日志发给维护者。\n\n最后一条错误：{summary}\n日志：{log}\n程序目录：{}",
+            root.display()
+        );
+    }
+    if bundled {
+        return format!(
+            "Python 内置工作进程在运行中意外退出，冬冬音乐已停止。\n\n请重新双击「冬冬音乐.exe」；如果反复出现，请重新完整解压发行包，并把下面的日志发给维护者。\n\n最后一条错误：{summary}\n日志：{log}\n程序目录：{}",
             root.display()
         );
     }
@@ -368,10 +413,17 @@ async fn main() {
         #[cfg(windows)]
         if std::env::var_os("DD_NO_ERROR_DIALOG").is_none() {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-            let text: Vec<u16> = format!("冬冬音乐启动失败\n\n{e}\0").encode_utf16().collect();
+            let text: Vec<u16> = format!("冬冬音乐启动失败\n\n{e}\0")
+                .encode_utf16()
+                .collect();
             let caption: Vec<u16> = "冬冬音乐 · 无法启动\0".encode_utf16().collect();
             unsafe {
-                MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR);
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    caption.as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
             }
         }
         std::process::exit(1);
@@ -502,15 +554,19 @@ async fn run() -> Result<(), String> {
     #[cfg(not(windows))]
     let worker_job_guard: Option<()> = None;
     let mut worker_log_offset = 0u64;
+    let mut worker_bundled = false;
+    let selected_bundled = python_executable(&root).1;
     let (worker_addr, child, worker_state) = if opts.no_worker {
         (None, None, Arc::new(AtomicU8::new(3)))
     } else {
         match pick_worker_port(opts.worker_port, port).and_then(|wp| {
             let ui_port = opts.shell.then_some(port);
-            spawn_worker(&root, wp, ui_port).map(|(c, log_offset)| (wp, c, log_offset))
+            spawn_worker(&root, wp, ui_port)
+                .map(|(c, log_offset, bundled)| (wp, c, log_offset, bundled))
         }) {
-            Ok((wp, c, log_offset)) => {
+            Ok((wp, c, log_offset, bundled)) => {
                 worker_log_offset = log_offset;
+                worker_bundled = bundled;
                 #[cfg(windows)]
                 {
                     worker_job_guard = attach_worker_job(&c);
@@ -523,9 +579,16 @@ async fn run() -> Result<(), String> {
             }
             Err(e) => {
                 if opts.shell {
+                    let hint = if selected_bundled {
+                        "内置 Python 运行环境无法启动。完整发行包应自带 python\\python.exe，请重新下载并完整解压 zip，确认 python 文件夹及其 DLL 未被删除或被安全软件隔离。\n若仍失败，可尝试双击本文件夹里的「首次运行.bat」创建备用本地环境，并把日志发给维护者。"
+                    } else {
+                        "没有可用的 Python 3 播放环境。\n如果这台电脑还没装 Python：请安装 Python 3.10 或更高版本的完整版（安装时勾选 Add python.exe to PATH）。\n如果已经装过 Python：请双击本文件夹里的「首次运行.bat」，它会自动创建本软件的独立环境并安装依赖，完成后会重新打开播放器。"
+                    };
                     return Err(format!(
-                        "{e}。\n\n没有可用的 Python 3 播放环境。\n如果这台电脑还没装 Python：请安装 Python 3.10 或更高版本的完整版（安装时勾选 Add python.exe to PATH）。\n如果已经装过 Python：请双击本文件夹里的「首次运行.bat」，它会自动创建本软件的独立环境并安装依赖，完成后会重新打开播放器。\n\n启动器日志：{}",
-                        root.join("runtime").join("rust-backend-python.log").display()
+                        "{e}。\n\n{hint}\n\n启动器日志：{}",
+                        root.join("runtime")
+                            .join("rust-backend-python.log")
+                            .display()
                     ));
                 }
                 eprintln!("[警告] {e}；将以 Rust 原生能力继续运行（旧音乐源接口会返回 503）。");
@@ -581,7 +644,11 @@ async fn run() -> Result<(), String> {
                     if !intentional {
                         let started = watched_ready.load(Ordering::Relaxed) == 1;
                         let mut message = diagnose_worker_exit(
-                            &watched_root, started, &watched_log, worker_log_offset,
+                            &watched_root,
+                            started,
+                            worker_bundled,
+                            &watched_log,
+                            worker_log_offset,
                         );
                         if status != "exit code: 0" && status != "exit code: 1" {
                             message.push_str(&format!("\n进程状态：{status}"));

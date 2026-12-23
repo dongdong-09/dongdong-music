@@ -2,15 +2,17 @@
 # -*- coding: utf-8 -*-
 """冬冬音乐 v1.5.3 · Windows x64 当前架构发行打包。
 
-把已构建的 Rust 主程序、内部 Python 兼容进程所需源码、Web 前端和随项目的
-go-music-dl sidecar 放进干净目录，只输出可完整运行的 zip 与 SHA-256 清单。
+把已构建的 Rust 主程序、官方便携 Python 3.14 与全部第三方依赖、内部 Python
+兼容进程所需源码、Web 前端和随项目的 go-music-dl sidecar 放进干净目录，只输出
+可完整运行的 zip 与 SHA-256 清单。
 zip 内的冬冬音乐.exe 不是独立程序，单独拿走无法运行，因此不再另发裸 exe 资产。
 
     python -X utf8 tools\\make_windows_release.py
     python -X utf8 tools\\make_windows_release.py --out dist
 
-这是混合架构发行包：目标机仍需可用的 python + requirements.txt 依赖及
-Chromium/Chrome（或 Edge）。不是旧 PyInstaller 的免 Python 单文件包。
+目标机无需安装 Python/pip/第三方依赖，解压后直接双击入口 exe 即可启动。
+窗口渲染仍使用本机已有的 Chromium/Chrome（或 Windows 自带的 Edge），未内置浏览器。
+构建前先运行 python -X utf8 tools\\build_python_runtime.py 生成内置运行时。
 本脚本不读取用户 config/runtime/cache/歌单；发行配置从空白开始由程序补默认值。
 """
 from __future__ import annotations
@@ -34,6 +36,7 @@ sys.path.insert(0, str(HERE))
 from make_release import neutralize  # noqa: E402
 
 GO_SHA256 = '3B0F0DFB178BD49E944072F7666B03514780A855311F22B14BF53A77F501A7BE'
+BUNDLED_RUNTIME = ROOT / 'build' / 'python-embed' / 'runtime'
 RUNTIME_FILES = (
     'app.py', 'desktop_lyrics.py', 'online_go.py', 'performance_probe.py', 'kugou_account.py', 'qq_playback.py', 'qq_web_login.py',
     'we_pkg.py', 'window_guard.py', 'icon.ico', 'requirements.txt', '首次运行.bat',
@@ -65,36 +68,39 @@ exit /b 0
 QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
 ================================
 
-怎么启动（新电脑第一次先运行依赖安装）
-  ！！本软件没有可以单独运行的 exe。发布页只提供完整 zip。
+怎么启动（已内置 Python 和全部依赖，开箱即用）
+  ！！本软件没有可以单独运行的 exe。发布页只提供一个完整 zip，请全部解压。
   1. 下载 dongdong-music-1.5.3-x64-exe.zip，右键「全部解压缩」到可写的普通文件夹。
      不要直接在压缩包的预览窗口里双击 exe，也不要只把 exe 拖到桌面。
-  2. 进入解压出的 dongdong-music-1.5.3 文件夹。第一次使用请双击「首次运行.bat」：
-     - 它会在本文件夹创建独立的 .venv 环境，并安装 requirements.txt 的依赖；
-     - 第一次需要联网，可能要几分钟；不用管理员权限，也不会改动你系统 Python
-       里已有的其他包，或向全局环境安装东西；
-     - 安装并校验成功后会自动打开播放器，之后不必每次再点它。
-  3. 以后直接双击「冬冬音乐.exe」，也可以双击「启动 冬冬音乐.bat」。
+  2. 进入解压出的 dongdong-music-1.5.3 文件夹，直接双击「冬冬音乐.exe」即可。
+     不需要安装 Python，不需要 pip，不需要双击「首次运行.bat」，也不需要联网安装依赖。
      已有实例时再次启动只会唤回窗口；第一次打开通常等几秒。
-  4. 彻底退出：托盘右键 →「退出冬冬音乐」，或双击「停止 冬冬音乐.bat」。
-  5. 若 exe 弹出「无法启动」：按中文提示操作。文件不全会让你完整解压；缺少
-     Python 或依赖会提示安装 Python 3.10+／双击「首次运行.bat」。不会再静默消失。
-     如果反馈“已安装依赖仍打不开”，请把对话框末尾或 runtime 下的日志一起发给维护者。
+  3. 也可以双击「启动 冬冬音乐.bat」；彻底退出用托盘右键 →「退出冬冬音乐」或
+     「停止 冬冬音乐.bat」。
+  4. 如果弹出「无法启动」：请按中文提示处理，通常说明解压不完整或 python 文件夹
+     被删除/安全软件隔离。完整重新解压一次，不要只复制 exe。程序不会静默消失。
+     若仍失败，请把对话框末尾或 runtime 下的日志一起发给维护者。
 
-运行前提（这是混合架构，不是免安装依赖的单文件包）
-  - Windows x64，以及可用的 Chromium / Google Chrome（都没有时回退 Microsoft Edge）。
-  - 本机需要有一个完整的 Python 3.10 或更高版本（python.org 安装包，含 venv/pip）。
-    不需要预先手工安装 requests、musicdl 等依赖，交给「首次运行.bat」即可。
-    安装基础 Python 时建议勾选 Add python.exe to PATH；已有的 Python 也可由 py 启动器找到。
-  - 独立环境放在解压目录的 .venv；不要只把 exe 搬走。移动整个文件夹后如果换电脑或
-    环境失效，再双击「首次运行.bat」即可检查和重建本目录环境。
-  - 在线解析、下载、账号与桌面歌词由包内 Python 兼容进程和 go-music-dl 完成。
+包内已自带什么、仍依赖什么
+  - 内置官方 Windows x64 便携 Python 3.14.11 与 57 个锁定的运行依赖（含 requests、
+    Pillow、musicdl、pystray、Playwright、ffmpeg/av、Node 驱动等），位于 python\\。
+    只有这个完整包需要下载一次；不会在目标电脑安装 Python 或改动系统 Python 的包。
+  - 启动、加载依赖、打开主界面都不需要联网，也没有首次 pip 安装等待。联网仅用于
+    搜索音乐、播放/下载、账号授权、歌词/封面等在线功能。
+  - 窗口需要本机已有的 Chromium、Google Chrome 或 Microsoft Edge（通常 Windows
+    10/11 自带 Edge）。浏览器外壳没有内置进本包，也不需要另外下载 Playwright 浏览器。
+  - 请保留整个解压目录（尤其 python\\、web\\、build\\go\\ 和 exe），不要只搬走 exe；
+    移动整个文件夹后仍可直接启动，不必重新安装。
+  - 保留「首次运行.bat」仅作高级备用修复：内置运行时就绪时它只校验并启动；
+    只有内置运行时缺失/损坏时才会尝试用本机完整 Python 3.10+ 与联网安装 .venv。
+    正常使用不需要它，也不需要系统预装 Python。
 
 v1.5.3 更新摘要（含真实会员音质修复、启动诊断、登录入口恢复、封面与官方网页授权）
   - 此前单独发布的 dongdong-music-1.5.3-x64.exe 只是 Rust 外壳，缺少同一目录下的
     app.py、web 等完整文件，双击会静默退出；现已停止发布该裸 exe，只提供完整 zip。
     新外壳遇到文件不全、找不到 Python，或 Python 启动后因缺少依赖退出，都会显示
-    中文错误对话框；缺失依赖时直接提示双击本包里的「首次运行.bat」自动安装。
+    中文错误对话框；新版完整包已内置便携 Python 3.14.11 和全部依赖，解压即用，
+    无需先安装 Python 或联网跑首次安装。若内置文件缺失或损坏，对话框会提示完整重下。
   - 修复开机短暂断网后所有平台登录入口消失：QQ 资料刷新异常不再带倒整份账号状态；
     状态读不到仍可打开 QQ 官方网页授权、各平台扫码、重试或粘贴 Cookie，网络恢复后
     自动读回账号或未登录态，不误退登、不清缓存、不打断正在进行的登录。
@@ -164,6 +170,13 @@ def main(argv=None) -> int:
     go_exe = ROOT / 'build' / 'go' / 'music-dl.exe'
     if not go_exe.is_file() or sha256(go_exe).upper() != GO_SHA256:
         raise SystemExit('build/go/music-dl.exe 缺失或不是预期的官方 v1.1.11 二进制')
+    runtime_marker_path = BUNDLED_RUNTIME / '.dd-bundled-runtime.json'
+    if not (BUNDLED_RUNTIME / 'python.exe').is_file() or not runtime_marker_path.is_file():
+        raise SystemExit('缺少内置 Python 运行时，请先运行 python -X utf8 tools\\build_python_runtime.py')
+    runtime_marker = json.loads(runtime_marker_path.read_text(encoding='utf-8'))
+    if (runtime_marker.get('schema') != 1 or runtime_marker.get('kind') != 'dongdong-music-bundled-python'
+            or runtime_marker.get('platform') != 'windows-x64' or runtime_marker.get('packageCount') != 57):
+        raise SystemExit('内置 Python 运行时清单无效或不完整，请重新运行 tools\\build_python_runtime.py')
     for rel in RUNTIME_FILES + tuple(f'build/go/{n}' for n in GO_FILES):
         if not (ROOT / rel).is_file():
             raise SystemExit(f'发行所需文件缺失: {rel}')
@@ -181,6 +194,9 @@ def main(argv=None) -> int:
                 shutil.copy2(ROOT / rel, dst)
         for name in RUNTIME_DIRS:
             shutil.copytree(ROOT / name, stage / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.log'))
+        # 已由 build_python_runtime.py 清洁、校验过的完整解释器与第三方包，原样嵌入。
+        shutil.copytree(BUNDLED_RUNTIME, stage / 'python',
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
         go_stage = stage / 'build' / 'go'
         go_stage.mkdir(parents=True)
         for name in GO_FILES:
@@ -199,8 +215,10 @@ def main(argv=None) -> int:
         (stage / '先看我.txt').write_bytes(b'\xef\xbb\xbf' + QUICKSTART.replace('\n', '\r\n').encode('utf-8'))
         manifest = {
             'product': '冬冬音乐', 'version': ver, 'platform': 'windows-x64', 'builtAt': datetime.now().astimezone().isoformat(timespec='seconds'),
-            'entry': exe_name, 'architecture': 'Rust entry + Python compatibility worker + go-music-dl sidecar; requires Python deps and Chromium/Chrome',
-            'pythonMin': '3.10', 'firstRun': '首次运行.bat', 'localVenv': '.venv',
+            'entry': exe_name, 'architecture': 'Rust entry + bundled Python 3.14.11 compatibility worker with all dependencies + go-music-dl sidecar; window uses installed Chromium/Chrome or Edge',
+            'pythonBundled': True, 'pythonRuntimeDirectory': 'python', 'pythonVersion': runtime_marker['pythonVersion'],
+            'pythonPackagesLocked': runtime_marker['packageCount'], 'pythonSourceSha256': runtime_marker['sourceSha256'],
+            'firstRunRequired': False, 'fallbackRepair': '首次运行.bat', 'localVenv': '.venv',
             'rustExeSha256': sha256(stage / exe_name), 'rustExeBytes': (stage / exe_name).stat().st_size,
             'goMusicDlVersion': 'v1.1.11', 'goMusicDlSha256': GO_SHA256,
         }

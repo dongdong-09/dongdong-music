@@ -81,6 +81,22 @@ try:
        all(x in err2 for x in ('没有可用的 Python 3 播放环境', 'Python 3.10', 'PATH', '首次运行.bat',
                                '独立环境', r'runtime\rust-backend-python.log')), err2[:260])
 
+    # 场景二 b：是完整包但 python\ 被漏解压/误删。应识别发行清单，不能误诊为“没装系统 Python”。
+    expected = TMP / 'expected-bundle'
+    (expected / 'web').mkdir(parents=True)
+    (expected / 'web' / 'app.js').write_text('// fixture\n', encoding='utf-8')
+    (expected / 'app.py').write_text('# fixture\n', encoding='utf-8')
+    (expected / 'release-manifest.json').write_text('{"pythonBundled": true}\n', encoding='utf-8')
+    env2b = base_env()
+    env2b.pop('DD_PYTHON', None)
+    p2b = run(EXE, [f'--root={expected}', f'--port={free_port()}', f'--worker-port={free_port()}'], expected, env2b)
+    err2b = p2b.stderr.decode('utf-8', errors='replace')
+    ok('完整包缺少 python 文件夹时明确诊断为内置运行时无法启动',
+       p2b.returncode == 1 and '内置 Python 运行环境无法启动' in err2b and '没有可用的 Python 3' not in err2b,
+       err2b[:260])
+    ok('内置运行时缺失的提示指向重新完整解压和 python\\python.exe，而不是要求安装系统 Python',
+       all(x in err2b for x in ('重新下载并完整解压', r'python\python.exe', '安全软件隔离', '首次运行.bat')), err2b[:320])
+
     # 场景三：python.exe 确实能启动，但 app.py 在导入第三方包时崩溃。
     # 这正是上一版漏掉的路径：Rust 的 spawn() 是成功的；必须观察工作进程退出并展示新日志。
     broken = TMP / 'missing-dependency'

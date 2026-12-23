@@ -5,6 +5,14 @@
 
 格式约定：`## 版本号 · 日期`，下面用 `### 分组` 和 `- 条目`。
 
+### 内置便携 Python 与全量锁定依赖（2026-12-24 同版补充，取代下面的首次联网安装流程）
+
+- **用户不再需要安装 Python 或运行依赖安装器**：Windows x64 完整发行 zip 现在自带官方 `python-3.14.11-embed-amd64.zip`（python.org 原包 12,663,205 字节，SHA-256 `52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964`）和 57 个锁定第三方包，解包后约 392 MB。它们位于包内 `python\`，包含 CPython 3.14.11、OpenSSL、sqlite、Playwright 驱动以及 musicdl 的 Node、av/ffmpeg 等原生依赖。用户只需下载一次完整 zip、全部解压缩、直接双击「冬冬音乐.exe」；正常启动不需要系统 Python、pip、管理员权限或联网安装依赖。
+- **新增可重复的内置运行时构建器**：`tools/build_python_runtime.py` 只用标准库下载并校验官方 embeddable 包，按 `tools/requirements-bundled.lock` 安装全部直接/传递依赖（针对 Windows x64、CPython 3.14 的二进制 wheel；只有 `construct==2.8.8` 先构建纯 Python wheel），用内置解释器实际导入关键包，再删除 pip 生成的绝对路径入口包装和字节码，流式扫描全部文件确认没有构建机用户名。输出 `build\python-embed\runtime` 和 `.dd-bundled-runtime.json`，不会复制宿主全局 site-packages，也不会把 pyc 中的构建路径带进发行包。
+- **Rust 启动器优先选用包内运行时**：选择顺序为显式 `DD_PYTHON` → 包内 `python\python.exe` → 首次运行留下的 `.venv\Scripts\python.exe` → PATH。启动后的工作进程、桌面歌词（优先同目录 `pythonw.exe`）与子进程都来自该内置运行时。完整包里的 `首次运行.bat` 降级为可选备用修复：它先调用包内解释器校验，就绪就直接启动、不下载；仅在运行时缺失/损坏时才尝试本机 Python 3.10+ 创建 `.venv`。诊断对话框会区分内置运行时与旧备用环境：包内缺文件/模块时提示重新完整解压并检查隔离，不再要求所有用户先装 Python。
+- **发行打包内置运行时并更新口径**：`tools/make_windows_release.py` 拒绝缺失或清单不完整的内置环境，整目录嵌入 zip，清单记录 `pythonBundled: true`、版本、锁定包数量与源码哈希。README、使用说明、分享说明、`requirements.txt` 和包内 `先看我.txt` 改为“解压后直接双击”；同时如实说明浏览器外壳仍是本机已有 Chrome/Chromium 或 Edge，未内置浏览器，在线功能仍需联网。
+- **真实验收（最终 zip 解压到含中文和空格的目录）**：构建器用内置 Python 3.14.11 实际导入 16 个关键模块，运行时 6,041 个文件、391.68 MB、57 个锁定包。把发行 zip 解压到隔离目录后，把 PATH 缩到只有 Windows 系统目录（不含 Python）、清除 `DD_PYTHON`/`PYTHONPATH`/虚拟环境变量，不带任何参数启动真实「冬冬音乐.exe」：Rust 健康状态为 `worker=ready`、`onlineEngine=go-music-lib`、`goVersion=v1.1.11`、`sources=13`；系统进程的实际可执行文件是解压目录的 `python\python.exe`，另有真实标题为「冬冬音乐」的 Chromium 窗口；经包内运行时搜索返回 3 条结果（周杰伦《稻香》）。经正常退出接口结束后退出码 0、工作进程退出且端口释放。无 `.venv` 时直接启动成功，未运行任何依赖安装；可选「首次运行.bat --no-launch」识别内置环境直接返回 0，不创建 `.venv` 或 pip 缓存。临时把该份测试解压包的 `requests` 改名模拟损坏：真实启动退出码 1，错误为「Python 内置运行环境缺少依赖：requests」并提示重新完整解压/检查隔离，不再要求安装系统 Python。`tools/test_first_run.py` 12 项、`tools/test_launcher_diagnostics.py` 11 项（含内置运行时缺失识别、旧日志隔离、真实原生对话框）、`tools/test_go_rust_entry.py` 17 项通过；诊断测试中用到的临时目录和进程均已清理。
+
 ### 首次运行依赖安装与缺包可见诊断（2026-12-24 同版补充）
 
 - **复现并确认第二条打不开路径**：把完整 zip 解压到隔离目录，Python 指定为一个全新的空虚拟环境（只有标准库，没有 requests/Pillow/musicdl 等）。带界面启动 exe 后，Python 工作进程能 spawn 却在 `app.py` → `kugou_account.py` 导入时以 `ModuleNotFoundError: No module named 'requests'` 退出；Rust 短暂返回 `worker: starting`，未打开浏览器，随即监视到子进程退出并优雅结束，旧版最终退出码为 `0`、无对话框，只有 `runtime/rust-backend-python.log`。上一版只覆盖“python.exe 根本起不来”，没有覆盖这种已启动后缺包崩溃，因此“新电脑缺依赖导致点了没反应”的判断成立。

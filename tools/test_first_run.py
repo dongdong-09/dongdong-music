@@ -5,7 +5,9 @@
 完整联网安装及真实播放器窗口验收记录在 CHANGELOG.md，由临时解压包单独执行。
 """
 import hashlib
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -71,6 +73,33 @@ try:
     stamp.write_text(json.dumps({'schema': 1, 'requirementsSha256': expected}), encoding='utf-8')
     ok('标记存在但导入探针失败时仍判定需要修复',
        first.already_ready(TMP / 'python.exe', {}, stamp, expected) is False)
+
+    # 3) 完整包自带 python/python.exe：就绪时只校验，不创建 .venv、不触发安装。
+    pkg = TMP / 'bundled-pkg'
+    (pkg / 'python').mkdir(parents=True)
+    (pkg / 'web').mkdir()
+    (pkg / 'python' / 'python.exe').write_bytes(b'fixture')
+    (pkg / 'app.py').write_text('# fixture\n', encoding='utf-8')
+    (pkg / 'web' / 'app.js').write_text('// fixture\n', encoding='utf-8')
+    (pkg / 'requirements.txt').write_text('musicdl==2.14.2\n', encoding='utf-8')
+    old_root, old_req = first.ROOT, first.REQUIREMENTS
+    first.ROOT, first.REQUIREMENTS = pkg, pkg / 'requirements.txt'
+    try:
+        probed = []
+        first.dependencies_import = lambda py, env: (probed.append(Path(py)) is None, b'')
+        with contextlib.redirect_stdout(io.StringIO()) as captured:
+            rc = first.main(['--bundled-only', '--no-launch'])
+        ok('完整包内置依赖通过导入校验时直接返回成功，不创建备用虚拟环境',
+           rc == 0 and probed == [pkg / 'python' / 'python.exe'] and not (pkg / '.venv').exists(), f'rc={rc}')
+        ok('内置运行时就绪说明无需安装或联网', '无需安装或联网' in captured.getvalue())
+
+        first.dependencies_import = lambda py, env: (False, b'ImportError fixture')
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = first.main(['--bundled-only', '--no-launch'])
+        ok('内置运行时导入失败时 --bundled-only 提示批处理改用备用修复，不误报成功',
+           rc == 8 and not (pkg / '.venv').exists(), f'rc={rc}')
+    finally:
+        first.ROOT, first.REQUIREMENTS = old_root, old_req
 finally:
     first.dependencies_import = orig_import
     import shutil
