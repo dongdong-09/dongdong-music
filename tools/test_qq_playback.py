@@ -2,8 +2,9 @@
 """QQ 会员音质原生取流回归（隔离 runtime + 纯内存假上游，绝不访问真实 QQ）。
 
 运行：python -X utf8 tools/test_qq_playback.py
-覆盖官方续期字段、zzc 签名、媒体档位、降级实报、试听/非 Range 拒绝、
-invalidq 类别与熔断、凭据域隔离、凭据切换清缓存及应用的完整 Range 代理。
+覆盖官方音乐 LoginServer 续期、轮换凭据持久化、zzc 签名、签名 GetEVkey
+授权、媒体档位、降级实报、试听/非 Range 拒绝、invalidq 类别与熔断、
+凭据域隔离、凭据切换清缓存及应用的完整 Range 代理。
 """
 import json
 import os
@@ -122,11 +123,11 @@ class MemoryUpstream:
             })
             if self.mode == 'renew_fail':
                 # 错误应答故意夹带 musickey/msg；实现不得收下，也不得回显。
-                return FakeResponse(payload={'code': 0, 'req_0': {'code': -1901, 'data': {
+                return FakeResponse(payload={'code': 0, 'req': {'code': -1901, 'data': {
                     'musickey': 'BOGUS_DEFAULT_KEY_MUST_NOT_BE_ACCEPTED', 'msg': UPSTREAM_MSG}}})
             cookies = {'psrf_qqopenid': '', 'psrf_qqrefresh_token': REFRESH, 'psrf_qqaccess_token': ACCESS,
                        'psrf_musickey_createtime': '1700001234', 'psrf_access_token_expiresAt': '0'}
-            return FakeResponse(payload={'code': 0, 'req_0': {'code': 0, 'data': {
+            return FakeResponse(payload={'code': 0, 'req': {'code': 0, 'data': {
                 'musickey': NEW_KEY, 'keyExpiresIn': 3600, 'musickeyCreateTime': 1700001234,
                 'refresh_token': REFRESH2, 'openid': OPENID2}}}, cookies=cookies)
         if 'musics.fcg' in url:
@@ -153,9 +154,9 @@ class MemoryUpstream:
                 return FakeResponse(payload={'code': 0, 'req': {'code': 0, 'data': {
                     'tracks': [{'mid': self.song_mid, 'file': file_info}]}}})
             if self.mode == 'invalidq':
-                return self._encrypted_reply({'code': 0, 'req_1': {'code': 104009, 'data': {
+                return FakeResponse(payload={'code': 0, 'req': {'code': 104009, 'data': {
                     'msg': UPSTREAM_MSG, 'midurlinfo': [{'purl': 'https://ws.stream.qqmusic.qq.com/' + STREAM_SECRET}]}}})
-            names = parsed['req_1']['param']['filename']
+            names = (parsed.get('req') or parsed.get('req_1'))['param']['filename']
             infos = []
             for name in names:
                 tier = next(t for t in qp.TIERS if name.startswith(t.prefix))
@@ -174,8 +175,10 @@ class MemoryUpstream:
                 if self.mode == 'bad_filename':
                     info['filename'] = 'M999unexpected.mp3'
                 infos.append(info)
-            return self._encrypted_reply({'code': 0, 'req_1': {'code': 0, 'data': {
-                'midurlinfo': infos, 'sip': ['https://ws.stream.qqmusic.qq.com/']}}})
+            grant_data = {'midurlinfo': infos, 'sip': ['https://ws.stream.qqmusic.qq.com/']}
+            if encrypted:
+                return self._encrypted_reply({'code': 0, 'req_1': {'code': 0, 'data': grant_data}})
+            return FakeResponse(payload={'code': 0, 'req': {'code': 0, 'data': grant_data}})
         raise AssertionError('unexpected fake endpoint')
 
     def get(self, url, **kw):
@@ -211,35 +214,45 @@ ok('真实续期→权威媒体信息→签名授权→完整流核验才返回�
    and got.get('bitrate_kbps') == 0
    and got.get('category') == 'ok', str({k: got.get(k) for k in ('valid', 'quality', 'category')}))
 renew = up.renew_calls[0]
-ok('续期请求完整携带刷新凭据且不跟随重定向', renew['allow_redirects'] is False
-   and renew['body']['req_0']['method'] == 'QQLogin'
-   and renew['body']['req_0']['param']['refresh_token'] == REFRESH
-   and renew['body']['req_0']['param']['musickey'] == OLD_KEY
-   and renew['body']['req_0']['param']['musicid'] == int(UID)
+renew_body = renew['body']
+renew_param = renew_body['req']['param']
+ok('续期走音乐 LoginServer 而非授权码兑换，登录类型为数值 2 且不跟随重定向', renew['allow_redirects'] is False
+   and renew_body['req']['module'] == 'music.login.LoginServer' and renew_body['req']['method'] == 'Login'
+   and renew_body['comm'] == {'tmeLoginType': 2, 'g_tk': 5381, 'platform': 'yqq', 'ct': 24, 'cv': 0}
+   and type(renew_body['comm']['tmeLoginType']) is int
+   and renew['headers'].get('Content-Type') == 'application/x-www-form-urlencoded'
    and 'psrf_qqrefresh_token' not in renew['headers'].get('Cookie', ''))
+ok('续期请求完整携带当前票据与本账号刷新凭据', renew_param == {
+   'openid': OPENID, 'access_token': ACCESS, 'refresh_token': REFRESH,
+   'expired_in': 1999999999, 'musicid': int(UID), 'musickey': OLD_KEY,
+   'refresh_key': '', 'loginMode': 2})
 ok('续期的新票与轮换凭据进入内存工作集，空 Set-Cookie 不清掉已有字段',
    cli._working.get('qm_keyst') == NEW_KEY and cli._working.get('psrf_qqopenid') == OPENID2
    and cli._working.get('psrf_qqrefresh_token') == REFRESH2
    and cli._working.get('psrf_musickey_createtime') == '1700001234')
-ok('标题接口走签名明文、取链接口走官方 ag-1，顺序与摘要均正确',
-   [c['method'] for c in up.signed_calls] == ['CgiGetTrackInfo', 'GetUrl']
+ok('续期后用签名接口读取权威目录与 EVkey 授权，不再走对同一票据拒绝的旧路由',
+   [c['method'] for c in up.signed_calls] == ['CgiGetTrackInfo', 'CgiGetEVkey']
    and all(c['sign_ok'] for c in up.signed_calls))
 track_call, vkey_call = up.signed_calls
-ok('取链接口使用新票的 Web g_tk、官方 ct/cv 与降序音质文件名', track_call['body']['comm']['authst'] == NEW_KEY
-   and not track_call['encrypted'] and vkey_call['encrypted'] and vkey_call['encoding'] == 'ag-1'
-   and vkey_call['body']['comm']['ct'] == 24 and vkey_call['body']['comm']['cv'] == 4747474
-   and vkey_call['body']['comm']['platform'] == 'yqq.json'
-   and vkey_call['body']['comm']['uin'] == int(UID)
+ok('取链接口用续期后的新票、正确摘要、官方模块和降序音质文件名，不把授权送给错误模块',
+   track_call['body']['comm']['authst'] == NEW_KEY
+   and not track_call['encrypted'] and not vkey_call['encrypted']
+   and vkey_call['body']['comm']['ct'] == 19 and vkey_call['body']['comm']['cv'] == 1859
+   and vkey_call['body']['comm']['uin'] == UID
+   and vkey_call['body']['comm']['authst'] == NEW_KEY
+   and vkey_call['body']['comm']['qqmusic_key'] == NEW_KEY
    and vkey_call['body']['comm']['g_tk'] == qp.hash33(NEW_KEY)
    and vkey_call['body']['comm']['g_tk_new_20200303'] == qp.hash33(NEW_KEY)
-   and 'authst' not in vkey_call['body']['comm']
-   and len(vkey_call['body']['req_1']['param']['guid']) == 10 and vkey_call['body']['req_1']['param']['guid'].isdigit()
-   and vkey_call['body']['req_1']['module'] == 'music.vkey.GetEVkey'
-   and vkey_call['body']['req_1']['param']['filename'] == [
+   and vkey_call['body']['req']['module'] == 'music.vkey.GetEVkey'
+   and vkey_call['body']['req']['method'] == 'CgiGetEVkey'
+   and len(vkey_call['body']['req']['param']['guid']) == 10 and vkey_call['body']['req']['param']['guid'].isdigit()
+   and vkey_call['body']['req']['param']['uin'] == UID
+   and vkey_call['body']['req']['param']['ctx'] == 0
+   and vkey_call['body']['req']['param']['songmid'] == [MID] * 4
+   and vkey_call['body']['req']['param']['songtype'] == [0] * 4
+   and vkey_call['body']['req']['param']['filename'] == [
        'RS01' + MEDIA + '.flac', 'F000' + MEDIA + '.flac', 'M800' + MEDIA + '.mp3', 'M500' + MEDIA + '.mp3']
-   and vkey_call['body']['req_1']['param']['xcdn'] == 1
-   and vkey_call['body']['req_1']['param']['loginflag'] == 1
-   and vkey_call['body']['req_1']['param']['platform'] == '20')
+   )
 wire = track_call['headers'].get('Cookie', '')
 wire_fields = dict(part.split('=', 1) for part in wire.split('; '))
 expected_wire = {
@@ -265,6 +278,15 @@ ok('授权流探测只发 Range，不带登录 Cookie 或引用页之外的账�
 before_renew = len(up.renew_calls)
 got_again = cli.resolve({'id': MID}, synthetic_cookies())
 ok('有效期内复用续期结果，不对每首歌重复刷新', got_again.get('valid') and len(up.renew_calls) == before_renew)
+saved_after_renew = dict(synthetic_cookies(NEW_KEY))
+saved_after_renew.update({'psrf_qqrefresh_token': REFRESH2, 'psrf_qqopenid': OPENID2,
+                          'psrf_musickey_createtime': '1700001234'})
+got_saved = cli.resolve({'id': MID}, saved_after_renew)
+ok('账号文件保存续期新票后，下一次传入新票仍复用同一份有效票据而不重复续期',
+   got_saved.get('valid') and len(up.renew_calls) == before_renew)
+got_stale = cli.resolve({'id': MID}, synthetic_cookies())
+ok('并发调用仍持有换代前快照时，不把同一账号误当换号清缓存或重复续期',
+   got_stale.get('valid') and len(up.renew_calls) == before_renew)
 CLOCK[0] += 3301
 cli.resolve({'id': MID}, synthetic_cookies())
 ok('临近票据到期主动续期', len(up.renew_calls) == before_renew + 1)
@@ -318,10 +340,58 @@ ok('缺失或非法字段不发起网络请求', cli.resolve({'id': '../bad'}, s
    and cli.resolve({'id': MID}, {'uin': UID, 'qm_keyst': 'tiny'}).get('category') == 'credential_missing'
    and not up.signed_calls and not up.renew_calls)
 
+# 续期结果只能从成功应答进入工作集，并在成功后可交给调用方持久化。
+CLOCK[0] += 10000
+persisted = {}
+cli_persist = qp.QQMusicPlayback(clock=lambda: CLOCK[0], transport=lambda: up,
+                                 on_renew=lambda old, new: persisted.update(stale=old, fresh=new))
+got = cli_persist.resolve({'id': MID}, synthetic_cookies())
+fresh_snapshot = persisted.get('fresh') or {}
+ok('成功续期回调收到完整轮换快照，含新票、新刷新凭据与新时间且只含白名单字段',
+   got.get('valid') and fresh_snapshot.get('qm_keyst') == NEW_KEY
+   and fresh_snapshot.get('psrf_qqrefresh_token') == REFRESH2
+   and fresh_snapshot.get('psrf_qqopenid') == OPENID2
+   and fresh_snapshot.get('psrf_musickey_createtime') == '1700001234'
+   and persisted.get('stale', {}).get('qm_keyst') == OLD_KEY
+   and 'x_unrecognized_cookie' not in fresh_snapshot and 'uin_cookie' not in fresh_snapshot)
+before = len(up.renew_calls)
+got2 = cli_persist.resolve({'id': MID}, fresh_snapshot)
+ok('回调保存的新票再次传入时沿用内存票据，不再触发票据续期', got2.get('valid')
+   and cli_persist.renew_count == 1 and len(up.renew_calls) == before)
+cli_persist._on_renew = lambda old, new: (_ for _ in ()).throw(RuntimeError('synthetic persist failure'))
+cli_persist.reset()
+CLOCK[0] += 10000
+got3 = cli_persist.resolve({'id': MID}, synthetic_cookies())
+ok('持久化钩子异常不回滚已经成功的官方续期，也不把凭据异常泄露给用户', got3.get('valid')
+   and got3.get('quality') == 'flac24bit' and cli_persist.renew_count == 2)
+cli_persist._on_renew = None
+
 
 # 4. 应用接线：实时会员确认让 QQ 进入会员音质路径；只有原生完整流才显示档位。
 COOKIES = synthetic_cookies()
 acct = {'qq': {'cookies': COOKIES, 'uin': UID, 'vipType': 'VIP', 'savedAt': 1700000000}}
+(TMP / 'runtime' / 'accounts.json').write_text(json.dumps(acct), encoding='utf-8')
+# 应用持久化只接受同一登录谱系的白名单轮换字段，且不破坏其它账号资料。
+renew_stale = dict(COOKIES)
+renew_fresh = dict(saved_after_renew)
+renew_fresh['x_unknown_response_field'] = 'MUST_NOT_BE_STORED'
+persisted_ok = app.qq_persist_renewed_session(renew_stale, renew_fresh)
+on_disk = json.loads((TMP / 'runtime' / 'accounts.json').read_text(encoding='utf-8'))
+stored_ck = on_disk['qq']['cookies']
+ok('应用回调把轮换后的票据、刷新凭据、开放标识与时间原子写回，并保留原登录时间及无关字段',
+   persisted_ok and stored_ck['qm_keyst'] == NEW_KEY and stored_ck['qqmusic_key'] == NEW_KEY
+   and stored_ck['psrf_qqrefresh_token'] == REFRESH2 and stored_ck['psrf_qqopenid'] == OPENID2
+   and stored_ck['psrf_musickey_createtime'] == '1700001234'
+   and stored_ck.get('uin_cookie') == COOKIES['uin_cookie'] and 'x_unknown_response_field' not in stored_ck
+   and on_disk['qq']['savedAt'] == 1700000000 and on_disk['qq']['vipType'] == 'VIP')
+new_login_stale = dict(renew_stale)
+new_login_fresh = dict(renew_fresh)
+new_login_stale['psrf_qqrefresh_token'] = 'SYNTHETIC_OTHER_ACCOUNT_REFRESH_TOKEN'
+new_login_fresh['psrf_qqrefresh_token'] = REFRESH2
+new_login_fresh['qm_keyst'] = qp._safe_value('SYNTHETIC_OTHER_ACCOUNT_TICKET_MUST_NOT_OVERWRITE')
+ok('迟到的旧续期结果不能覆盖随后重新登录取得的另一条凭据',
+   app.qq_persist_renewed_session(new_login_stale, new_login_fresh) is False
+   and json.loads((TMP / 'runtime' / 'accounts.json').read_text(encoding='utf-8'))['qq']['cookies']['qm_keyst'] == NEW_KEY)
 (TMP / 'runtime' / 'accounts.json').write_text(json.dumps(acct), encoding='utf-8')
 LOGS = []
 app.log = lambda *a, **k: LOGS.append(' '.join(str(x) for x in a))
@@ -422,6 +492,36 @@ try:
        api.get('ok') and api.get('active') and any(x.get('id') == 'QQMusicClient' for x in api.get('sources', []))
        and any(x.get('id') == 'KugouMusicClient' for x in api.get('sources', []))
        and all(x in ('id', 'label') for row in api.get('sources', []) for x in row))
+    # 每日推荐/歌单带原始 mid：点原曲必须直接核验原曲，而不是用歌名重新搜到另一个版本。
+    before_vip, before_ok = int(app._GO_SCHED.get('vip_hits') or 0), int(app._GO_SCHED.get('native_qq_ok') or 0)
+    direct = app._go_reopen_qq_song('合成原曲', '合成歌手', '合成专辑', 239, '', MID)
+    dsid = (direct or {}).get('sid')
+    dsong = app.ST.sessions.get(dsid) if dsid else None
+    ok('QQ 账号原曲按原始 mid 直接取得完整原生会员流，不发起跨源搜索、不丢录音身份',
+       bool(direct) and direct.get('stream') is True and direct.get('source') == 'QQMusicClient'
+       and direct.get('qualityLabel') == 'Hi-Res FLAC' and direct.get('vipQualityVerified') is True
+       and direct.get('sizeBytes') == SIZES['size_hires'] and fake.inspect_calls == []
+       and int(app._GO_SCHED['native_qq_ok']) == before_ok + 1 and int(app._GO_SCHED['vip_hits']) == before_vip + 1
+       and dsong is not None and STREAM_SECRET in (dsong.download_url or '')
+       and STREAM_SECRET not in json.dumps(direct)
+       and all(x not in json.dumps(direct) + '\n'.join(LOGS) for x in (OLD_KEY, NEW_KEY, REFRESH, REFRESH2, ACCESS)))
+    no_media = MemoryUpstream()
+    no_media.reset('invalid_item')
+    old_client = app.QQ_PLAYBACK
+    app.QQ_PLAYBACK = client_for(no_media)
+    failed_direct = app._go_reopen_qq_song('合成原曲', '合成歌手', '合成专辑', 239, '', MID)
+    app.QQ_PLAYBACK = old_client
+    ok('原曲原生授权失败时不冒充会员成功，交回原回退链且不把上游正文写进日志',
+       failed_direct is None and fake.inspect_calls == []
+       and [c['method'] for c in no_media.signed_calls] == ['CgiGetTrackInfo', 'CgiGetEVkey']
+       and all(x not in '\n'.join(LOGS) for x in (UPSTREAM_MSG, OLD_KEY, NEW_KEY, REFRESH, REFRESH2, ACCESS)))
+    account_track = app.qq_track({'name': '合成原曲', 'mid': MID, 'id': 123, 'interval': 239, 'singer': [], 'album': {}})
+    js_source = (ROOT / 'web' / 'app.js').read_text(encoding='utf-8')
+    ok('QQ 账号曲目携带来源标记，前端重新打开和队列升级都保留原始 mid 发给后端',
+       account_track.get('vendor') == 'qq' and account_track.get('mid') == MID
+       and 'body.qqMid = qqMid' in js_source and "t.vendor === 'qq' ? t.mid" in js_source
+       and 'base.qqMid = t.mid' in js_source and 'entry.qqMid = t.mid' in js_source
+       and "qq_mid=body.get('qqMid')" in (ROOT / 'app.py').read_text(encoding='utf-8'))
 
     # 用真实应用的 HTTP 代理验证原生授权流的完整 Range 传递和断流错误脱敏。
     total = SIZES['size_hires']

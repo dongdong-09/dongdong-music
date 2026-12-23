@@ -4600,6 +4600,60 @@ def _go_native_kugou_meta(name, singer, album, duration_s, cover, native):
             'cover': cover, 'extra': extra, 'rank': 0}
 
 
+def _go_reopen_qq_song(name, singer, album, duration_s, origin_cover, qq_mid):
+    """优先用 QQ 账号曲目的原始 mid 取原曲，保留真实录音的身份。
+
+    每日推荐/歌单条目自带官方 mid，但旧链只把歌名交给搜索，选中的同歌名
+    候选可能是其它专辑版本或不可播单曲。这里仍走同一原生校验链：实时会员
+    确认、续期、权威档位、完整 Range；拿不到完整原生流就返回 None 交给
+    原回退链，绝不把普通 sidecar 音频标记为会员档。
+    """
+    src = 'QQMusicClient'
+    mid = str(qq_mid or '')
+    cover = _usable_cover_url(origin_cover)
+    if not _qq_playback._valid_mid(mid) or not qq_cookies():
+        return None
+    active_vip = _go_vip_active()
+    if src not in active_vip:
+        return None
+    meta = {'id': mid, 'vendor': 'qq', 'source': src, 'name': clean_text(name) or '',
+            'singer': clean_text(singer) or '', 'album': clean_text(album) or '',
+            'durationS': int(duration_s or 0), 'cover': cover, 'extra': {}, 'rank': 0}
+    meta = _go_with_vip_quality(meta, src, active_vip)
+    try:
+        native = QQ_PLAYBACK.resolve(meta, qq_cookies() or {})
+    except Exception as err:
+        log(f'  reopen qq native failed: {type(err).__name__}')
+        return None
+    if not (native.get('valid') and not native.get('preview_only')):
+        failure = str(native.get('category') or 'no_grant')
+        with _GO_Q_LOCK:
+            _GO_SCHED['native_qq_failed'] = int(_GO_SCHED.get('native_qq_failed') or 0) + 1
+            _GO_SCHED['native_qq_last'] = failure[:40]
+        log('  qq native resolve: ' + failure[:40])
+        return None
+    with _GO_Q_LOCK:
+        _GO_SCHED['native_qq_ok'] = int(_GO_SCHED.get('native_qq_ok') or 0) + 1
+        _GO_SCHED['native_qq_last'] = str(native.get('quality') or '')[:24]
+    try:
+        sid = nextid('s')
+        if cover:
+            _remember_cover(sid, cover)
+        song = GoTrack(meta, src, native)
+        item = song_to_item(song, src, sid)
+        with _GO_Q_LOCK:
+            _GO_SCHED['resolved'] = int(_GO_SCHED.get('resolved') or 0) + 1
+            if getattr(song, 'vip_quality_verified', False):
+                _GO_SCHED['vip_hits'] = int(_GO_SCHED.get('vip_hits') or 0) + 1
+            _GO_SCHED['last'] = f'{sid}: {src} {song.ext}'
+        log(f'  reopen qq original -> go {SOURCE_LABELS.get(src, src)} {song.ext} {song.file_size}'
+            + (f' [{song.quality_label}]' if getattr(song, 'quality_label', '') else ''))
+        return dict(item)
+    except Exception as err:
+        log(f'  reopen qq native apply failed: {type(err).__name__}')
+        return None
+
+
 def _go_reopen_native_song(name, singer, album, duration_s, origin_cover, native):
     """直接用账号歌单的原生 hash 解析，不再把曲名丢去各平台搜索。
 
@@ -4704,7 +4758,7 @@ def _go_reopen_song(name, singer, duration_s=0, origin_cover=''):
         return 'net', dict(ST.items.get(sid) or item)
 
 
-def reopen_song(name, singer, duration_s=0, preferred_cover='', native=None, album=''):
+def reopen_song(name, singer, duration_s=0, preferred_cover='', native=None, album='', qq_mid=''):
     '''歌单里点一首歌: 本地库有同名同歌手就直接给本地曲目, 否则重新搜音源拿一个新条目。
     返回 (kind, payload): kind='local' -> 曲目 dict; kind='net' -> 搜索条目 dict(照旧 pending/defer 流程)'''
     name = clean_text(name)
@@ -4740,6 +4794,10 @@ def reopen_song(name, singer, duration_s=0, preferred_cover='', native=None, alb
     if hit is not None:
         log(f'  reopen {name!r} -> 本地 {hit.get("file")}')
         return 'local', hit
+    if GO_ENABLED and qq_mid:
+        direct = _go_reopen_qq_song(name, singer, album, duration_s, preferred_cover, qq_mid)
+        if direct is not None:
+            return 'net', direct
     if GO_ENABLED and native:
         direct = _go_reopen_native_song(name, singer, clean_text(album), duration_s, origin_cover, native)
         if direct is not None:
@@ -4922,17 +4980,23 @@ def acct_load():
         return {}
 
 
-def acct_save(d):
-    saved = False
+def _write_accounts(d):
+    """原子写账号文件；调用方负责 ACC_LOCK 与是否需要清除派生状态。"""
     try:
         os.makedirs(RUNTIME_DIR, exist_ok=True)
         tmp = ACCOUNT_PATH + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as fp:
             json.dump(d, fp, ensure_ascii=False, indent=2)
         os.replace(tmp, ACCOUNT_PATH)
-        saved = True
+        return True
     except Exception as e:
         log(f'account: 保存登录态失败 {e}')
+        return False
+
+
+def acct_save(d):
+    with ACC_LOCK:
+        saved = _write_accounts(d)
     if saved:
         # 新的扫码/粘贴/退出都会换票据；丢弃旧票据续期结果与上游拒绝缓存。
         QQ_PLAYBACK.reset()
@@ -4941,6 +5005,58 @@ def acct_save(d):
 
 def qq_cookies():
     return (acct_load().get('qq') or {}).get('cookies') or None
+
+
+# 续期响应可轮换的播放凭据；只更新这些明确字段，不把任意响应键写进账号。
+QQ_RENEWABLE_COOKIE_NAMES = (
+    'qm_keyst', 'qqmusic_key', 'musickey', 'psrf_qqrefresh_token',
+    'psrf_qqaccess_token', 'psrf_qqopenid', 'psrf_qqunionid', 'euin',
+    'psrf_musickey_createtime', 'psrf_access_token_expiresAt', 'refresh_key',
+    'qsid', 'p_skey', 'skey', 'music_ignore_pskey',
+)
+
+
+def qq_persist_renewed_session(stale, fresh):
+    """保存本次官方续期结果，同时防止旧快照或已退出账号被覆盖。
+
+    这是 QQ_PLAYBACK 的成功续期回调，只做原子持久化；不调用会 reset 的
+    acct_save，也不重启在线引擎，避免把刚成功的内存票据立刻清掉。
+    """
+    if not isinstance(stale, dict) or not isinstance(fresh, dict):
+        return False
+    with ACC_LOCK:
+        acct = acct_load()
+        rec = acct.get('qq')
+        if not isinstance(rec, dict) or not isinstance(rec.get('cookies'), dict):
+            return False
+        stored = rec['cookies']
+        def norm_uid(value):
+            raw = str(value or '').strip()
+            return raw[1:] if raw.startswith('o') else raw
+        if not norm_uid(stored.get('uin')) or norm_uid(stored.get('uin')) != norm_uid(stale.get('uin')):
+            return False
+        # 只认这条登录的旧凭据或上次已保存的同一套新凭据；不覆盖新扫码/换号。
+        if stored.get('psrf_qqrefresh_token') not in (
+                stale.get('psrf_qqrefresh_token'), fresh.get('psrf_qqrefresh_token')):
+            return False
+        if stored.get('qm_keyst') not in (stale.get('qm_keyst'), fresh.get('qm_keyst')):
+            return False
+        updated = dict(stored)
+        changed = False
+        for name in QQ_RENEWABLE_COOKIE_NAMES:
+            value = fresh.get(name)
+            if (isinstance(value, str) and value and len(value) <= 2048
+                    and not any(ch in value for ch in '\r\n;\x00')):
+                if updated.get(name) != value:
+                    updated[name] = value
+                    changed = True
+        if not changed:
+            return True
+        rec['cookies'] = updated
+        return _write_accounts(acct)
+
+
+QQ_PLAYBACK._on_renew = qq_persist_renewed_session
 
 
 def qq_uin(ck=None):
@@ -5561,7 +5677,7 @@ def qq_track(x):
             'mid': clean_text(x.get('mid')) or clean_text(x.get('songmid')),
             'songId': int(x.get('id') or x.get('songid') or 0),
             'cover': f'https://y.gtimg.cn/music/photo_new/T002R300x300M000{amid}.jpg' if amid else '',
-            'durationS': int(x.get('interval') or x.get('duration') or 0)}
+            'durationS': int(x.get('interval') or x.get('duration') or 0), 'vendor': 'qq'}
 
 
 def qq_tracks(raw):
@@ -5711,13 +5827,25 @@ def acct_status():
         rec = acct.get(key) or {}
         logged = bool(rec.get('cookies'))
         if logged and key == 'qq':          # QQ 自带轻量 profile 校验, 顺手刷新昵称/头像
-            prof = qq_profile(rec.get('cookies'))
+            # 资料校验只是刷新展示，不是所有平台的总开关。网络/DNS/上游异常时
+            # 若让异常冒到整条 /api/account/status，会把其它平台也一起变成
+            # “状态未知”，前端因而收掉所有登录入口。异常时保留已存账号，
+            # 会员标签只写“校验中”；只有接口明确答出无效资料才清登录态。
+            profile_failed = False
+            try:
+                prof = qq_profile(rec.get('cookies'))
+            except Exception:
+                prof = None
+                profile_failed = True
+                log('account: QQ 在线资料暂不可用，保留本地账号与其它平台状态')
             if prof:
                 rec = {**rec, **{f: prof.get(f) for f in ('nickname', 'avatar', 'vipType')}}
                 member = qq_membership(rec.get('cookies') or {})
                 # 旧个人主页的 vipType 可能对会员返回 0；会员身份只认实时
                 # VipLogin 应答。探测暂不可用时明确显示校验中，不冒称普通账号。
                 rec = {**rec, 'vipType': _qq_vip_display(member)}
+            elif profile_failed:
+                rec = {**rec, 'vipType': '会员权益校验中'}
             else:
                 logged = False
         if logged and key == 'kugou' and _kugou_account.official_session_ready(rec.get('cookies') or {}):
@@ -7564,7 +7692,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/reopen':
                 kind, payload = reopen_song(body.get('name'), body.get('singer'), body.get('durationS'),
                                             body.get('cover') or body.get('coverUrl') or '',
-                                            body.get('play'), body.get('album') or '')
+                                            body.get('play'), body.get('album') or '',
+                                            qq_mid=body.get('qqMid') or '')
                 if kind == 'local':
                     return self._json({'ok': True, 'kind': 'local', 'item': payload})
                 if kind == 'net':

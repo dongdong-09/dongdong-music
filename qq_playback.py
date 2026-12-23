@@ -2,9 +2,10 @@
 """QQ 音乐登录态的原生点播适配器（只在内存中持有票据）。
 
 职责严格限制在取流：
-  * 用账号已有的 QQ 互联刷新凭据向官方 Web 接口续期；
+  * 用账号已有的 QQ 音乐刷新凭据向官方 LoginServer 续期；
   * 用续期后的票据读取曲目权威媒体标识、各档真实文件字节数；
-  * 请求官方 Vkey 授权，只在拿到非空链接且经 Range 验证为完整文件时放行；
+  * 用续期后的票据走官方签名 Vkey 接口，只在拿到非空链接且经 Range
+    验证为完整文件时放行；
   * 失败只返回固定的错误类别，不返回上游正文、票据、链接或带签名的请求。
 
 它不参加会员身份展示，不判断账号“应不应该”有权益，也不伪造播放授权。
@@ -25,7 +26,9 @@ from urllib.parse import urljoin, urlsplit
 from Crypto.Cipher import AES
 
 
-WEB_RENEW_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg?format=json'
+# 续期必须走音乐登录态自己的 LoginServer，而不是授权码兑换的 QQLogin。
+# 后者也会返回 Q_H_L_ 票，但换来的票过不了播放授权（104009/10006）。
+WEB_RENEW_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg'
 SIGNED_URL = 'https://u.y.qq.com/cgi-bin/musics.fcg'
 CGI_URL = 'https://u6.y.qq.com/cgi-bin/musics.fcg'
 STREAM_FALLBACK_BASE = 'https://ws.stream.qqmusic.qq.com/'
@@ -332,12 +335,16 @@ def failure_text(category):
 class QQMusicPlayback:
     """一个有界内存缓存的原生取流客户端；不写磁盘、不读取浏览器。"""
 
-    def __init__(self, *, clock=None, transport=None, allowed_stream_hosts=None):
+    def __init__(self, *, clock=None, transport=None, allowed_stream_hosts=None, on_renew=None):
         self._clock = clock or time.time
         self._transport = transport or self._new_transport
         self._allowed_hosts = tuple(allowed_stream_hosts or ())
+        # 可选持久化钩子；只在官方明确续期成功后收到旧/新 Cookie 快照。
+        # 钩子不得 reset 本实例，异常也不能把已经成功的续期变成播放失败。
+        self._on_renew = on_renew
         self._lock = threading.RLock()
         self._source_fingerprint = ''
+        self._lineage_fingerprints = set()
         self._working = {}
         self._expires_at = 0.0
         self._rejected_until = 0.0
@@ -355,6 +362,7 @@ class QQMusicPlayback:
         """登录、退出、粘贴新 Cookie 或切换账号时清掉全部派生状态。"""
         with self._lock:
             self._source_fingerprint = ''
+            self._lineage_fingerprints.clear()
             self._working = {}
             self._expires_at = 0.0
             self._rejected_until = 0.0
@@ -423,29 +431,42 @@ class QQMusicPlayback:
         return value
 
     def _renew(self, base, uid, token, now):
-        """用账号自己的 QQ 互联刷新凭据向官方续期。失败保留原票据尝试一次只读取流。"""
+        """用音乐账号的 refresh_token 走官方续期，生成当前可播放的新票据。
+
+        QQConnectLogin.LoginServer/QQLogin 是授权码兑换；用刷新凭据误调它虽会
+        返回一张 Q_H_L_ 票，却不能通过播放授权。音乐登录态的正式续期入口是
+        music.login.LoginServer/Login，并需带数值型 tmeLoginType=2、当前
+        musickey/openid/access_token 和 refresh_token。失败只留类别，仍允许
+        用尚未过期的旧票尝试；绝不把错误应答里夹带的字段收进工作集。
+        """
         session = self._session()
+        openid = _safe_value(str(base.get('psrf_qqopenid') or ''))
+        refresh_token = _safe_value(str(base.get('psrf_qqrefresh_token') or ''))
+        access_token = _safe_value(str(base.get('psrf_qqaccess_token') or ''))
+        if not (openid and refresh_token and access_token):
+            raise PlaybackFailure('credential_refresh_failed')
         param = {
-            'onlyNeedAccessToken': 0, 'forceRefreshToken': 0,
-            'psrf_qqopenid': str(base.get('psrf_qqopenid') or ''),
-            'refresh_token': str(base.get('psrf_qqrefresh_token') or ''),
-            'access_token': str(base.get('psrf_qqaccess_token') or ''),
-            'expired_at': _int(base.get('psrf_access_token_expiresAt')),
-            'musicid': _int(uid), 'musickey': token,
-            'musickeyCreateTime': _int(base.get('psrf_musickey_createtime')),
-            'unionid': str(base.get('psrf_qqunionid') or ''),
-            'str_musicid': uid, 'encryptUin': str(base.get('euin') or ''),
+            'openid': openid,
+            'access_token': access_token,
+            'refresh_token': refresh_token,
+            'expired_in': _int(base.get('psrf_access_token_expiresAt')),
+            'musicid': _int(uid),
+            'musickey': token,
+            'refresh_key': '',
+            'loginMode': 2,
         }
         body = {
-            'comm': {'uin': uid, 'format': 'json', 'ct': 24, 'cv': 0, 'tmeLoginType': '2'},
-            'req_0': {'module': 'QQConnectLogin.LoginServer', 'method': 'QQLogin', 'param': param},
+            'comm': {'tmeLoginType': 2, 'g_tk': 5381, 'platform': 'yqq', 'ct': 24, 'cv': 0},
+            'req': {'module': 'music.login.LoginServer', 'method': 'Login', 'param': param},
         }
         try:
-            response = session.post(WEB_RENEW_URL, data=json.dumps(body, separators=(',', ':')).encode('utf-8'),
-                                    headers={**HEADERS, 'Content-Type': 'application/json'},
-                                    timeout=(5, 12), allow_redirects=False)
+            response = session.post(
+                WEB_RENEW_URL, data=json.dumps(body, separators=(',', ':')).encode('utf-8'),
+                headers={**HEADERS, 'Content-Type': 'application/x-www-form-urlencoded'},
+                timeout=(5, 12), allow_redirects=False)
             value = self._json(response)
-            block = value.get('req_0') if isinstance(value.get('req_0'), dict) else {}
+            block = value.get('req') if isinstance(value.get('req'), dict) else (
+                value.get('req_0') if isinstance(value.get('req_0'), dict) else {})
             data = block.get('data') if isinstance(block.get('data'), dict) else {}
             new_token = data.get('musickey') if isinstance(data.get('musickey'), str) else ''
             top_code, node_code = _code(value.get('code')), _code(block.get('code'))
@@ -488,6 +509,13 @@ class QQMusicPlayback:
             self._working = updated
             self._expires_at = now + max(60.0, min(float(ttl) - 300.0, 3 * 24 * 3600.0))
             self.renew_count += 1
+            if callable(self._on_renew):
+                try:
+                    safe_fresh = {key: value for key, value in updated.items()
+                                  if key in _WIRE_COOKIE_NAMES or key == 'refresh_key'}
+                    self._on_renew(dict(base), safe_fresh)
+                except Exception:
+                    pass
         except PlaybackFailure as err:
             if err.category not in ('credential_refresh_failed',):
                 # 网络类续期失败不是“票据无效”，不拿它给账号下结论。
@@ -672,8 +700,22 @@ class QQMusicPlayback:
             fingerprint = self._fingerprint(uid, token)
             with self._lock:
                 if fingerprint != self._source_fingerprint:
-                    self.reset()
-                    self._source_fingerprint = fingerprint
+                    # 续期成功后账号文件会保存新票；下一次调用传入的是同一登录
+                    # 谱系的新票（或轮换后的 refresh_token），不能把它当换号清掉
+                    # 刚取得的有效票据、又重新续期一次。
+                    derived = set(self._lineage_fingerprints)
+                    if self._working:
+                        for name in ('qm_keyst', 'psrf_qqrefresh_token'):
+                            value = _safe_value(str(self._working.get(name) or ''))
+                            if value:
+                                derived.add(self._fingerprint(uid, value))
+                    if fingerprint in derived:
+                        self._source_fingerprint = fingerprint
+                        self._lineage_fingerprints.add(fingerprint)
+                    else:
+                        self.reset()
+                        self._source_fingerprint = fingerprint
+                        self._lineage_fingerprints.add(fingerprint)
                 if started < self._rejected_until:
                     return {'valid': False, 'native_qq': True, 'category': self._rejected_category,
                             'reason': self._rejected_category}
@@ -713,11 +755,13 @@ class QQMusicPlayback:
         if not rungs:
             raise PlaybackFailure('metadata_missing')
         guid = self._device_guid(uid)
-        data = self._encrypted(
-            uid, token, 'music.vkey.GetEVkey', 'GetUrl',
-            {'guid': guid, 'filename': names, 'uin': uid, 'loginflag': 1,
-             'platform': '20', 'xcdn': 1,
-             'songmid': [song_mid] * len(names), 'songtype': [0] * len(names)},
+        # 正确续期后的新式票可由官方签名 GetEVkey/CgiGetEVkey 直接授权。
+        # 实测同一新票走 ag-1 的 GetUrl 只回空 data/10006，而这里逐档返回
+        # result=0 和非空 purl，并由下面的全长 Range 校验确认是整曲。
+        data = self._signed(
+            uid, token, 'music.vkey.GetEVkey', 'CgiGetEVkey',
+            {'uin': uid, 'filename': names, 'guid': guid,
+             'songmid': [song_mid] * len(names), 'songtype': [0] * len(names), 'ctx': 0},
             started, cookies=active)
         infos = data.get('midurlinfo')
         if not isinstance(infos, list) or len(infos) != len(rungs):
