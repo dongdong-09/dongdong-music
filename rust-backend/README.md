@@ -37,7 +37,7 @@ Rust 接管公开 HTTP 入口、静态页面、本地配置/歌单/媒体热路�
 - Rust 自动用当前 Python 启动 `app.py --port=<内部空闲端口> --ui-port=<公开端口>`；默认尝试 `18765`，被占用向后找空闲端口，只绑定 `127.0.0.1`。桌面模式下工作进程不传 `--no-window --no-tray`，而是把托盘、原生关窗隐藏守卫和 Chromium 窗口指向 Rust 公开端口，所以原有关窗续播、歌词、托盘功能继续可用。
 - 兼容工作进程只承接未迁移的接口，Rust 正向转发并流式返回响应，不把音频/大响应读进内存。浏览器、API 客户端和桌面歌词都连接公开的 Rust 端口。
 - 再次启动会先探测本机已有 Rust 实例（`engine=rust`），只通过本地 `/api/tray/action` 唤回窗口后退出；不会拉起第二套进程。若已有实例的兼容进程尚在启动，新进程也直接退出而不再绑定第二个端口。
-- 退出：托盘右键「退出冬冬音乐」、双击 `停止 冬冬音乐.bat`，或 `POST http://127.0.0.1:8765/api/shutdown`。Rust 等兼容进程执行关窗/收托盘后结束；若从托盘退出的是兼容宿主，Rust 监听自己 `Child` 的退出并随之关闭，不留下只监听的空壳。
+- 退出：托盘右键「退出冬冬音乐」、双击 `停止 冬冬音乐.bat`，或 `POST http://127.0.0.1:8765/api/shutdown`。Rust 等兼容进程执行关窗/收托盘后结束；若从托盘退出的是兼容宿主，Rust 监听自己 `Child` 的退出并随之关闭，不留下只监听的空壳。**退出语义（2026-12-25 修复）**：`/api/shutdown` 置主动关闭标志；Python 托盘/空闲路径直接 `os._exit(0)`，不经过该 API。监视器同时检查 `ExitStatus::success()`，退出码 0 按正常结束安静收尾并返回 0，只有非零/异常或启动失败才诊断；回归见 `tools/test_launcher_diagnostics.py` 的 clean-worker-exit 场景。
 - Windows 上用 Job Object（`KILL_ON_JOB_CLOSE`）托管自己拉起的兼容进程：即使 Rust 被强制结束，系统也会在其句柄关闭时回收该工作进程及其子进程。
 - 自动测试/基准须传 `--no-shell`，它才以 `--no-window --no-tray` 起内部进程，不弹窗、不挂托盘。Python 不在 PATH 时可设 `DD_PYTHON` 指向解释器，默认使用 `python -X utf8`。
 

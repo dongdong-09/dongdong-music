@@ -120,6 +120,28 @@ try:
     ok('只分析本次新增日志，旧次运行的 requests/其他报错不会张冠李戴',
        'stale_old_dependency' not in err3 and 'stale_old_dependency' not in out3)
 
+    # 场景三 b：托盘退出/空闲退出由 Python 直接 os._exit(0)，不会调用 Rust 的
+    # /api/shutdown。0 是正常结束，不能因为没提前置 intentional 就误报“意外退出”。
+    # 这里用真实启动器拉起一个只以 0 退出的最小工作进程，不依赖托盘桌面。
+    clean = TMP / 'clean-worker-exit'
+    (clean / 'web').mkdir(parents=True)
+    (clean / 'runtime').mkdir()
+    (clean / 'web' / 'app.js').write_text('// fixture\n', encoding='utf-8')
+    (clean / 'app.py').write_text(
+        "import os, time\nprint('fixture: intentional tray-style exit', flush=True)\n"
+        "time.sleep(1.2)\nos._exit(0)\n", encoding='utf-8')
+    env3b = base_env()
+    env3b['DD_PYTHON'] = sys.executable
+    p3b = run(EXE, [f'--root={clean}', f'--port={free_port()}', f'--worker-port={free_port()}'], clean, env3b)
+    out3b = p3b.stdout.decode('utf-8', errors='replace')
+    err3b = p3b.stderr.decode('utf-8', errors='replace')
+    ok('工作进程未经 /api/shutdown 直接以退出码 0 结束时，启动器安静返回 0，不误报意外退出',
+       p3b.returncode == 0 and 'Rust 后端已停止' in out3b and not err3b.strip(),
+       f'rc={p3b.returncode}, stderr={err3b[:180]!r}')
+    ok('正常结束输出不进入“启动失败/运行中意外退出”诊断路径',
+       all(x not in out3b + err3b for x in ('启动失败', '无法启动', '运行中意外退出')),
+       out3b.strip().splitlines()[-1] if out3b.strip() else '(no stdout)')
+
     # 场景四：不加自动化开关时，缺依赖必须留下真实可见的原生对话框，而不是只写 stderr。
     import ctypes
     from ctypes import wintypes

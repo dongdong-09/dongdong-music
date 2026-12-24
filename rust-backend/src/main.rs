@@ -627,21 +627,27 @@ async fn run() -> Result<(), String> {
         let watched_log = runtime.join("rust-backend-python.log");
         tokio::spawn(async move {
             loop {
-                let exited: Option<String> = match watched.lock() {
+                let exited: Option<(String, bool)> = match watched.lock() {
                     Ok(mut slot) => match slot.as_mut() {
                         Some(proc) => match proc.try_wait() {
-                            Ok(Some(status)) => Some(status.to_string()),
+                            Ok(Some(status)) => Some((status.to_string(), status.success())),
                             Ok(None) => None,
-                            Err(e) => Some(e.to_string()),
+                            Err(e) => Some((e.to_string(), false)),
                         },
-                        None => Some("工作进程句柄已不存在".into()),
+                        None => Some(("工作进程句柄已不存在".into(), false)),
                     },
-                    Err(_) => Some("无法读取工作进程状态".into()),
+                    Err(_) => Some(("无法读取工作进程状态".into(), false)),
                 };
-                if let Some(status) = exited {
-                    // 托盘退出或 /api/shutdown 是用户主动结束：不应在退出后再弹失败框。
+                if let Some((status, clean_exit)) = exited {
+                    // 两种正常结束都不应再弹失败框：
+                    // 1. /api/shutdown 已让 Rust 进入主动关闭（intentional）。
+                    // 2. 托盘「退出冬冬音乐」或空闲退出在 Python 侧走 os._exit(0)，
+                    //    没经过 Rust 的 HTTP 接口；退出码 0 本身就是成功，必须按
+                    //    ExitStatus::success() 判断，不能只看 intentional。
+                    // 仅非零/异常退出才诊断为意外失败；两种正常结束都由下面通知
+                    // Rust 优雅停止并返回 0。
                     let intentional = *shutdown_on_exit.borrow();
-                    if !intentional {
+                    if !intentional && !clean_exit {
                         let started = watched_ready.load(Ordering::Relaxed) == 1;
                         let mut message = diagnose_worker_exit(
                             &watched_root,
