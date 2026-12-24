@@ -1,6 +1,6 @@
 # 冬冬音乐
 
-> **2026-12-24 · v1.5.3 最新修正：扫码二维码库及其它运行资源已全部内置。** 用户实机截图显示酷狗扫码报“本机画不出二维码（缺 qrcode 库）”：旧包虽已内置 Python，但二维码库是登录时才懒加载，既不在依赖锁里，启动探针也没有实际画码，因而漏检。现在完整包内置 **qrcode 8.3.1、numpy 2.5.5、Pillow 与 59 个锁定依赖**，并随包放入由包内 Playwright 驱动匹配的 **Chromium**；窗口与 QQ 官方网页授权优先用包内浏览器，源码运行才回退本机浏览器。构建探针会实际用内置解释器生成酷狗二维码、编码并读回 PNG、执行 numpy 运算、启动内置 Chromium 打开页面，打包器再核对清单、浏览器文件与完整 zip。**最终发行包仍只上传一个完整 zip；本轮验收、实际大小与 SHA-256 见 GitHub Release 与 [CHANGELOG.md](CHANGELOG.md) 顶部。**
+> **2026-12-24 · v1.5.3 最新发行：按体积拆为完整版与精简版，两个包都已修复扫码缺库。** 用户实机截图显示酷狗扫码报“本机画不出二维码（缺 qrcode 库）”。现在**两种包都内置 qrcode 8.3.1、numpy 2.5.5、Pillow、官方便携 Python 3.14.11 与共 59 个锁定依赖**，登录二维码、DXT 贴图解码都不再依赖本机 Python 包。区别只在浏览器：**完整版**约 505 MiB，另带匹配的完整 Chromium，解压即用、不要求预装浏览器；**精简版**约 178 MiB，只省掉 `python\playwright-browsers\`，窗口与 QQ 官方网页授权改用本机已有 Chrome/Chromium/Edge。两个 zip 解压后分别是 `dongdong-music-1.5.3-full` 与 `dongdong-music-1.5.3-slim`，不要混包；按需下载其中一个。构建器仍实际画码、运行 numpy、启动内置 Chromium；最终资产大小、SHA-256 与两种包的真实验收见 GitHub Release 与 [CHANGELOG.md](CHANGELOG.md) 顶部。
 
 > **2026-12-23 · v1.5.3 最新修正：QQ 音乐会员档回退已修，取代下方旧取流记录。** 真正根因是续期走了授权码兑换式旧接口，得到的票不能用于生产取流。现在续期改走官方音乐会话 `music.login.LoginServer/Login`，正确新票走带签名的 `music.vkey.GetEVkey/CgiGetEVkey`；只有账号实际授权、长度与完整流校验通过的档位才显示蓝色标签。每日推荐/账号曲目从前端到后端保留原始 QQ mid，原生失败才诚实回退，且回退项不再每 3 秒重开；新票轮换字段原子写回，播放不重启。**当前实际账号验证：** 重启后真实应用用续期票直接取得无损 FLAC／高品质 320K 并实际通过自身代理播放；一首 63,793,591 字节的无损流经 `/api/stream` 完整读取且长度吻合，实际界面点播已推进并显示无损标签。不同曲目权益不同，原曲被上游拒绝者仍回退且不冒充会员档。回归见 [CHANGELOG.md](CHANGELOG.md) 顶部最新条目；下方「加密取流已完整播通」及 40／209 项是已被本轮生产复现否定的旧试验记录，不再代表当前实现。
 
@@ -9,7 +9,7 @@
 > Windows 上把自己攒的音乐客户端 —— 一个用 Chromium 内核窗口当外壳的本地网页播放器，在线搜索与解析已改为接入 go-music-dl。
 > 搜索、试听、下载、看歌词、收藏歌单；关闭窗口后音乐继续在后台播放，点托盘就把原来的播放器叫回来。
 
-**Windows x64** · **当前默认：Rust 入口 + Chromium 窗口 + Python 兼容进程 + go-music-lib 在线引擎** · **版本 1.5.3（2026-12-22）** · **仅限非商业使用** · **完整包内置便携 Python 3.14.11、59 个锁定依赖与 Chromium，解压即用**；源码环境使用本机 Python 依赖与 Chrome/Chromium（回退 Edge）
+**Windows x64** · **当前默认：Rust 入口 + Chromium 窗口 + Python 兼容进程 + go-music-lib 在线引擎** · **版本 1.5.3（2026-12-22）** · **仅限非商业使用** · **两种发行包都内置便携 Python 3.14.11 与 59 个锁定依赖；完整版另内置 Chromium，精简版使用本机 Chrome/Chromium/Edge**；源码环境使用本机 Python 依赖与浏览器
 
 > **2026-12-22 · v1.5.3 补充：QQ 音乐会员身份与原生音质取流。** 账号页现在实时查询 QQ 音乐 VipLogin 会员身份，扫码和手动 Cookie 登录按同一结果保存标签；缓存按票据摘要隔离、120 秒过期，未知显示「会员权益校验中」，不再把实际会员显示成普通账号。身份明确且本应用有登录票据时，QQ 才会进入会员优先流程，并由新增的原生取流器用自己的官方续票、签名取链接口逐档协商；只有拿到非空授权且通过全长 Range 核验的整曲才显示实际档位（Hi-Res FLAC / 无损 FLAC / 高品质 320K / 标准 128K），失败或试听绝不会冒充会员音质，仍按原安全回退播放。**历史真号边界：当时本机旧登录态经官方续期仍被播放服务以 104009 拒票；该限制已由下方 2026-12-23 的官方新会话加密取流与真实完整播通记录补全。** 升级重启即可加载修复；原账号文件不会被本次取流主动改写，也不会自动替你退出登录。同时修复扫码错误应答被误收及刷新/身份字段漏存，换票日志不再输出原始应答和令牌。
 
@@ -138,9 +138,16 @@
 
 ### 下载发行版（Windows x64）
 
-到 [GitHub Releases v1.5.3](https://github.com/dongdong-09/dongdong-music/releases/tag/v1.5.3) **只下载完整包 `dongdong-music-1.5.3-x64-exe.zip`**。右键「全部解压缩」到可写的普通文件夹，进入解压出的 `dongdong-music-1.5.3` 文件夹，确认 `冬冬音乐.exe` 旁边有 `python\python.exe`、`app.py`、`web`、`build`、`vendor` 等完整文件，然后**直接双击「冬冬音乐.exe」**（或「启动 冬冬音乐.bat」）。不需要安装 Python、pip、第三方依赖或浏览器，不需要运行「首次运行.bat」，也不用联网做首次安装；启动和打开界面不联网，在线搜歌/播放/登录时才需要网络。不要直接在压缩包预览窗口里双击 exe，也不要只复制 exe 到桌面。停止用「停止 冬冬音乐.bat」或托盘右键退出。首次启动会创建自己的 `runtime` 和下载目录。
+到 [GitHub Releases v1.5.3](https://github.com/dongdong-09/dongdong-music/releases/tag/v1.5.3) 从两种完整包中**按需选一个下载**（不要只复制 exe，也不需要两个都装）：
 
-发行 zip 自带官方便携 Python 3.14.11、全部 59 个锁定运行依赖（`build\python-embed\runtime` 产物，包内目录 `python\`；含 qrcode、numpy、Pillow、Playwright、Node 驱动、ffmpeg/av）、匹配的完整 Chromium（`python\playwright-browsers\chromium-*\chrome-win64\chrome.exe`）、Rust 主程序、Python 兼容进程源码及官方 go-music-dl，是**只需下载一次、解压后不依赖本机 Python 或浏览器的完整运行环境**；只有这个 zip 需要下载。启动选择顺序为 `DD_PYTHON`（调试/专用解释器覆盖）→ 包内 `python\python.exe` → 备用 `.venv\Scripts\python.exe` → PATH。默认窗口和 QQ 官方网页授权优先使用包内 Chromium；`DD_BROWSER`/`DD_MUSIC_BROWSER_EXE` 可显式覆盖，源码环境或旧包才回退本机 Chrome/Chromium/Edge。内置运行时是便携目录 + Rust 外壳，不是单文件 PyInstaller exe；请保留整个文件夹。若文件缺失或损坏，程序显示中文「无法启动」提示，通常重新下载并完整解压即可；「首次运行.bat」只保留作可选备用修复，内置运行时正常时不会安装任何东西。在线搜索、播放、下载和登录仍需联网，这是在线功能本身所需。
+| 选哪个 | 内容 | 适合谁 |
+| --- | --- | --- |
+| **完整版** `dongdong-music-1.5.3-x64-full.zip`，约 505 MiB | 内置 Python 3.14.11、59 个依赖、**完整 Chromium** 与全部程序文件；解压根目录 `dongdong-music-1.5.3-full` | 想解压即用、电脑没有预装 Chrome/Edge，或不希望依赖系统浏览器 |
+| **精简版** `dongdong-music-1.5.3-x64-slim.zip`，约 178 MiB | 同样内置 Python 3.14.11、59 个依赖和全部程序文件，只剔除 `python\playwright-browsers\`；解压根目录 `dongdong-music-1.5.3-slim` | 电脑已有 Chrome/Chromium/Edge，希望少占约 691 MiB 磁盘和约 327 MiB 下载量 |
+
+两个包都只需右键「全部解压缩」到可写的普通文件夹，进入各自的解压根目录，确认 `冬冬音乐.exe` 旁边有 `python\python.exe`、`app.py`、`web`、`build`、`vendor` 等完整文件，然后**直接双击「冬冬音乐.exe」**（或「启动 冬冬音乐.bat」）。都不需要安装 Python、pip、第三方依赖，不需要运行「首次运行.bat」，也不用联网做首次安装；启动、打开界面、画登录二维码不联网安装组件，在线搜歌/播放/登录时才需要网络。不要直接在压缩包预览窗口里双击 exe，也不要只复制 exe 到桌面。停止用「停止 冬冬音乐.bat」或托盘右键退出。首次启动会创建自己的 `runtime` 和下载目录。
+
+两种包的 `python\` 都是 `build\python-embed\runtime` 的受控发行：官方 Windows x64 便携 Python 3.14.11、59 个锁定运行依赖（含 qrcode、numpy、Pillow、Playwright、Node 驱动、ffmpeg/av），以及 Rust 主程序、Python 兼容进程源码、官方 go-music-dl。完整版额外带 `python\playwright-browsers\chromium-1260\chrome-win64\chrome.exe`；精简版明确不含该目录，启动器和窗口回退逻辑使用本机 Google Chrome、Chromium 或 Microsoft Edge，QQ 官方网页授权也由包内 Playwright 驱动同一类本机浏览器，不会联网下载浏览器。启动选择顺序为 `DD_PYTHON`（调试/专用解释器覆盖）→ 包内 `python\python.exe` → 备用 `.venv\Scripts\python.exe` → PATH；`DD_BROWSER`/`DD_MUSIC_BROWSER_EXE` 可显式覆盖浏览器。内置运行时是便携目录 + Rust 外壳，不是单文件 PyInstaller exe；请保留整个文件夹。若文件缺失或损坏，程序显示中文「无法启动」提示，通常重新下载并完整解压对应版本即可；「首次运行.bat」只保留作可选备用修复，内置运行时正常时不会安装任何东西。在线搜索、播放、下载和登录仍需联网。
 
 ### 直接使用（当前默认 Rust 入口）
 
@@ -151,7 +158,7 @@
 3. 彻底退出：托盘右键「退出冬冬音乐」，或双击 `停止 冬冬音乐.bat`。Rust 与它自己的兼容工作进程、播放器窗口会一起退出。
 4. 用普通浏览器手动打开时，地址是 **<http://127.0.0.1:8765/>**；`/api/health` 的 `engine` 应为 `rust`。
 
-上面的本机源码工作目录沿用已有 Python 环境和本机 Chrome；**发给别人的完整发行 zip 已在包内自带 Python、全部依赖和 Chromium**，不依赖这台机器的 `.venv`、全局 site-packages 或浏览器。Rust 站在公开入口，在线搜索/解析仍会经过兼容进程和第三方网络。纯 Rust 本地核心可用 `dd-music-rs.exe --no-worker --no-shell`，但它不含在线音乐能力。
+上面的本机源码工作目录沿用已有 Python 环境和本机 Chrome；**完整版发行 zip 自带 Python、全部依赖和 Chromium**，不依赖这台机器的 `.venv`、全局 site-packages 或浏览器；**精简版自带 Python 和全部依赖，但有意使用目标机浏览器**。Rust 站在公开入口，在线搜索/解析仍会经过兼容进程和第三方网络。纯 Rust 本地核心可用 `dd-music-rs.exe --no-worker --no-shell`，但它不含在线音乐能力。
 
 Chromium 是默认窗口外壳；源码环境没有内置浏览器时使用本机 Google Chrome/Chromium，再缺省才回退 Microsoft Edge。发行包自带便携运行时和 Chromium、后续可直接双击 exe；需要重新构建 Rust 时看 [Rust 后端说明](rust-backend/README.md)。
 

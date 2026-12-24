@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 import app
 import build_python_runtime as runtime_builder
+import make_windows_release as release_builder
 import qq_web_login
 import we_pkg
 from PIL import Image
@@ -64,6 +65,30 @@ try:
     direct = (ROOT / 'requirements.txt').read_text(encoding='utf-8')
     ok('源码/备用修复直接依赖包含二维码与 Wallpaper Engine 加速库',
        'qrcode' in direct and 'numpy' in direct and 'playwright' in direct)
+    full_zip, full_root = release_builder.archive_names('1.5.3', 'full')
+    slim_zip, slim_root = release_builder.archive_names('1.5.3', 'slim')
+    ok('双发行包名称与解压根目录明确分开，避免混包',
+       full_zip == 'dongdong-music-1.5.3-x64-full.zip' and slim_zip == 'dongdong-music-1.5.3-x64-slim.zip'
+       and full_root == 'dongdong-music-1.5.3-full' and slim_root == 'dongdong-music-1.5.3-slim'
+       and full_root != slim_root)
+    fake_runtime = TMP / 'fake-runtime'
+    make_fake_browser(fake_runtime)
+    for pkg in ('qrcode', 'numpy'):
+        p = fake_runtime / 'Lib' / 'site-packages' / pkg / '__init__.py'
+        p.parent.mkdir(parents=True)
+        p.write_text('# synthetic runtime fixture\n', encoding='utf-8')
+    slim_payload = TMP / 'fake-runtime-slim'
+    shutil.copytree(fake_runtime, slim_payload, ignore=release_builder.runtime_copy_ignore('slim'))
+    ok('精简版只剔除浏览器，仍保留 qrcode、numpy 与 Python 运行时',
+       not (slim_payload / 'python' / 'playwright-browsers').exists()
+       and all((slim_payload / 'Lib' / 'site-packages' / pkg / '__init__.py').is_file() for pkg in ('qrcode', 'numpy')))
+    slim_text = release_builder.render_quickstart('1.5.3', 'slim')
+    full_text = release_builder.render_quickstart('1.5.3', 'full')
+    ok('两版包内先看我说明各自标明浏览器策略与正确压缩包',
+       '@' not in slim_text and slim_zip in slim_text and slim_root in slim_text
+       and '本包：精简版 · 不含 Chromium，需要本机已有 Chrome/Chromium/Edge' in slim_text
+       and full_zip in full_text and '本包：完整版 · 内置 Chromium，无需预装浏览器' in full_text
+       and '两个都下载' in slim_text)
 
     marker_path = ROOT / 'build' / 'python-embed' / 'runtime' / '.dd-bundled-runtime.json'
     if marker_path.is_file():

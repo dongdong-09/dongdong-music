@@ -5,6 +5,13 @@
 
 格式约定：`## 版本号 · 日期`，下面用 `### 分组` 和 `- 条目`。
 
+### 发行拆分为完整版与精简版：共用 59 包运行时，按需选择浏览器（2026-12-24 同版更新，取代上方“只上传一个 zip”的发行口径）
+
+- **完整版** `dongdong-music-1.5.3-x64-full.zip`：约 505 MiB，解压约 1.16 GiB，保留内置 Python 3.14.11、全部 59 个锁定包（含 qrcode 8.3.1、numpy 2.5.5）及匹配的完整 Chromium，解压即用，不要求目标机预装浏览器。解压根目录为 `dongdong-music-1.5.3-full`，与旧包同名根目录区分。
+- **精简版** `dongdong-music-1.5.3-x64-slim.zip`：约 178 MiB，解压约 472 MiB，只从发行包剔除 `python\playwright-browsers\`（约 691 MiB 的完整 Chromium、ffmpeg 与辅助工具）；**没有删减 Python、59 个依赖、引擎或程序源码**，qrcode、numpy、Pillow、Playwright 驱动等仍在，登录二维码/酷狗与网易云画码不再缺库。解压根目录为 `dongdong-music-1.5.3-slim`。窗口和 QQ 官方网页授权使用目标机已有的 Google Chrome、Chromium 或 Microsoft Edge，不会联网下载浏览器；三者都没有时应选完整版。两版解压根目录不同，避免把浏览器与其它文件混包。
+- **打包器支持一次产出两版**：`tools/make_windows_release.py` 新增 `--variant all|full|slim`，默认 `all`。两版从同一份经构建器验证的运行时打包；`full` 原样嵌入并再次核对浏览器可执行文件、大小及相邻 `chrome.dll`；`slim` 仅对 `playwright-browsers` 应用复制排除，保留其它全部文件，并核对 qrcode/numpy 确实存在。包内运行时清单分别写入 `variant` 与 `browserBundled`（精简版不保留虚假的 `browser` 字段、功能探针只列实际保留的 qrcode+Pillow 与 numpy）；`release-manifest.json` 同样明确 `browserMode: bundled` 或 `system`。聚合清单 `dist\release-manifest-1.5.3.json` 以 `variants` 和 `artifacts` 记录两种包各自的大小、解压后字节数、文件数和哈希。两版各自生成带有“本包是哪种版本”的 `先看我.txt`，防止照旧说明找错浏览器目录。应用原有回退顺序（完整版包内优先、精简版无内置时找系统 Chrome/Chromium/Edge）已经适用，没有为本次拆包改动播放/授权逻辑。
+- **文档、测试与验收**：README、使用说明、分享说明、包内说明统一改成二选一，并说明精简版并非缺二维码库而是只省浏览器。`tools/test_bundled_resources.py` 新增三种检查（包名/根目录区分、精简复制仍保留 qrcode/numpy 且只剔除浏览器、两版包内说明正确），共 **14 项通过**。精简版打包产物经 ZIP 结构核对：7,083 个文件、解压约 472 MiB，Chromium 目录条目为 0，qrcode 50 个、numpy 921 个文件仍在，包内清单 `browserBundled:false`。把精简版最终 zip 完整解压到含中文和空格的临时目录，削减 PATH 且清空 Python 环境变量后，用独立端口启动真实 Rust 入口：实际兼容工作进程是包内 `python\python.exe`，`/api/health` 为 worker ready、go-music-lib v1.1.11、13 个源；真实标题「冬冬音乐」窗口进程与 `/api/tray` 的 `browserPath` 均为本机 `C:\Program Files\Google\Chrome\Application\chrome.exe`（159.0.8154.113），不在解压目录内。实际调用打包后 `POST /api/account/kugou/qr` 返回 HTTP 200 和 360×360 纯黑白 PNG；包内解释器确认 qrcode 8.3.1、numpy 2.5.5、DXT 快路径，并用包内 Playwright 驱动启动本机 Chrome 读写中文页面；真实联网搜索返回 3 条；退出码 0、工作进程退出、端口释放；`首次运行.bat --no-launch` 返回 0 且不建 `.venv`/pip 缓存，模拟内置 requests 损坏时真实启动退出码 1 并提示重新完整解压。测试只操作一次性解压副本，未停止或改动正在运行的用户实例。两版最终发布 zip 的准确字节数、SHA-256 与完整版复验以 GitHub Release 和本地聚合清单为准。
+
 ### 扫码二维码库与其它运行资源补齐：59 包 + 内置 Chromium（2026-12-24 同版补充，取代下方“浏览器未内置”的初始运行时口径）
 
 - **用户实机反馈与根因**：酷狗音乐扫码报“生成二维码失败：本机画不出二维码（缺 qrcode 库）”。`app.py::acct_qr_png` 在登录时才 `import qrcode`，旧完整包的 57 个锁定包没有它，启动探针只导入若干顶层模块，也未实际调用画码，所以出现了“已内置 Python、解压即用”但用户真正扫码仍缺库的漏检。对应用自有模块（含函数内及 `try` 懒加载导入）逐一对照内置解释器审计后，还发现 `we_pkg.py` 的 Wallpaper Engine 场景 DXT 解码加速库 `numpy` 同样漏装；其余业务导入已具备，只有 `make_exe.py` 的 PyInstaller 和基准脚本的 aiohttp 属于开发工具，不参与用户运行。
