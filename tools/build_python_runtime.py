@@ -10,7 +10,8 @@ python/python.exe。仅用标准库，实际下载/解包/安装需要联网。
 
 输入固定为 python.org 官方 embeddable zip（校验 SHA-256）和锁定的 requirements-
 bundled.lock。所有包使用 cp314/win_amd64 的二进制 wheel；唯一只有源码包的
-construct==2.8.8 先构建为纯 Python wheel。不会读取本机全局 Python 的 site-packages。
+construct==2.8.8 先构建为纯 Python wheel。另用包内 Playwright 驱动下载版本匹配的
+Chromium，随运行时一起装入包中；不会读取本机全局 Python 的 site-packages。
 """
 from __future__ import annotations
 
@@ -33,6 +34,8 @@ DOWNLOADS = WORK / 'downloads'
 WHEELS = WORK / 'wheels'
 CACHE = WORK / 'pip-cache'
 RUNTIME = WORK / 'runtime'
+BROWSER_CACHE = WORK / 'playwright-browsers-cache'
+BROWSERS_SUBDIR = 'playwright-browsers'
 LOCK = ROOT / 'tools' / 'requirements-bundled.lock'
 
 PYTHON_VERSION = '3.14.11'
@@ -41,10 +44,11 @@ EMBED_URL = f'https://www.python.org/ftp/python/{PYTHON_VERSION}/{EMBED_NAME}'
 EMBED_SIZE = 12_663_205
 EMBED_SHA256 = '52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964'
 CONSTRUCT_VERSION = '2.8.8'
-EXPECTED_PACKAGES = 57
+EXPECTED_PACKAGES = 59
 IMPORTS = ('requests', 'PIL', 'PIL.Image', 'pystray', 'playwright.sync_api',
            'musicdl.musicdl', 'av', 'greenlet', 'lxml.etree', 'cryptography',
-           'curl_cffi', 'orjson', 'Crypto', 'Cryptodome', 'rich', 'ytmusicapi')
+           'curl_cffi', 'orjson', 'Crypto', 'Cryptodome', 'rich', 'ytmusicapi',
+           'qrcode', 'numpy')
 
 
 def say(text=''):
@@ -120,7 +124,53 @@ def pip_install(site_packages):
     return dict(sorted(installed.items()))
 
 
-def verify_runtime(installed):
+def find_chromium(root):
+    """找 Playwright 解出的完整 Chromium（不是 headless shell）。"""
+    root = Path(root)
+    candidates = sorted(root.glob('chromium-*/chrome-win64/chrome.exe'))
+    candidates += sorted(root.glob('chromium-*/chrome-win/chrome.exe'))
+    for exe in candidates:
+        if exe.is_file() and exe.stat().st_size > 1_000_000:
+            return exe
+    return None
+
+
+def install_browsers():
+    """用包内驱动下载匹配的 Chromium 并复制进运行时，用户无需预装 Chrome/Edge。"""
+    BROWSER_CACHE.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    for key in ('PYTHONPATH', 'PYTHONHOME', 'PIP_USER', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_ROOT', 'VIRTUAL_ENV'):
+        env.pop(key, None)
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['PLAYWRIGHT_BROWSERS_PATH'] = str(BROWSER_CACHE)
+    run([RUNTIME / 'python.exe', '-X', 'utf8', '-m', 'playwright', 'install', 'chromium',
+         '--no-shell', '--no-progress'], env)
+    cached_exe = find_chromium(BROWSER_CACHE)
+    if cached_exe is None:
+        raise SystemExit('Playwright 浏览器安装后未找到 chromium-*/chrome-win64/chrome.exe')
+    rel = cached_exe.relative_to(BROWSER_CACHE)
+    revision = rel.parts[0]
+    dst = RUNTIME / BROWSERS_SUBDIR
+    if dst.exists():
+        shutil.rmtree(dst)
+    # debug.log 可能带本机临时路径；.links 是宿主环境安装索引，两者都无需发行。
+    shutil.copytree(BROWSER_CACHE, dst, ignore=shutil.ignore_patterns(
+        '.links', 'debug.log', '*.pyc', '*.pyo', '__pycache__'))
+    for log in dst.rglob('debug.log'):
+        if log.is_file():
+            log.unlink()
+    installed_exe = dst / rel
+    if not installed_exe.is_file():
+        raise SystemExit('内置 Chromium 复制不完整')
+    return {
+        'revision': revision,
+        'relativeExecutable': installed_exe.relative_to(RUNTIME).as_posix(),
+        'source': 'Playwright Chromium (Google Chrome for Testing)',
+    }
+
+
+def verify_runtime(installed, browser):
     py = RUNTIME / 'python.exe'
     env = os.environ.copy()
     for key in ('PYTHONPATH', 'PYTHONHOME', 'PIP_USER', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_ROOT', 'VIRTUAL_ENV'):
@@ -140,6 +190,40 @@ def verify_runtime(installed):
         "print('embedded Python', sys.version.split()[0], 'imports', len(" + repr(IMPORTS) + "), 'openssl', ssl.OPENSSL_VERSION, flush=True)\n"
     )
     run([py, '-X', 'utf8', '-c', probe], env)
+    functional = (
+        "import io\n"
+        "from PIL import Image\n"
+        "import qrcode\n"
+        "qr = qrcode.QRCode(version=None, box_size=8, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)\n"
+        "qr.add_data('https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=1014&qrcode=runtime-probe')\n"
+        "qr.make(fit=True)\n"
+        "img = qr.make_image(fill_color='black', back_color='white')\n"
+        "buf = io.BytesIO(); img.save(buf, format='PNG'); raw = buf.getvalue()\n"
+        "assert raw.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(raw) > 250, len(raw)\n"
+        "decoded = Image.open(io.BytesIO(raw)).convert('RGB'); decoded.load()\n"
+        "colors = decoded.getcolors(maxcolors=1_000_000)\n"
+        "assert decoded.width >= 21 * 8 and decoded.width == decoded.height, decoded.size\n"
+        "assert colors and {c for _, c in colors} == {(0, 0, 0), (255, 255, 255)}, colors\n"
+        "import numpy as np\n"
+        "arr = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)\n"
+        "assert int(arr.sum()) == 276 and arr.shape == (2, 3, 4)\n"
+        "print('QR PNG', decoded.size, len(raw), 'bytes; numpy', np.__version__, flush=True)\n"
+    )
+    run([py, '-X', 'utf8', '-c', functional], env)
+    browser_env = env.copy()
+    browser_env['PLAYWRIGHT_BROWSERS_PATH'] = str(RUNTIME / BROWSERS_SUBDIR)
+    exe = RUNTIME / browser['relativeExecutable']
+    browser_probe = (
+        "from playwright.sync_api import sync_playwright\n"
+        "with sync_playwright() as p:\n"
+        f"    browser = p.chromium.launch(headless=True, executable_path={str(exe)!r})\n"
+        "    page = browser.new_page()\n"
+        "    page.set_content('<title>bundled-browser</title><main id=x>资源自检</main>')\n"
+        "    assert page.title() == 'bundled-browser' and page.locator('#x').inner_text() == '资源自检'\n"
+        "    print('bundled browser', browser.version, flush=True)\n"
+        "    browser.close()\n"
+    )
+    run([py, '-X', 'utf8', '-c', browser_probe], browser_env)
     site = RUNTIME / 'Lib' / 'site-packages'
     for rel in ('playwright/driver/node.exe', 'nodejs_wheel/node.exe'):
         p = site / rel
@@ -156,6 +240,9 @@ def verify_runtime(installed):
     for p in list(RUNTIME.rglob('__pycache__')):
         if p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
+    for p in RUNTIME.rglob('debug.log'):
+        if p.is_file():
+            p.unlink()
     if removed:
         say(f'已清理导入探针产生的字节码 {removed} 个')
 
@@ -189,7 +276,7 @@ def main():
         if line.strip() and not line.startswith('#') and '==' not in line:
             raise SystemExit(f'锁文件格式错误: {line}')
     embed = get_embed_zip()
-    say('[1/4] 解包官方便携运行时 …')
+    say('[1/5] 解包官方便携运行时 …')
     if RUNTIME.exists():
         resolved = RUNTIME.resolve()
         if resolved.parent != WORK.resolve():
@@ -203,18 +290,21 @@ def main():
     pth.write_bytes(b'python314.zip\r\n.\r\n..\r\nLib\\site-packages\r\nimport site\r\n')
     site = RUNTIME / 'Lib' / 'site-packages'
     site.mkdir(parents=True)
-    say('[2/4] 安装锁定的 Windows x64 / CPython 3.14 依赖（不调用目标机 pip）…')
+    say('[2/5] 安装锁定的 Windows x64 / CPython 3.14 依赖（不调用目标机 pip）…')
     installed = pip_install(site)
-    say('[3/4] 用内置解释器实际导入全部关键依赖 …')
-    verify_runtime(installed)
-    say('[4/4] 清理构建机路径并写运行时清单 …')
+    say('[3/5] 用内置驱动装入完整 Chromium（无浏览器预装也可用）…')
+    browser = install_browsers()
+    say('[4/5] 用内置解释器实际导入、绘制二维码、运行 numpy 并启动内置 Chromium …')
+    verify_runtime(installed, browser)
+    say('[5/5] 清理构建机路径并写运行时清单 …')
     privacy_scan()
     marker = {
         'schema': 1, 'kind': 'dongdong-music-bundled-python', 'pythonVersion': PYTHON_VERSION,
         'platform': 'windows-x64', 'architecture': 'AMD64', 'sourceUrl': EMBED_URL,
         'sourceBytes': EMBED_SIZE, 'sourceSha256': EMBED_SHA256,
         'requirementsLockSha256': lock_sha, 'packageCount': len(installed), 'packages': installed,
-        'importProbe': list(IMPORTS), 'builtAt': datetime.now().astimezone().isoformat(timespec='seconds'),
+        'importProbe': list(IMPORTS), 'functionalProbe': ['qrcode+Pillow PNG', 'numpy', 'bundled Chromium launch'],
+        'browser': browser, 'builtAt': datetime.now().astimezone().isoformat(timespec='seconds'),
     }
     (RUNTIME / '.dd-bundled-runtime.json').write_text(json.dumps(marker, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
     # 清单本身不含本机路径；其余文件已在上一步全量扫描。最后再确认总大小和关键文件。

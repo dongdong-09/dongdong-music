@@ -9244,16 +9244,26 @@ def alive_instance(port):
 
 
 def find_browser():
-    """找窗口用的 Chromium 内核浏览器；Edge 只作没有 Chromium 时的兼容回退。
+    """找窗口用的 Chromium 内核浏览器；优先用完整包内置的 Playwright Chromium。
 
-    可用 DD_BROWSER 指定一个 Chromium/Chrome 可执行文件（排在最前）。同为本机
-    --app 外壳，默认轮到 Google Chrome 而不是 Edge：独立 profile 下它不会带入
-    Edge 的后台服务与扩展，实测新窗口进程更少、私有内存占用更低。
+    可用 DD_BROWSER 指定一个 Chromium/Chrome 可执行文件（排在最前）。没有显式指定
+    时使用随包 python\\playwright-browsers\\chromium-* 里的浏览器；源码运行或旧包
+    没有内置浏览器时，再依次找项目内 Chromium、本机 Chrome/Chromium 和 Edge。
     """
     pf = os.environ.get('ProgramFiles', r'C:\Program Files')
     pf86 = os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')
     local = os.environ.get('LOCALAPPDATA', '')
     cands = [os.environ.get('DD_BROWSER', '').strip()]
+    bundled_root = os.path.join(APP_DIR, 'python', 'playwright-browsers')
+    try:
+        entries = sorted(os.listdir(bundled_root), reverse=True)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.startswith('chromium-'):
+            folder = os.path.join(bundled_root, entry)
+            cands += [os.path.join(folder, 'chrome-win64', 'chrome.exe'),
+                      os.path.join(folder, 'chrome-win', 'chrome.exe')]
     # 真正独立的 Chromium 或随项目放置的 Chromium 优先。
     for root in (os.path.join(APP_DIR, 'chromium'), os.path.join(APP_DIR, 'build', 'chromium'),
                  os.path.join(pf, 'Chromium', 'Application'), os.path.join(pf86, 'Chromium', 'Application'),

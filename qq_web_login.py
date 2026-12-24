@@ -121,8 +121,22 @@ def select_browser_cookies(rows, now=None):
 
 
 def find_chromium(explicit=None):
-    """返回系统 Chrome/Chromium/Edge；不下载浏览器、不读取用户个人资料目录。"""
+    """返回浏览器可执行文件：显式指定 → 完整包内置 Chromium → 系统 Chrome/Edge。
+
+    不读取用户个人资料目录；源码环境没有内置浏览器时仍可回退系统浏览器。
+    """
     candidates = [explicit, os.environ.get('DD_MUSIC_BROWSER_EXE')]
+    bundled_root = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                'python', 'playwright-browsers')
+    try:
+        entries = sorted(os.listdir(bundled_root), reverse=True)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.startswith('chromium-'):
+            folder = os.path.join(bundled_root, entry)
+            candidates += [os.path.join(folder, 'chrome-win64', 'chrome.exe'),
+                           os.path.join(folder, 'chrome-win', 'chrome.exe')]
     for env_name in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'):
         root = os.environ.get(env_name)
         if root:

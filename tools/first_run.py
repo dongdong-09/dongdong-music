@@ -34,7 +34,7 @@ MIN_PYTHON = (3, 10)
 TUNA_INDEX = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 CHECK_CODE = (
     "import importlib\n"
-    "for name in ('requests', 'PIL', 'musicdl', 'pystray', 'playwright'):\n"
+    "for name in ('requests', 'PIL', 'musicdl', 'pystray', 'playwright', 'qrcode', 'numpy'):\n"
     "    importlib.import_module(name)\n"
 )
 

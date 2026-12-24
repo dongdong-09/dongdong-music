@@ -10,8 +10,9 @@ zip 内的冬冬音乐.exe 不是独立程序，单独拿走无法运行，因�
     python -X utf8 tools\\make_windows_release.py
     python -X utf8 tools\\make_windows_release.py --out dist
 
-目标机无需安装 Python/pip/第三方依赖，解压后直接双击入口 exe 即可启动。
-窗口渲染仍使用本机已有的 Chromium/Chrome（或 Windows 自带的 Edge），未内置浏览器。
+目标机无需安装 Python/pip/第三方依赖或浏览器，解压后直接双击入口 exe 即可启动。
+窗口和 QQ 官方网页授权优先使用随包的 Playwright Chromium；本机 Chrome/Edge 仅作源码
+运行或旧包的回退。
 构建前先运行 python -X utf8 tools\\build_python_runtime.py 生成内置运行时。
 本脚本不读取用户 config/runtime/cache/歌单；发行配置从空白开始由程序补默认值。
 """
@@ -68,7 +69,7 @@ exit /b 0
 QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
 ================================
 
-怎么启动（已内置 Python 和全部依赖，开箱即用）
+怎么启动（已内置 Python、全部依赖和 Chromium，开箱即用）
   ！！本软件没有可以单独运行的 exe。发布页只提供一个完整 zip，请全部解压。
   1. 下载 dongdong-music-1.5.3-x64-exe.zip，右键「全部解压缩」到可写的普通文件夹。
      不要直接在压缩包的预览窗口里双击 exe，也不要只把 exe 拖到桌面。
@@ -82,20 +83,24 @@ QUICKSTART = """冬冬音乐 v1.5.3 · Windows x64
      若仍失败，请把对话框末尾或 runtime 下的日志一起发给维护者。
 
 包内已自带什么、仍依赖什么
-  - 内置官方 Windows x64 便携 Python 3.14.11 与 57 个锁定的运行依赖（含 requests、
-    Pillow、musicdl、pystray、Playwright、ffmpeg/av、Node 驱动等），位于 python\\。
+   - 内置官方 Windows x64 便携 Python 3.14.11 与 59 个锁定的运行依赖（含 requests、
+    Pillow、qrcode、numpy、musicdl、pystray、Playwright、ffmpeg/av、Node 驱动等），位于 python\\。
     只有这个完整包需要下载一次；不会在目标电脑安装 Python 或改动系统 Python 的包。
   - 启动、加载依赖、打开主界面都不需要联网，也没有首次 pip 安装等待。联网仅用于
     搜索音乐、播放/下载、账号授权、歌词/封面等在线功能。
-  - 窗口需要本机已有的 Chromium、Google Chrome 或 Microsoft Edge（通常 Windows
-    10/11 自带 Edge）。浏览器外壳没有内置进本包，也不需要另外下载 Playwright 浏览器。
+  - 窗口和 QQ 官方网页授权优先使用包内 Python 的 Playwright Chromium，无需预装
+    Chrome/Edge，也无需另外运行 Playwright 浏览器下载。本机 Chrome/Edge 仅作回退。
   - 请保留整个解压目录（尤其 python\\、web\\、build\\go\\ 和 exe），不要只搬走 exe；
     移动整个文件夹后仍可直接启动，不必重新安装。
   - 保留「首次运行.bat」仅作高级备用修复：内置运行时就绪时它只校验并启动；
     只有内置运行时缺失/损坏时才会尝试用本机完整 Python 3.10+ 与联网安装 .venv。
     正常使用不需要它，也不需要系统预装 Python。
 
-v1.5.3 更新摘要（含真实会员音质修复、启动诊断、登录入口恢复、封面与官方网页授权）
+v1.5.3 更新摘要（含内置资源补齐、真实会员音质修复、启动诊断、登录入口恢复、封面与官方网页授权）
+  - 修复用户实际扫码时报“本机画不出二维码（缺 qrcode 库）”：完整包现在内置
+    qrcode 8.3.1 与 Pillow，并实际用内置解释器画码、编码 PNG、验证黑白像素；
+    同时补齐 Wallpaper Engine 贴图解码加速库 numpy，以及匹配的完整 Chromium。
+    登录二维码和窗口/官方网页授权不再依赖用户机器的 Python 包或系统浏览器。
   - 此前单独发布的 dongdong-music-1.5.3-x64.exe 只是 Rust 外壳，缺少同一目录下的
     app.py、web 等完整文件，双击会静默退出；现已停止发布该裸 exe，只提供完整 zip。
     新外壳遇到文件不全、找不到 Python，或 Python 启动后因缺少依赖退出，都会显示
@@ -123,8 +128,8 @@ v1.5.3 更新摘要（含真实会员音质修复、启动诊断、登录入口�
   - 修复已展开账号列表的回退曲目每 3 秒重开并重复请求：只解析当前可见列表，
     每首每轮自动尝试一次。实测续期票取得无损/高品质流，应用代理完整无损流长度
     与权威大小吻合；界面可显示并点播实测档位，真实抽样的无权益曲目不冒充会员。
-  - 官方网页授权需新增依赖 playwright（已列在 requirements.txt），使用本机
-    Chrome/Edge 即可，不需要额外下载 Playwright 浏览器。
+  - 官方网页授权使用 Playwright 驱动；完整包已内置匹配的 Chromium 与驱动，
+    源码环境仍可使用本机 Chrome/Edge。
 
 隐私与校验
   - 包内 config.json 是全新的最小配置，不含原机外观、歌单、账号或 Cookie；
@@ -175,8 +180,13 @@ def main(argv=None) -> int:
         raise SystemExit('缺少内置 Python 运行时，请先运行 python -X utf8 tools\\build_python_runtime.py')
     runtime_marker = json.loads(runtime_marker_path.read_text(encoding='utf-8'))
     if (runtime_marker.get('schema') != 1 or runtime_marker.get('kind') != 'dongdong-music-bundled-python'
-            or runtime_marker.get('platform') != 'windows-x64' or runtime_marker.get('packageCount') != 57):
+            or runtime_marker.get('platform') != 'windows-x64' or runtime_marker.get('packageCount') != 59
+            or not runtime_marker.get('browser', {}).get('relativeExecutable')):
         raise SystemExit('内置 Python 运行时清单无效或不完整，请重新运行 tools\\build_python_runtime.py')
+    browser_exe = BUNDLED_RUNTIME / runtime_marker['browser']['relativeExecutable']
+    if (not browser_exe.is_file() or browser_exe.stat().st_size < 1_000_000
+            or not (browser_exe.parent / 'chrome.dll').is_file()):
+        raise SystemExit('内置 Chromium 不完整，请重新运行 tools\\build_python_runtime.py')
     for rel in RUNTIME_FILES + tuple(f'build/go/{n}' for n in GO_FILES):
         if not (ROOT / rel).is_file():
             raise SystemExit(f'发行所需文件缺失: {rel}')
@@ -215,9 +225,10 @@ def main(argv=None) -> int:
         (stage / '先看我.txt').write_bytes(b'\xef\xbb\xbf' + QUICKSTART.replace('\n', '\r\n').encode('utf-8'))
         manifest = {
             'product': '冬冬音乐', 'version': ver, 'platform': 'windows-x64', 'builtAt': datetime.now().astimezone().isoformat(timespec='seconds'),
-            'entry': exe_name, 'architecture': 'Rust entry + bundled Python 3.14.11 compatibility worker with all dependencies + go-music-dl sidecar; window uses installed Chromium/Chrome or Edge',
+            'entry': exe_name, 'architecture': 'Rust entry + bundled Python 3.14.11 compatibility worker with all dependencies + bundled Chromium + go-music-dl sidecar',
             'pythonBundled': True, 'pythonRuntimeDirectory': 'python', 'pythonVersion': runtime_marker['pythonVersion'],
             'pythonPackagesLocked': runtime_marker['packageCount'], 'pythonSourceSha256': runtime_marker['sourceSha256'],
+            'browserBundled': True, 'browser': runtime_marker['browser'],
             'firstRunRequired': False, 'fallbackRepair': '首次运行.bat', 'localVenv': '.venv',
             'rustExeSha256': sha256(stage / exe_name), 'rustExeBytes': (stage / exe_name).stat().st_size,
             'goMusicDlVersion': 'v1.1.11', 'goMusicDlSha256': GO_SHA256,

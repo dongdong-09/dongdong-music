@@ -5,6 +5,15 @@
 
 格式约定：`## 版本号 · 日期`，下面用 `### 分组` 和 `- 条目`。
 
+### 扫码二维码库与其它运行资源补齐：59 包 + 内置 Chromium（2026-12-24 同版补充，取代下方“浏览器未内置”的初始运行时口径）
+
+- **用户实机反馈与根因**：酷狗音乐扫码报“生成二维码失败：本机画不出二维码（缺 qrcode 库）”。`app.py::acct_qr_png` 在登录时才 `import qrcode`，旧完整包的 57 个锁定包没有它，启动探针只导入若干顶层模块，也未实际调用画码，所以出现了“已内置 Python、解压即用”但用户真正扫码仍缺库的漏检。对应用自有模块（含函数内及 `try` 懒加载导入）逐一对照内置解释器审计后，还发现 `we_pkg.py` 的 Wallpaper Engine 场景 DXT 解码加速库 `numpy` 同样漏装；其余业务导入已具备，只有 `make_exe.py` 的 PyInstaller 和基准脚本的 aiohttp 属于开发工具，不参与用户运行。
+- **补齐真实运行依赖**：`tools/requirements-bundled.lock` 新增 `qrcode==8.3.1`、`numpy==2.5.5`（qrcode 所需 `colorama==0.4.6` 与二维码 PNG 所需的 `pillow==13.0.0` 原本已在锁中），共 **59 个精确锁定包**；`requirements.txt` 同步加入二者供源码/备用修复使用，`first_run.py` 的就绪导入探针也纳入它们。酷狗/网易云共用的画码入口现在在目标机用包内 qrcode+Pillow 真正生成二维码，不再因缺库退回空 PNG。
+- **让构建器验证“能干活”，不只验证“能 import”**：`tools/build_python_runtime.py` 的导入探针扩至 **18 项**；随后用内置 Python 3.14.11 实际构造 `qrcode.QRCode`、编码 PNG、用 Pillow 打开并验证为纯黑/白双色方图，执行 numpy 数组运算，并通过包内 Playwright 驱动启动刚装入的 Chromium 打开中文页面校验标题与文本。任何一步失败都会中止构建；仍会清理字节码、pip 绝对路径入口和浏览器调试日志并全量扫描隐私。实际产物 **7,357 个文件、1,123.13 MB、59 个锁定包**。
+- **完整包不再依赖本机浏览器**：构建器用包内锁定 Playwright 驱动安装匹配的完整 Chromium（Chromium revision 1260 / Chrome for Testing，不是只能无头的 headless shell，也没有沿用宿主缓存），随包放在 `python\playwright-browsers\`。`app.find_browser()` 与 `qq_web_login.find_chromium()` 的顺序均为显式 `DD_BROWSER`/`DD_MUSIC_BROWSER_EXE`/参数覆盖 → 包内 Chromium → 源码/旧包回退本机 Chrome/Chromium/Edge。因此主窗口与 QQ 官方网页授权可在没有预装 Chrome/Edge 的目标机上运行；用户若想指定自己的浏览器仍可覆盖。打包器核对清单 `browserBundled: true`、59 包、浏览器可执行文件与 `chrome.dll` 是否存在，发行清单记录浏览器相对路径。完整包解压后约 1.16 GB、只上传一个 zip；在线搜歌/播放/登录仍需网络，这是在线功能本身所需。
+- **新增回归与既有测试**：`tools/test_bundled_resources.py` 11 项通过，覆盖锁与探针、真实画码/像素、numpy 快路径 DXT1 解码、主窗口与官方网页授权优先选择包内浏览器且显式覆盖优先；`tools/test_first_run.py` 12 项、`tools/test_qq_web_login.py` 18 项、`tools/test_launcher_diagnostics.py` 11 项均通过。
+- **最终 zip 真实验收（解压到含中文和空格的隔离目录，PATH 仅留 Windows 系统目录且清掉 Python 环境变量）**：不带参数启动真实「冬冬音乐.exe」后 `/api/health` 为 `worker=ready`、`engine=rust`、`onlineEngine=go-music-lib`、`goVersion=v1.1.11`、`sources=13`；实际兼容工作进程是包内 `python\python.exe`，真实标题为「冬冬音乐」的窗口进程是包内 `python\playwright-browsers\chromium-1260\chrome-win64\chrome.exe`，`/api/tray` 的 `browserPath` 与该路径一致。直接调用打包后的 **`POST /api/account/kugou/qr` 返回 HTTP 200 与 360×360、807 字节的黑白 PNG 二维码**，与截图所走入口一致，不再报缺 qrcode。隔离提取目录中再经内置解释器运行探针，确认 `qrcode 8.3.1`、`numpy 2.5.5`、`we_pkg` DXT 快路径及 `qq_web_login.find_chromium()` 找到的包内 Chromium 可被 Playwright 真正启动并读写中文页面。包内真实联网搜索返回 3 条（周杰伦《稻香》）；`/api/shutdown` 后入口退出码 0、工作进程退出、端口释放；可选「首次运行.bat --no-launch」返回 0 且未建 `.venv`/pip 缓存；仅在一次性提取目录里改名 `requests` 模拟损坏，真实启动退出码 1 并正确提示内置缺依赖与重新完整解压。最终 zip 字节数与 SHA-256 以 GitHub Release v1.5.3 与 `dist\release-manifest-1.5.3.json` 为准。
+
 ### 内置便携 Python 与全量锁定依赖（2026-12-24 同版补充，取代下面的首次联网安装流程）
 
 - **用户不再需要安装 Python 或运行依赖安装器**：Windows x64 完整发行 zip 现在自带官方 `python-3.14.11-embed-amd64.zip`（python.org 原包 12,663,205 字节，SHA-256 `52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964`）和 57 个锁定第三方包，解包后约 392 MB。它们位于包内 `python\`，包含 CPython 3.14.11、OpenSSL、sqlite、Playwright 驱动以及 musicdl 的 Node、av/ffmpeg 等原生依赖。用户只需下载一次完整 zip、全部解压缩、直接双击「冬冬音乐.exe」；正常启动不需要系统 Python、pip、管理员权限或联网安装依赖。
